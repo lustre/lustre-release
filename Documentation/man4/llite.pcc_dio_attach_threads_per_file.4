@@ -1,0 +1,70 @@
+.TH LLITE.PCC_DIO_ATTACH_THREADS_PER_FILE 4 2026-10-17 "Lustre" "Lustre Kernel Interfaces"
+.SH NAME
+llite.pcc_dio_attach_threads_per_file \- number of threads for each PCC attach DIO copy
+.SH SYNOPSIS
+.SY
+.RI "lctl get_param llite." FSNAME *.pcc_dio_attach_threads_per_file
+.SY
+.RI "lctl set_param llite." FSNAME *.pcc_dio_attach_threads_per_file= THREADS
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per local filesystem mountpoint.
+.TP
+.B Config
+.br
+.B pcc_dio_attach_threads_per_file
+is always present for client mountpoints.
+.TP
+.B Default
+.br
+.RB pcc_dio_attach_threads_per_file= 4
+.TP
+.B Valid Range
+.br
+.RB pcc_dio_attach_threads_per_file= 1
+.br
+.RB pcc_dio_attach_threads_per_file= 256
+.SH DESCRIPTION
+The
+.BR ll_fid_path_copy (8)
+helper that copies a file into the Persistent Client Cache with direct I/O
+splits the file into
+.I THREADS
+chunks and copies them in parallel.  Small files use fewer threads, so
+that each thread does at least two I/Os of
+.B llite.*.pcc_dio_attach_iosize_mb
+in size.  The copy speed of a single large file scaled from 4 GiB/s with
+one thread to about 14 GiB/s with four threads, with little gain beyond
+eight threads.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.pcc_dio_attach_threads_per_file
+.EE
+.SH EXAMPLES
+Use 8 threads to copy each file on the local client:
+.EX
+.RB "client# " "lctl set_param llite.*.pcc_dio_attach_threads_per_file=8"
+.EE
+.SH AVAILABILITY
+The
+.B llite.pcc_dio_attach_threads_per_file
+parameter is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_60
+.SH SEE ALSO
+.BR lfs-pcc-attach (1),
+.BR llite.pcc_dio_attach_iosize_mb (4),
+.BR llite.pcc_dio_attach_threshold (4),
+.BR lctl-get_param (8),
+.BR lctl-pcc (8),
+.BR lctl-set_param (8),
+.BR ll_fid_path_copy (8)

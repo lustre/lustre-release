@@ -1,0 +1,80 @@
+.TH LLITE.PCC_DIO_ATTACH_IOSIZE_MB 4 2026-10-28 "Lustre" "Lustre Kernel Interfaces"
+.SH NAME
+llite.pcc_dio_attach_iosize_mb \- I/O size of the PCC attach DIO copy
+.SH SYNOPSIS
+.SY
+.RI "lctl get_param llite." FSNAME *.pcc_dio_attach_iosize_mb
+.SY
+.RI "lctl set_param llite." FSNAME *.pcc_dio_attach_iosize_mb= MiB
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per local filesystem mountpoint.
+.TP
+.B Config
+.br
+.B pcc_dio_attach_iosize_mb
+is always present for client mountpoints.
+.TP
+.B Default
+.br
+.RB pcc_dio_attach_iosize_mb= 32
+.TP
+.B Valid Range
+.br
+.RB pcc_dio_attach_iosize_mb= 1
+.br
+.RB pcc_dio_attach_iosize_mb= 256
+.br
+or
+.RB pcc_dio_attach_iosize_mb= 0
+to disable
+.SH DESCRIPTION
+When a file of at least
+.B llite.*.pcc_dio_attach_threshold
+bytes is attached to the Persistent Client Cache with
+.BR lfs-pcc-attach (1)
+or automatically, the client copies it into the cache with direct I/O
+by running the
+.BR ll_fid_path_copy (8)
+helper.  Each read and write of the copy is
+.I MiB
+in size.  Larger I/O is faster but uses more memory for each copy thread.
+Setting it to
+.B 0
+disables the DIO copy, and all files are copied by the kernel with
+buffered I/O.  The DIO copy is not used for encrypted files, or if the
+PCC backend was not added with
+.BR lctl-pcc (8),
+which gives the client the mountpoint for the helper.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.pcc_dio_attach_iosize_mb
+.EE
+.SH EXAMPLES
+Use 64 MiB I/O for the DIO copy on the local client:
+.EX
+.RB "client# " "lctl set_param llite.*.pcc_dio_attach_iosize_mb=64"
+.EE
+.SH AVAILABILITY
+The
+.B llite.pcc_dio_attach_iosize_mb
+parameter is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_60
+.SH SEE ALSO
+.BR lfs-pcc-attach (1),
+.BR llite.pcc_dio_attach_threads_per_file (4),
+.BR llite.pcc_dio_attach_threshold (4),
+.BR lctl-get_param (8),
+.BR lctl-pcc (8),
+.BR lctl-set_param (8),
+.BR ll_fid_path_copy (8)

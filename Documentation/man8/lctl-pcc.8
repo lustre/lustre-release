@@ -53,6 +53,12 @@ Currently each PCC backend only has one rule
 which is configured when setup PCC backend on a client.
 If a user wants to change the rule,
 the PCC backend needs to be removed first and then added back with a new rule.
+.B lctl pcc add
+also passes the mountpoint of
+.I MNTPATH
+to the client as "mntpath", which is needed to copy large files with
+.BR ll_fid_path_copy (8)
+during attach.
 .TP
 .BR "lctl pcc del " [ --keep | -k ] \ \fIMNTPATH\ PCCPATH
 Delete a PCC backend specified by path
@@ -79,7 +85,7 @@ and then uncache (detach and remove) all scanned PCC copies from PCC by FIDs.
 With the option "--keep|-k", the "lctl pcc del|clear" command
 just removes the PCC backend from the Lustre client,
 and retains the data on the cache. In this way,
-the PCC-RW backend falls back as a tranditional HSM storage solution
+the PCC-RW backend falls back as a traditional HSM storage solution
 since the copytool is still running at this client.
 .SH AVAILABILITY
 .B lctl pcc
@@ -91,4 +97,5 @@ filesystem package since release 2.13.0
 .BR lfs (1),
 .BR lfs-hsm (1),
 .BR lfs-pcc (1),
-.BR llite.enable_pcc_rw (4)
+.BR llite.enable_pcc_rw (4),
+.BR ll_fid_path_copy (8)

@@ -26,6 +26,7 @@
 /lustre_rsync
 /ll_decode_filter_fid
 /ll_decode_linkea
+/ll_fid_path_copy
 /llsom_sync
 /lhsmd_posix
 /lhsmtool_posix

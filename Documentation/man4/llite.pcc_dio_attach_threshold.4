@@ -1,0 +1,69 @@
+.TH LLITE.PCC_DIO_ATTACH_THRESHOLD 4 2026-10-17 "Lustre" "Lustre Kernel Interfaces"
+.SH NAME
+llite.pcc_dio_attach_threshold \- minimum file size for the PCC attach DIO copy
+.SH SYNOPSIS
+.SY
+.RI "lctl get_param llite." FSNAME *.pcc_dio_attach_threshold
+.SY
+.RI "lctl set_param llite." FSNAME *.pcc_dio_attach_threshold= BYTES
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per local filesystem mountpoint.
+.TP
+.B Config
+.br
+.B pcc_dio_attach_threshold
+is always present for client mountpoints.
+.TP
+.B Default
+.br
+.RB pcc_dio_attach_threshold= 33554432
+.TP
+.B Valid Range
+.br
+.RB pcc_dio_attach_threshold= 0
+.br
+.RB pcc_dio_attach_threshold= 2^64-1
+.SH DESCRIPTION
+Files of at least
+.I BYTES
+in size are copied into the Persistent Client Cache with direct I/O by the
+.BR ll_fid_path_copy (8)
+helper when they are attached, and smaller files are copied by the kernel
+with buffered I/O, which has less overhead for small files.
+.I BYTES
+may have a suffix such as K, M or G.  See
+.BR llite.pcc_dio_attach_iosize_mb (4)
+for when the DIO copy is used.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.pcc_dio_attach_threshold
+.EE
+.SH EXAMPLES
+Use the DIO copy for files of 1 GiB and larger:
+.EX
+.RB "client# " "lctl set_param llite.*.pcc_dio_attach_threshold=1G"
+.EE
+.SH AVAILABILITY
+The
+.B llite.pcc_dio_attach_threshold
+parameter is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_60
+.SH SEE ALSO
+.BR lfs-pcc-attach (1),
+.BR llite.pcc_dio_attach_iosize_mb (4),
+.BR llite.pcc_dio_attach_threads_per_file (4),
+.BR lctl-get_param (8),
+.BR lctl-pcc (8),
+.BR lctl-set_param (8),
+.BR ll_fid_path_copy (8)

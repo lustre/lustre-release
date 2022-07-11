@@ -1,0 +1,107 @@
+.TH LL_FID_PATH_COPY 8 2026-10-28 Lustre "Lustre Configuration Utilities"
+.SH NAME
+ll_fid_path_copy \- copy a Lustre file given by FID to a local file
+.SH SYNOPSIS
+.SY ll_fid_path_copy
+.BR --src-fid | -F
+.I FID
+.BR --lustre-path | -l
+.I MNTPATH
+.BR --dst-path | -p
+.I DSTFILE
+.BR --iosize | -s
+.I BYTES
+.RB [ --direct-io | -d ]
+.RB [ --dst-ino | -i
+.IR MAJ : MIN : INO ]
+.RB [ --mount-name | -n
+.IR NAME ]
+.RB [ --threads | -t
+.IR NUM ]
+.YS
+.SH DESCRIPTION
+.B ll_fid_path_copy
+copies the data of the Lustre file with
+.I FID
+in the filesystem mounted at
+.I MNTPATH
+into the existing file
+.IR DSTFILE .
+The client runs it as a usermode helper to copy a file into the
+Persistent Client Cache (PCC) during
+.BR lfs-pcc-attach (1),
+for files at least
+.B llite.*.pcc_dio_attach_threshold
+bytes in size, because direct I/O cannot be done from kernel buffers.
+It is not normally run by hand.
+.PP
+The file is split into equal chunks, aligned to
+.IR BYTES ,
+that are copied in parallel by up to
+.I NUM
+threads.  If the destination filesystem rejects an unaligned direct I/O
+write at the end of the file, the rest of the copy uses buffered I/O.
+The source file is opened by FID, since the path used by an application
+may not exist in the mount namespace of the helper.
+After the copy,
+.I DSTFILE
+is truncated to the size copied, in case it held a larger old copy.
+Errors are reported to standard error and to
+.BR syslog (3),
+since the helper run by the client has no standard error.
+.SH OPTIONS
+.TP
+.BR -d ", " --direct-io
+Use direct I/O to read the source and write the destination.
+.TP
+.BR -F ", " --src-fid " \fIFID"
+FID of the source file.
+.TP
+.BR -h ", " --help
+Print a usage message and exit.
+.TP
+.BR -i ", " --dst-ino " \fIMAJ\fB:\fIMIN\fB:\fIINO"
+Device major and minor numbers and inode number of
+.IR DSTFILE .
+The copy fails if
+.I DSTFILE
+is another file, e.g. if it was looked up in a different mount namespace
+than the one the caller used.
+.TP
+.BR -l ", " --lustre-path " \fIMNTPATH"
+Mountpoint of the Lustre filesystem that holds the source file.
+.TP
+.BR -n ", " --mount-name " \fINAME"
+Name of the client mount, as in the
+.BI llite. NAME .*
+parameters.  The copy fails if
+.I MNTPATH
+is not that mount, since FIDs are only unique within one filesystem.
+.TP
+.BR -p ", " --dst-path " \fIDSTFILE"
+Destination file, which must already exist.
+.TP
+.BR -s ", " --iosize " \fIBYTES"
+Size of each read and write, a multiple of 1 MiB up to 1 GiB.
+.TP
+.BR -t ", " --threads " \fINUM"
+Number of copy threads, 1 to 256, default 1.  Fewer threads are used for
+files smaller than two I/Os per thread.
+.SH EXIT STATUS
+0 if the whole file was copied, 1 otherwise.
+.SH EXAMPLES
+.EX
+.RB "client# " "ll_fid_path_copy -F [0x200000401:0x1:0x0] -l /mnt/testfs -n testfs-ff2b4e9a5c6e1000 -p /pcc/file -s 33554432 -d -t 4"
+.EE
+.SH AVAILABILITY
+.B ll_fid_path_copy
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_60
+.SH SEE ALSO
+.BR lfs-pcc-attach (1),
+.BR llite.pcc_dio_attach_iosize_mb (4),
+.BR llite.pcc_dio_attach_threads_per_file (4),
+.BR llite.pcc_dio_attach_threshold (4),
+.BR lctl-pcc (8)

@@ -7388,6 +7388,8 @@ int jt_pcc_add(int argc, char **argv)
 	struct option long_opts[] = {
 		{ .val = 'p', .name = "param", .has_arg = required_argument },
 		{ .name = NULL } };
+	char fullpath[PATH_MAX];
+	char realname[PATH_MAX];
 	const char *mntpath;
 	const char *pccpath;
 	char *param = NULL;
@@ -7427,11 +7429,39 @@ int jt_pcc_add(int argc, char **argv)
 	mntpath = argv[optind++];
 	pccpath = argv[optind];
 
-	snprintf(cmd, PATH_MAX, "%s %s %s", PCC_CMDNAME_ADD, pccpath, param);
+	/*
+	 * The mountpoint is used by the kernel to run the DIO copy helper,
+	 * which opens files by handle relative to it, so pass the mountpoint
+	 * of mntpath rather than mntpath itself.
+	 */
+	if (realpath(mntpath, realname) &&
+	    llapi_search_mounts(realname, 0, fullpath, NULL) == 0 &&
+	    snprintf(cmd, sizeof(cmd), "%s %s %s %s=%s", PCC_CMDNAME_ADD,
+		     pccpath, param, PCC_CMDNAME_MNTPATH, fullpath) <
+	    sizeof(cmd)) {
+		int msg_level = llapi_msg_get_level();
+
+		/* no error message if the kernel does not know mntpath */
+		llapi_msg_set_level(LLAPI_MSG_OFF);
+		rc = llapi_pccdev_set(mntpath, cmd);
+		llapi_msg_set_level(msg_level);
+		/* older kernels do not know mntpath, they use buffered copy */
+		if (rc != -EINVAL)
+			goto out;
+	}
+
+	if (snprintf(cmd, sizeof(cmd), "%s %s %s", PCC_CMDNAME_ADD, pccpath,
+		     param) >= sizeof(cmd)) {
+		rc = -ENAMETOOLONG;
+		fprintf(stderr, "%s: PCC path and parameters too long: %s\n",
+			jt_cmdname(argv[0]), strerror(-rc));
+		return rc;
+	}
 	rc = llapi_pccdev_set(mntpath, cmd);
+out:
 	if (rc < 0)
 		fprintf(stderr, "%s: failed to run '%s' on '%s': %s\n",
-			jt_cmdname(argv[0]), cmd, mntpath, strerror(errno));
+			jt_cmdname(argv[0]), cmd, mntpath, strerror(-rc));
 
 	return rc;
 }

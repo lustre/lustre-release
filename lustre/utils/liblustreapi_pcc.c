@@ -481,7 +481,7 @@ int llapi_pccdev_set(const char *mntpath, const char *cmd)
 
 	count = write(fd, cmd, strlen(cmd));
 	if (count < 0) {
-		rc = errno;
+		rc = -errno;
 		if (errno != EIO)
 			llapi_error(LLAPI_MSG_ERROR, rc,
 				    "error: setting llite.%s.pcc='%s'",

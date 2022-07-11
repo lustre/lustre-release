@@ -96,7 +96,7 @@ static inline void d_make_discardable(struct dentry *dentry)
 #define ATTR_CTIME_SET (1 << 28) /* safe for at least v4.18..v6.17 */
 #endif
 
-static inline int ll_vfs_getattr(struct path *path, struct kstat *st,
+static inline int ll_vfs_getattr(const struct path *path, struct kstat *st,
 				 u32 request_mask, unsigned int flags)
 {
 #ifdef AT_GETATTR_NOSEC /* added in v6.7-rc1-1-g8a924db2d7b5 */

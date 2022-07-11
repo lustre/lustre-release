@@ -3209,6 +3209,7 @@ static inline const char *pcc_type2string(enum lu_pcc_type type)
 #define PCC_CMDNAME_PCCRO		"pccro"
 #define PCC_CMDNAME_MMAP_CONV		"mmap_conv"
 #define PCC_CMDNAME_PROJ_QUOTA		"proj_quota"
+#define PCC_CMDNAME_MNTPATH		"mntpath"
 #define PCC_CMDNAME_BUFFER_COUNT	"buf_count"
 #define PCC_CMDNAME_BUFFER_SIZE		"buf_size"
 #define PCC_CMDNAME_BUFFERS		"buffers"
@@ -3221,6 +3222,7 @@ static inline const char *pcc_type2string(enum lu_pcc_type type)
 #define PCC_YAML_BUFSIZE		"bufsize"
 #define PCC_YAML_BUFFERS		"buffers"
 #define PCC_YAML_AUTOCACHE		"autocache"
+#define PCC_YAML_MNTPATH		PCC_CMDNAME_MNTPATH
 
 enum hsmtool_type {
 	HSMTOOL_UNKNOWN		= 0,

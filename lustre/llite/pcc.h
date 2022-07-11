@@ -129,6 +129,8 @@ struct pcc_dataset {
 	struct pcc_match_rule	pccd_rule;	 /* Match rule */
 	enum pcc_dataset_flags	pccd_flags;	 /* Flags of PCC backend */
 	char			pccd_pathname[PATH_MAX]; /* full path */
+	/* Lustre mountpoint for the DIO copy helper, NULL if not given */
+	char			*pccd_lu_pathname;
 	struct path		pccd_path;	 /* Root path */
 	struct list_head	pccd_linkage;  /* Linked to pccs_datasets */
 	struct kref		pccd_refcount; /* Reference count */
@@ -142,6 +144,19 @@ struct pcc_dataset {
  * hundred KiB, so just leave this at 1 MiB
  */
 #define PCC_COPY_BUFFER_BYTES	(1 << 20) /* 1 MiB */
+
+/* DIO copy during attach is done by this usermode helper */
+#define PCC_DIO_ATTACH_HELPER		"/usr/sbin/ll_fid_path_copy"
+/* DIO smaller than 1 MiB is slow, and larger than 256 MiB has no benefit */
+#define PCC_DIO_ATTACH_IOSIZE_MIN	(1U << 20)	/* 1 MiB */
+#define PCC_DIO_ATTACH_IOSIZE_MAX	(1U << 28)	/* 256 MiB */
+/* 32 MiB gives good performance without using too much memory */
+#define PCC_DIO_ATTACH_IOSIZE_DEFAULT	(32U << 20)	/* 32 MiB */
+/* files at least this large are copied with DIO, smaller ones buffered */
+#define PCC_DIO_ATTACH_THRESHOLD_DEFAULT (32ULL << 20)	/* 32 MiB */
+/* copy threads per file in the helper, 4 threads give most of the benefit */
+#define PCC_DIO_ATTACH_THREADS_DEFAULT	4
+#define PCC_DIO_ATTACH_THREADS_MAX	256
 
 /* after this many attaches are queued up, fall back to sync attach.  each
  * attach creates a kthread, so we don't allow too many at once, but sync
@@ -165,6 +180,12 @@ struct pcc_super {
 	__u64			 pccs_generation;
 	/* Size threshold for asynchrous PCC-RO attach in background. */
 	__u64			 pccs_async_threshold;
+	/* Size threshold for DIO data copy during attach */
+	__u64			 pccs_dio_attach_threshold;
+	/* DIO size for the data copy, a multiple of 1 MiB, 0 disables DIO */
+	__u32			 pccs_dio_attach_iosize;
+	/* Number of DIO copy threads per file */
+	__u32			 pccs_dio_attach_threads;
 	bool			 pccs_async_affinity;
 	bool			 pccs_enable_rw;
 	bool			 pccs_enable_ro;
@@ -256,6 +277,7 @@ struct pcc_cmd {
 			__u32			 pccc_roid;
 			struct list_head	 pccc_conds;
 			char			*pccc_conds_str;
+			char			*pccc_lu_pathname;
 			enum pcc_dataset_flags	 pccc_flags;
 			enum hsmtool_type	 pccc_hsmtool_type;
 		} pccc_add;

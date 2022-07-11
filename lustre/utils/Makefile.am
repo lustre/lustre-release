@@ -35,7 +35,7 @@ bin_SCRIPTS   = llstat llobdstat lljobstat plot-llstat
 bin_PROGRAMS  = lfs
 sbin_SCRIPTS  = ldlm_debug_upcall
 sbin_PROGRAMS = lctl l_getidentity llverdev llverfs lustre_rsync \
-		ll_decode_linkea llsom_sync l_foreign_symlink
+		ll_decode_linkea llsom_sync l_foreign_symlink ll_fid_path_copy
 noinst_PROGRAMS =
 
 if TESTS
@@ -93,6 +93,10 @@ lfs_DEPENDENCIES := liblustreapi.la
 lustre_rsync_SOURCES = lustre_rsync.c lustre_rsync.h callvpe.c callvpe.h
 lustre_rsync_LDADD :=  liblustreapi.la $(PTHREAD_LIBS)
 lustre_rsync_DEPENDENCIES := liblustreapi.la
+
+ll_fid_path_copy_SOURCES = ll_fid_path_copy.c
+ll_fid_path_copy_LDADD := liblustreapi.la $(PTHREAD_LIBS)
+ll_fid_path_copy_DEPENDENCIES := liblustreapi.la
 
 llsom_sync_LDADD := liblustreapi.la
 llsom_sync_DEPENDENCIES := liblustreapi.la

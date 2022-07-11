@@ -881,6 +881,116 @@ static ssize_t pcc_async_affinity_store(struct kobject *kobj,
 }
 LUSTRE_RW_ATTR(pcc_async_affinity);
 
+static ssize_t pcc_dio_attach_iosize_mb_show(struct kobject *kobj,
+					     struct attribute *attr,
+					     char *buffer)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	struct pcc_super *super = &sbi->ll_pcc_super;
+
+	return scnprintf(buffer, PAGE_SIZE, "%u\n",
+			 super->pccs_dio_attach_iosize >> 20);
+}
+
+static ssize_t pcc_dio_attach_iosize_mb_store(struct kobject *kobj,
+					      struct attribute *attr,
+					      const char *buffer, size_t count)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	struct pcc_super *super = &sbi->ll_pcc_super;
+	u64 bytes;
+	int rc;
+
+	rc = sysfs_memparse(buffer, count, &bytes, "MiB");
+	if (rc)
+		return rc;
+
+	/* a multiple of 1 MiB also meets the DIO alignment */
+	if (bytes != 0 && (bytes < PCC_DIO_ATTACH_IOSIZE_MIN ||
+			   bytes > PCC_DIO_ATTACH_IOSIZE_MAX ||
+			   bytes & (PCC_DIO_ATTACH_IOSIZE_MIN - 1))) {
+		CERROR("%s: PCC DIO attach iosize %llu must be 0, or a multiple of 1 MiB from %u to %u MiB: rc = %d\n",
+		       sbi->ll_fsname, bytes, PCC_DIO_ATTACH_IOSIZE_MIN >> 20,
+		       PCC_DIO_ATTACH_IOSIZE_MAX >> 20, -ERANGE);
+		return -ERANGE;
+	}
+
+	super->pccs_dio_attach_iosize = bytes;
+
+	return count;
+}
+LUSTRE_RW_ATTR(pcc_dio_attach_iosize_mb);
+
+static ssize_t pcc_dio_attach_threshold_show(struct kobject *kobj,
+					     struct attribute *attr,
+					     char *buffer)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	struct pcc_super *super = &sbi->ll_pcc_super;
+
+	return scnprintf(buffer, PAGE_SIZE, "%llu\n",
+			 super->pccs_dio_attach_threshold);
+}
+
+static ssize_t pcc_dio_attach_threshold_store(struct kobject *kobj,
+					      struct attribute *attr,
+					      const char *buffer, size_t count)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	struct pcc_super *super = &sbi->ll_pcc_super;
+	u64 threshold;
+	int rc;
+
+	rc = sysfs_memparse(buffer, count, &threshold, "B");
+	if (rc)
+		return rc;
+
+	super->pccs_dio_attach_threshold = threshold;
+
+	return count;
+}
+LUSTRE_RW_ATTR(pcc_dio_attach_threshold);
+
+static ssize_t pcc_dio_attach_threads_per_file_show(struct kobject *kobj,
+						    struct attribute *attr,
+						    char *buffer)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	struct pcc_super *super = &sbi->ll_pcc_super;
+
+	return scnprintf(buffer, PAGE_SIZE, "%u\n",
+			 super->pccs_dio_attach_threads);
+}
+
+static ssize_t pcc_dio_attach_threads_per_file_store(struct kobject *kobj,
+						     struct attribute *attr,
+						     const char *buffer,
+						     size_t count)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	struct pcc_super *super = &sbi->ll_pcc_super;
+	unsigned int val;
+	int rc;
+
+	rc = kstrtouint(buffer, 0, &val);
+	if (rc)
+		return rc;
+
+	if (val < 1 || val > PCC_DIO_ATTACH_THREADS_MAX)
+		return -ERANGE;
+
+	super->pccs_dio_attach_threads = val;
+
+	return count;
+}
+LUSTRE_RW_ATTR(pcc_dio_attach_threads_per_file);
+
 static ssize_t
 enable_pcc_rw_show(struct kobject *kobj, struct attribute *attr, char *buffer)
 {
@@ -2767,6 +2877,9 @@ static struct attribute *llite_attrs[] = {
 	&lustre_attr_parallel_dio.attr,
 	&lustre_attr_pcc_async_threshold.attr,
 	&lustre_attr_pcc_attach_thread_max.attr,
+	&lustre_attr_pcc_dio_attach_iosize_mb.attr,
+	&lustre_attr_pcc_dio_attach_threshold.attr,
+	&lustre_attr_pcc_dio_attach_threads_per_file.attr,
 	&lustre_attr_pcc_mode.attr,
 	&lustre_attr_pcc_async_affinity.attr,
 	&lustre_attr_enable_pcc_rw.attr,

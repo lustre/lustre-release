@@ -1340,6 +1340,30 @@ test_10f() {
 }
 run_test 10f "Tolerate -EDQUOT failure when auto PCC-RO attach with group quota"
 
+test_10g() {
+	local param=llite.*.pcc_dio_attach_threshold
+	local old
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	# the kernel runs the helper from this path only
+	do_facet $SINGLEAGT test -x /usr/sbin/ll_fid_path_copy ||
+		skip_env "/usr/sbin/ll_fid_path_copy not installed"
+
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n $param | head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param $param=$old"
+	do_facet $SINGLEAGT $LCTL set_param $param=1M
+	do_facet $SINGLEAGT $LCTL get_param -n debug | grep -qw cache ||
+		stack_trap "do_facet $SINGLEAGT $LCTL set_param debug=-cache"
+	do_facet $SINGLEAGT $LCTL set_param debug=+cache
+	do_facet $SINGLEAGT $LCTL clear
+
+	test_usrgrp_quota "u"
+	do_facet $SINGLEAGT $LCTL dk | grep "DIO copied" ||
+		error "file not copied with DIO"
+}
+run_test 10g "Test RO-PCC with user quota and DIO attach copy"
+
 test_11() {
 	local loopfile="$TMP/$tfile"
 	local mntpt="/mnt/pcc.$tdir"
@@ -3595,6 +3619,14 @@ test_40() {
 
 	do_facet $SINGLEAGT $LCTL set_param ldlm.namespaces.*osc*.lru_size=clear
 	do_facet $SINGLEAGT $LCTL set_param osc.*.stats=clear
+	# large DIO copy RPCs make the sync attach faster with paused bulk
+	local iosize=llite.*.pcc_dio_attach_iosize_mb
+	local dio=$(do_facet $SINGLEAGT $LCTL get_param -n $iosize 2>/dev/null |
+		    head -n 1)
+	if [[ -n "$dio" ]]; then
+		do_facet $SINGLEAGT $LCTL set_param $iosize=0
+		stack_trap "do_facet $SINGLEAGT $LCTL set_param $iosize=$dio"
+	fi
 	#define OBD_FAIL_OST_BRW_PAUSE_BULK
 	set_nodes_failloc "$(osts_nodes)" 0x214 1
 	echo 3 > /proc/sys/vm/drop_caches
@@ -4074,6 +4106,303 @@ test_49() {
 	return 0
 }
 run_test 49 "failed PCC open should close the MDT open handle"
+
+test_50a() {
+	local src=$DIR/$tfile
+	local dst=$TMP/$tfile
+	local iosize=$((1024 * 1024))
+	local copy="do_facet $SINGLEAGT ll_fid_path_copy"
+	local fid
+	local size
+
+	do_facet $SINGLEAGT which ll_fid_path_copy ||
+		skip_env "ll_fid_path_copy not installed"
+
+	# the helper requires an existing destination, as PCC creates it
+	stack_trap "do_facet $SINGLEAGT rm -f $dst" EXIT
+	for size in 33554432 79872 2440192 2383001 1 0; do
+		echo "copy $size byte file"
+		do_facet $SINGLEAGT "rm -f $src $dst; touch $dst"
+		do_facet $SINGLEAGT "head -c $size /dev/urandom > $src" ||
+			error "create $size byte $src failed"
+		fid=$(do_facet $SINGLEAGT $LFS path2fid $src)
+		$copy -F $fid -l $MOUNT -p $dst -s $iosize ||
+			error "buffered copy of $size bytes failed"
+		do_facet $SINGLEAGT cmp $src $dst ||
+			error "$dst differs after buffered copy"
+		do_facet $SINGLEAGT "> $dst"
+		$copy -F $fid -l $MOUNT -p $dst -s $iosize -d -t 4 ||
+			error "DIO copy of $size bytes failed"
+		do_facet $SINGLEAGT cmp $src $dst ||
+			error "$dst differs after DIO copy"
+	done
+
+	echo "invalid arguments should fail"
+	$copy -F "[0xgreen:0xeggs:0xham]" -l $MOUNT -p $dst -s $iosize -d &&
+		error "copy with invalid FID succeeded"
+	$copy -F $fid -l $MOUNT -p $dst.none -s $iosize -d &&
+		error "copy to a missing destination succeeded"
+	$copy -F $fid -l $MOUNT -p $dst -s 1024 -d &&
+		error "copy with 1024 byte iosize succeeded"
+	$copy -F $fid -l $MOUNT -p $dst -s $((iosize + 1024)) -d &&
+		error "copy with unaligned iosize succeeded"
+	$copy -F $fid -l $MOUNT -p $dst -s $iosize -t 0 &&
+		error "copy with 0 threads succeeded"
+	$copy -F $fid -l $MOUNT -p $dst -s $iosize -t 257 &&
+		error "copy with 257 threads succeeded"
+	return 0
+}
+run_test 50a "ll_fid_path_copy copies data correctly"
+
+# attach $file in $mode and check that the PCC copy matches $file.src
+pcc_dio_attach_check() {
+	local file=$1
+	local mode=$2
+	local hsm_root=$3
+	local lpcc_path
+
+	do_facet $SINGLEAGT $LFS pcc attach -$mode -i $HSM_ARCHIVE_NUMBER \
+		$file || error "attach -$mode $file failed"
+	if [[ $mode == r ]]; then
+		check_lpcc_state $file "readonly"
+	else
+		check_lpcc_state $file "readwrite"
+	fi
+	lpcc_path=$(lpcc_fid2path $hsm_root $file)
+	do_facet $SINGLEAGT cmp $file.src $lpcc_path ||
+		error "PCC copy $lpcc_path of $file differs"
+	do_facet $SINGLEAGT cmp $file.src $file ||
+		error "$file differs after attach"
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "detach $file failed"
+	check_lpcc_state $file "none"
+}
+
+# a PCC-RO file is detached if the LRU cancels its layout lock, so keep the
+# MDC locks cached until the state of the attached files has been checked
+pcc_lru_pin() {
+	local lru=ldlm.namespaces.*mdc*.lru_size
+
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param -n $lru=0"
+	do_facet $SINGLEAGT $LCTL set_param -n $lru=10000
+}
+
+test_50b() {
+	local file=$DIR/$tdir/$tfile
+	local hsm_root=$(hsm_root)
+	local param=llite.*.pcc_dio_attach
+	local rule
+	local old
+	local size
+	local cmd
+	local inst
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	# the kernel runs the helper from this path only
+	do_facet $SINGLEAGT test -x /usr/sbin/ll_fid_path_copy ||
+		skip_env "/usr/sbin/ll_fid_path_copy not installed"
+
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n ${param}_iosize_mb |
+	      head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param ${param}_iosize_mb=$old"
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n ${param}_threshold |
+	      head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param ${param}_threshold=$old"
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n \
+	      ${param}_threads_per_file | head -n 1)
+	stack_trap \
+		"do_facet $SINGLEAGT $LCTL set_param ${param}_threads_per_file=$old"
+	pcc_lru_pin
+	do_facet $SINGLEAGT $LCTL get_param -n debug | grep -qw cache ||
+		stack_trap "do_facet $SINGLEAGT $LCTL set_param debug=-cache"
+
+	echo "out of range values should be rejected"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_iosize_mb=512 &&
+		error "set ${param}_iosize_mb=512 succeeded"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_iosize_mb=512K &&
+		error "set ${param}_iosize_mb=512K succeeded"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_iosize_mb=2.5M &&
+		error "set ${param}_iosize_mb=2.5M succeeded"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_threads_per_file=0 &&
+		error "set ${param}_threads_per_file=0 succeeded"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_threads_per_file=257 &&
+		error "set ${param}_threads_per_file=257 succeeded"
+
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	rule="projid={100}\ rwid=$HSM_ARCHIVE_NUMBER"
+	rule+="\ auto_attach=0\ pccrw=1\ pccro=1"
+	setup_pcc_mapping $SINGLEAGT "$rule"
+	do_facet $SINGLEAGT $LCTL pcc list $MOUNT |
+		grep "mntpath: $MOUNT" || error "PCC backend has no mntpath"
+
+	do_facet $SINGLEAGT $LCTL set_param ${param}_iosize_mb=1 \
+		${param}_threshold=1M ${param}_threads_per_file=4
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $DIR/$tdir failed"
+
+	echo "a path below the mount point records the mount point"
+	do_facet $SINGLEAGT $LCTL pcc del $MOUNT $hsm_root ||
+		error "pcc del $hsm_root failed"
+	do_facet $SINGLEAGT env LFS_PCC_RW_OK=yes $LCTL pcc add $DIR/$tdir \
+		$hsm_root -p "$rule" ||
+		error "pcc add $hsm_root on $DIR/$tdir failed"
+	do_facet $SINGLEAGT $LCTL pcc list $MOUNT | grep "mntpath: $MOUNT\$" ||
+		error "PCC backend mntpath is not $MOUNT"
+	# spaces are escaped for the remote shell of do_facet
+	cmd="add\ $hsm_root.sub\ projid={101}"
+	cmd+="\ roid=$((HSM_ARCHIVE_NUMBER + 1))\ pccro=1\ mntpath="
+	do_facet $SINGLEAGT mkdir -p $hsm_root.sub
+	stack_trap "do_facet $SINGLEAGT rmdir $hsm_root.sub"
+	# only the client mount of $MOUNT, another mount rejects its mntpath
+	inst=$(do_facet $SINGLEAGT $LFS getname $MOUNT)
+	do_facet $SINGLEAGT $LCTL set_param llite.$inst.pcc="$cmd$DIR/$tdir" &&
+		error "kernel accepted mntpath $DIR/$tdir below $MOUNT"
+	do_facet $SINGLEAGT $LCTL set_param llite.$inst.pcc="$cmd$MOUNT" ||
+		error "kernel rejected mntpath $MOUNT"
+	do_facet $SINGLEAGT $LCTL pcc del $MOUNT $hsm_root.sub ||
+		error "pcc del $hsm_root.sub failed"
+
+	# file sizes relative to iosize, below threshold is a buffered copy
+	for size in 33554434 2097152 1293312 1048577 1048576 1048575 4096; do
+		echo "attach $size byte file"
+		rm -f $file
+		do_facet $SINGLEAGT dd if=/dev/urandom of=$file.src bs=$size \
+			count=1 iflag=fullblock ||
+			error "write $file.src failed"
+		do_facet $SINGLEAGT cp $file.src $file ||
+			error "copy to $file failed"
+		do_facet $SINGLEAGT $LCTL clear
+		do_facet $SINGLEAGT $LCTL set_param debug=+cache
+		pcc_dio_attach_check $file r $hsm_root
+		if (( size >= 1048576 )); then
+			do_facet $SINGLEAGT $LCTL dk | grep "DIO copied" ||
+				error "$size byte file not copied with DIO"
+		fi
+		do_facet $SINGLEAGT $LCTL clear
+		pcc_dio_attach_check $file w $hsm_root
+		if (( size >= 1048576 )); then
+			do_facet $SINGLEAGT $LCTL dk | grep "DIO copied" ||
+				error "$size byte RW file not copied with DIO"
+		fi
+	done
+
+	echo "re-attach after truncate removes the old PCC copy tail"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file.src bs=1M count=4 ||
+		error "write $file.src failed"
+	do_facet $SINGLEAGT cp $file.src $file || error "copy to $file failed"
+	pcc_dio_attach_check $file r $hsm_root
+	do_facet $SINGLEAGT $TRUNCATE $file.src 1572864 ||
+		error "truncate $file.src failed"
+	do_facet $SINGLEAGT $TRUNCATE $file 1572864 ||
+		error "truncate $file failed"
+	pcc_dio_attach_check $file r $hsm_root
+
+	echo "a failed DIO copy falls back to a buffered copy"
+	local helper=/usr/sbin/ll_fid_path_copy
+
+	if do_facet $SINGLEAGT test -x $helper; then
+		do_facet $SINGLEAGT chmod a-x $helper
+		stack_trap "do_facet $SINGLEAGT chmod a+x $helper"
+		pcc_dio_attach_check $file r $hsm_root
+		do_facet $SINGLEAGT chmod a+x $helper
+	fi
+
+	echo "iosize_mb=0 disables DIO"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_iosize_mb=0
+	do_facet $SINGLEAGT $LCTL clear
+	pcc_dio_attach_check $file r $hsm_root
+	do_facet $SINGLEAGT $LCTL dk | grep "DIO copied" &&
+		error "file copied with DIO when disabled"
+	return 0
+}
+run_test 50b "PCC attach copies data with DIO and tunables work"
+
+# A PCC-RO file is detached when it loses its layout lock, which concurrent
+# attaches can cause, so check the PCC copy made by the attach, not the state.
+pcc_copy_check() {
+	local src=$1
+	local file=$2
+	local hsm_root=$3
+	local lpcc_path
+
+	lpcc_path=$(lpcc_fid2path $hsm_root $file)
+	do_facet $SINGLEAGT cmp $src $lpcc_path ||
+		error "PCC copy $lpcc_path of $file differs"
+}
+
+test_50c() {
+	local file=$DIR/$tdir/$tfile
+	local hsm_root=$(hsm_root)
+	local param=llite.*.pcc_dio_attach_threshold
+	local old
+	local fid
+	local -a pids
+	local i
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	# the kernel runs the helper from this path only
+	do_facet $SINGLEAGT test -x /usr/sbin/ll_fid_path_copy ||
+		skip_env "/usr/sbin/ll_fid_path_copy not installed"
+
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n $param | head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param $param=$old"
+	do_facet $SINGLEAGT $LCTL set_param $param=1M
+	pcc_lru_pin
+
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ auto_attach=0\ pccrw=1\ pccro=1"
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $DIR/$tdir failed"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file.src bs=1M count=10 ||
+		error "write $file.src failed"
+	do_facet $SINGLEAGT cp $file.src $file || error "copy to $file failed"
+
+	echo "the helper refuses a mount path of another client mount"
+	fid=$(do_facet $SINGLEAGT $LFS path2fid $file)
+	do_facet $SINGLEAGT touch $TMP/$tfile.dst
+	stack_trap "do_facet $SINGLEAGT rm -f $TMP/$tfile.dst"
+	do_facet $SINGLEAGT ll_fid_path_copy -F $fid \
+		-l $MOUNT -n $FSNAME-badmount -p $TMP/$tfile.dst -s 1048576 &&
+		error "ll_fid_path_copy copied from the wrong mount"
+
+	echo "attach the same file from 4 processes"
+	for ((i = 0; i < 4; i++)); do
+		do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+			$file & pids[i]=$!
+	done
+	for ((i = 0; i < 4; i++)); do
+		wait ${pids[i]} || echo "attach $i failed: rc = $?"
+	done
+	pcc_copy_check $file.src $file $hsm_root
+	do_facet $SINGLEAGT cmp $file.src $file || error "$file differs"
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "detach $file failed"
+
+	echo "attach 4 files at once"
+	for ((i = 0; i < 4; i++)); do
+		do_facet $SINGLEAGT cp $file.src $file.$i ||
+			error "copy to $file.$i failed"
+	done
+	for ((i = 0; i < 4; i++)); do
+		do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+			$file.$i & pids[i]=$!
+	done
+	for ((i = 0; i < 4; i++)); do
+		wait ${pids[i]} || error "attach $file.$i failed"
+	done
+	for ((i = 0; i < 4; i++)); do
+		pcc_copy_check $file.src $file.$i $hsm_root
+	done
+	for ((i = 0; i < 4; i++)); do
+		do_facet $SINGLEAGT cmp $file.src $file.$i ||
+			error "$file.$i differs"
+		do_facet $SINGLEAGT $LFS pcc detach -k $file.$i ||
+			error "detach $file.$i failed"
+	done
+}
+run_test 50c "Parallel PCC attach with DIO copy"
 
 test_96() {
 	local loopfile="$TMP/$tfile"

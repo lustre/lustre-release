@@ -95,6 +95,8 @@
 #endif
 #include <linux/namei.h>
 #include <linux/mount.h>
+#include <linux/sched/signal.h>
+#include <linux/umh.h>
 
 #include "llite_internal.h"
 #include "pcc.h"
@@ -115,6 +117,9 @@ int pcc_super_init(struct pcc_super *super)
 	INIT_LIST_HEAD(&super->pccs_datasets);
 	super->pccs_generation = 1;
 	super->pccs_async_threshold = PCC_DEFAULT_ASYNC_THRESHOLD;
+	super->pccs_dio_attach_threshold = PCC_DIO_ATTACH_THRESHOLD_DEFAULT;
+	super->pccs_dio_attach_iosize = PCC_DIO_ATTACH_IOSIZE_DEFAULT;
+	super->pccs_dio_attach_threads = PCC_DIO_ATTACH_THREADS_DEFAULT;
 	super->pccs_mode = 0400;
 	super->pccs_enable_rw = false;
 	super->pccs_enable_ro = true;
@@ -584,6 +589,15 @@ static int pcc_id_parse(struct pcc_cmd *cmd, const char *id)
 	return rc;
 }
 
+static bool pathname_is_valid(const char *pathname)
+{
+	/* Needs to be absolute path */
+	if (pathname == NULL || strlen(pathname) == 0 ||
+	    strlen(pathname) >= PATH_MAX || pathname[0] != '/')
+		return false;
+	return true;
+}
+
 static int
 pcc_parse_value_pair(struct pcc_cmd *cmd, char *buffer)
 {
@@ -687,6 +701,10 @@ pcc_parse_value_pair(struct pcc_cmd *cmd, char *buffer)
 			cmd->u.pccc_add.pccc_flags |= PCC_DATASET_PROJ_QUOTA;
 		else
 			cmd->u.pccc_add.pccc_flags &= ~PCC_DATASET_PROJ_QUOTA;
+	} else if (strcmp(key, PCC_CMDNAME_MNTPATH) == 0) {
+		if (!pathname_is_valid(val))
+			RETURN(-EINVAL);
+		cmd->u.pccc_add.pccc_lu_pathname = val;
 	} else if (strcmp(key, PCC_YAML_HSMTOOL) == 0) {
 		cmd->u.pccc_add.pccc_hsmtool_type = hsmtool_string2type(val);
 		if (cmd->u.pccc_add.pccc_hsmtool_type != HSMTOOL_POSIX_V1 &&
@@ -1040,6 +1058,33 @@ pcc_dataset_flags_check(struct pcc_super *super, struct pcc_cmd *cmd)
 	return 0;
 }
 
+/*
+ * The DIO copy helper opens the Lustre file by handle relative to @pathname,
+ * so it must be the root of a mount of this filesystem.  For a path below
+ * it, the helper's lookup could wait on the lock of a directory that the
+ * open starting the attach holds.
+ */
+static int pcc_dataset_mntpath_check(struct pcc_super *super,
+				     const char *pathname)
+{
+	struct ll_sb_info *sbi = container_of(super, struct ll_sb_info,
+					      ll_pcc_super);
+	struct path path;
+	int rc;
+
+	rc = kern_path(pathname, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
+	if (rc)
+		return rc;
+
+	if (path.dentry != path.mnt->mnt_root ||
+	    path.dentry->d_sb->s_magic != LL_SUPER_MAGIC ||
+	    ll_s2sbi(path.dentry->d_sb) != sbi)
+		rc = -EINVAL;
+	path_put(&path);
+
+	return rc;
+}
+
 /**
  * pcc_dataset_add - Add a Cache policy to control which files need be
  * cached and where it will be cached.
@@ -1072,6 +1117,27 @@ pcc_dataset_add(struct pcc_super *super, struct pcc_cmd *cmd)
 		return rc;
 	}
 	strscpy(dataset->pccd_pathname, pathname, PATH_MAX);
+	if (cmd->u.pccc_add.pccc_lu_pathname) {
+		const char *mntpath = cmd->u.pccc_add.pccc_lu_pathname;
+
+		rc = pcc_dataset_mntpath_check(super, mntpath);
+		if (rc) {
+			CWARN("%s: PCC mntpath %s is not a client mount point: rc = %d\n",
+			      container_of(super, struct ll_sb_info,
+					   ll_pcc_super)->ll_fsname,
+			      mntpath, rc);
+			path_put(&dataset->pccd_path);
+			OBD_FREE_PTR(dataset);
+			return rc;
+		}
+		OBD_STRDUP(dataset->pccd_lu_pathname,
+			   cmd->u.pccc_add.pccc_lu_pathname);
+		if (!dataset->pccd_lu_pathname) {
+			path_put(&dataset->pccd_path);
+			OBD_FREE_PTR(dataset);
+			return -ENOMEM;
+		}
+	}
 	dataset->pccd_rwid = cmd->u.pccc_add.pccc_rwid;
 	dataset->pccd_roid = cmd->u.pccc_add.pccc_roid;
 	dataset->pccd_flags = cmd->u.pccc_add.pccc_flags;
@@ -1146,6 +1212,7 @@ void pcc_dataset_free(struct kref *kref)
 
 	pcc_dataset_rule_fini(&dataset->pccd_rule);
 	path_put(&dataset->pccd_path);
+	OBD_FREE_STR(dataset->pccd_lu_pathname);
 	OBD_FREE_PTR(dataset);
 }
 
@@ -1190,6 +1257,9 @@ pcc_dataset_dump(struct pcc_dataset *dataset, struct seq_file *m)
 	seq_printf(m, "    " PCC_YAML_FLAGS ": %x\n", dataset->pccd_flags);
 	seq_printf(m, "    " PCC_YAML_AUTOCACHE ": %s\n",
 		   dataset->pccd_rule.pmr_conds_str);
+	if (dataset->pccd_lu_pathname)
+		seq_printf(m, "    " PCC_YAML_MNTPATH ": %s\n",
+			   dataset->pccd_lu_pathname);
 }
 
 int
@@ -1225,15 +1295,6 @@ void pcc_super_fini(struct pcc_super *super)
 {
 	pcc_remove_datasets(super);
 	put_cred(super->pccs_cred);
-}
-
-static bool pathname_is_valid(const char *pathname)
-{
-	/* Needs to be absolute path */
-	if (pathname == NULL || strlen(pathname) == 0 ||
-	    strlen(pathname) >= PATH_MAX || pathname[0] != '/')
-		return false;
-	return true;
 }
 
 static struct pcc_cmd *
@@ -3795,7 +3856,7 @@ static int pcc_filp_write(struct file *filp, const void *buf, ssize_t count,
 	return 0;
 }
 
-static ssize_t pcc_copy_data(struct file *src, struct file *dst)
+static ssize_t pcc_copy_data_buffered(struct file *src, struct file *dst)
 {
 	size_t buf_len = PCC_COPY_BUFFER_BYTES;
 	struct inode *inode = file_inode(src);
@@ -3847,6 +3908,276 @@ static ssize_t pcc_copy_data(struct file *src, struct file *dst)
 out_free:
 	OBD_FREE_LARGE(buf, buf_len);
 	RETURN(rc);
+}
+
+/*
+ * A running DIO copy helper.  The usermode helper code drops the helper's
+ * reference with its subprocess_info when the helper exits, which may be
+ * after pcc_copy_data_dio() returns if its wait was interrupted, so the
+ * helper arguments are kept here as well.
+ */
+struct pcc_dio_copy {
+	spinlock_t	 pdc_lock;
+	atomic_t	 pdc_refcount;
+	/* the helper pid, once it has started */
+	struct pid	*pdc_pid;
+	/* the helper is killed, or must not start */
+	bool		 pdc_killed;
+	char		*pdc_argv[18];
+	char		*pdc_lu_pathname;
+	char		*pdc_mount_name;
+	char		*pdc_pcc_pathname;
+	char		 pdc_fid[FID_LEN + 1];
+	char		 pdc_iosize[16];
+	char		 pdc_threads[16];
+	char		 pdc_dst_ino[48];
+};
+
+static void pcc_dio_copy_put(struct pcc_dio_copy *pdc)
+{
+	if (!atomic_dec_and_test(&pdc->pdc_refcount))
+		return;
+
+	put_pid(pdc->pdc_pid);
+	OBD_FREE_STR(pdc->pdc_lu_pathname);
+	OBD_FREE_STR(pdc->pdc_mount_name);
+	OBD_FREE(pdc->pdc_pcc_pathname, PATH_MAX);
+	OBD_FREE_PTR(pdc);
+	/* taken in pcc_copy_data_dio(), see there */
+	module_put(THIS_MODULE);
+}
+
+/*
+ * Runs in the helper process before exec.  Drop CAP_SYS_RESOURCE as the
+ * kernel copy does with pccs_cred, so that the helper does not override
+ * the quota limits of the PCC backend.  Record
+ * the helper pid so that pcc_dio_copy_kill() can kill it, unless it has
+ * already been called.  Both check under pdc_lock, so one sees the other.
+ */
+static int pcc_dio_copy_init(struct subprocess_info *info, struct cred *new)
+{
+	struct pcc_dio_copy *pdc = info->data;
+	int rc = 0;
+
+	cap_lower(new->cap_bset, CAP_SYS_RESOURCE);
+	cap_lower(new->cap_inheritable, CAP_SYS_RESOURCE);
+	cap_lower(new->cap_permitted, CAP_SYS_RESOURCE);
+	cap_lower(new->cap_effective, CAP_SYS_RESOURCE);
+
+	spin_lock(&pdc->pdc_lock);
+	if (pdc->pdc_killed)
+		rc = -EINTR;
+	else
+		pdc->pdc_pid = get_task_pid(current, PIDTYPE_PID);
+	spin_unlock(&pdc->pdc_lock);
+
+	return rc;
+}
+
+static void pcc_dio_copy_cleanup(struct subprocess_info *info)
+{
+	pcc_dio_copy_put(info->data);
+}
+
+/* Kill the DIO copy helper, or keep it from starting */
+static void pcc_dio_copy_kill(struct pcc_dio_copy *pdc)
+{
+	spin_lock(&pdc->pdc_lock);
+	pdc->pdc_killed = true;
+	if (pdc->pdc_pid)
+		kill_pid(pdc->pdc_pid, SIGKILL, 1);
+	spin_unlock(&pdc->pdc_lock);
+}
+
+/*
+ * Copy the file data with DIO using the usermode helper ll_fid_path_copy.
+ * DIO cannot be done from kernel buffers, and multi-threaded buffered I/O
+ * to one file does not scale.  The helper opens the Lustre file by FID,
+ * because the path used by the application may not be valid in the helper
+ * mount namespace (containers).
+ *
+ * Return: the number of bytes copied, or a negative errno on error.
+ */
+static ssize_t pcc_copy_data_dio(struct inode *inode, struct file *dst,
+				 struct pcc_dataset *dataset, loff_t size)
+{
+	static char *envp[] = {
+		"HOME=/",
+		"PATH=/sbin:/bin:/usr/sbin:/usr/bin",
+		NULL
+	};
+	struct pcc_super *super = ll_i2pccs(inode);
+	u32 iosize = READ_ONCE(super->pccs_dio_attach_iosize);
+	struct subprocess_info *info;
+	struct pcc_dio_copy *pdc;
+	struct kstat stat;
+	char **argv;
+	ssize_t rc;
+	int len;
+
+	ENTRY;
+
+	OBD_ALLOC_PTR(pdc);
+	if (!pdc)
+		RETURN(-ENOMEM);
+	/*
+	 * The helper may outlive the Lustre mount if the wait is interrupted,
+	 * and its argv[], envp[] and the init and cleanup functions are in
+	 * this module, so hold it until the last pdc reference is dropped.
+	 */
+	__module_get(THIS_MODULE);
+	spin_lock_init(&pdc->pdc_lock);
+	atomic_set(&pdc->pdc_refcount, 1);
+
+	OBD_STRDUP(pdc->pdc_lu_pathname, dataset->pccd_lu_pathname);
+	/* the helper checks that pdc_lu_pathname is this client mount */
+	OBD_STRDUP(pdc->pdc_mount_name,
+		   kobject_name(&ll_i2sbi(inode)->ll_kset.kobj));
+	OBD_ALLOC(pdc->pdc_pcc_pathname, PATH_MAX);
+	if (!pdc->pdc_lu_pathname || !pdc->pdc_mount_name ||
+	    !pdc->pdc_pcc_pathname)
+		GOTO(out_put, rc = -ENOMEM);
+
+	len = snprintf(pdc->pdc_pcc_pathname, PATH_MAX, "%s/",
+		       dataset->pccd_pathname);
+	rc = pcc_fid2dataset_path(dataset, pdc->pdc_pcc_pathname + len,
+				  PATH_MAX - len, ll_inode2fid(inode));
+	if (rc <= 0 || rc >= PATH_MAX - len)
+		GOTO(out_put, rc = -ENOENT);
+
+	/*
+	 * The helper looks up the PCC file path again, in the init mount
+	 * namespace, so pass the device and inode for it to check.
+	 */
+	rc = ll_vfs_getattr(&dst->f_path, &stat, STATX_INO,
+			    AT_STATX_SYNC_AS_STAT);
+	if (rc)
+		GOTO(out_put, rc);
+	snprintf(pdc->pdc_dst_ino, sizeof(pdc->pdc_dst_ino), "%u:%u:%llu",
+		 MAJOR(stat.dev), MINOR(stat.dev),
+		 (unsigned long long)stat.ino);
+
+	/* no need for a buffer larger than the file */
+	if (iosize > size)
+		iosize = round_up(size, PCC_DIO_ATTACH_IOSIZE_MIN);
+	snprintf(pdc->pdc_fid, sizeof(pdc->pdc_fid), DFID,
+		 PFID(ll_inode2fid(inode)));
+	snprintf(pdc->pdc_iosize, sizeof(pdc->pdc_iosize), "%u", iosize);
+	snprintf(pdc->pdc_threads, sizeof(pdc->pdc_threads), "%u",
+		 READ_ONCE(super->pccs_dio_attach_threads));
+
+	argv = pdc->pdc_argv;
+	*argv++ = PCC_DIO_ATTACH_HELPER;
+	*argv++ = "-F";
+	*argv++ = pdc->pdc_fid;
+	*argv++ = "-l";
+	*argv++ = pdc->pdc_lu_pathname;
+	*argv++ = "-n";
+	*argv++ = pdc->pdc_mount_name;
+	*argv++ = "-p";
+	*argv++ = pdc->pdc_pcc_pathname;
+	*argv++ = "-i";
+	*argv++ = pdc->pdc_dst_ino;
+	*argv++ = "-s";
+	*argv++ = pdc->pdc_iosize;
+	*argv++ = "-t";
+	*argv++ = pdc->pdc_threads;
+	*argv++ = "-d";
+	*argv = NULL;
+
+	info = call_usermodehelper_setup(pdc->pdc_argv[0], pdc->pdc_argv,
+					 envp, GFP_KERNEL, pcc_dio_copy_init,
+					 pcc_dio_copy_cleanup, pdc);
+	if (!info)
+		GOTO(out_put, rc = -ENOMEM);
+	/* pcc_dio_copy_cleanup() drops this reference */
+	atomic_inc(&pdc->pdc_refcount);
+
+	/*
+	 * The copy of a large file can take minutes, so allow the attach
+	 * to be killed, as the buffered copy can be.  The helper keeps
+	 * running if the wait is interrupted, so kill it then.
+	 */
+	rc = call_usermodehelper_exec(info, UMH_WAIT_PROC | UMH_KILLABLE);
+	if (rc == -ERESTARTSYS) {
+		pcc_dio_copy_kill(pdc);
+		GOTO(out_put, rc = -EINTR);
+	}
+	if (rc == -ENOENT)
+		GOTO(out_put, rc);
+	if (rc != 0) {
+		/* rc > 0 is the helper exit status, not an errno */
+		rc = rc < 0 ? rc : -EIO;
+		CWARN("%s: DIO copy of "DFID" to PCC file %s failed, Lustre mount %s, iosize %s, threads %s, use buffered copy: rc = %zd\n",
+		      ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
+		      pdc->pdc_pcc_pathname, pdc->pdc_lu_pathname,
+		      pdc->pdc_iosize, pdc->pdc_threads, rc);
+		GOTO(out_put, rc);
+	}
+
+	CDEBUG(D_CACHE, "%s: DIO copied "DFID" to %s, iosize %s, threads %s\n",
+	       ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
+	       pdc->pdc_pcc_pathname, pdc->pdc_iosize, pdc->pdc_threads);
+
+	/* the helper truncated the PCC file to the size it copied */
+	rc = i_size_read(file_inode(dst));
+	if (rc != size) {
+		CWARN("%s: DIO copy of "DFID" to PCC file %s has %zd of %lld bytes, use buffered copy\n",
+		      ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
+		      pdc->pdc_pcc_pathname, rc, size);
+		rc = -EIO;
+	}
+out_put:
+	pcc_dio_copy_put(pdc);
+
+	RETURN(rc);
+}
+
+/*
+ * "lfs pcc attach" does not stat the file, so glimpse the size used to
+ * choose the copy method, rather than use a stale SOM or zero i_size.
+ */
+static loff_t pcc_attach_size(struct inode *inode)
+{
+	if (ll_glimpse_size(inode) == 0)
+		return i_size_read(inode);
+
+	return max_t(loff_t, i_size_read(inode),
+		     ll_i2info(inode)->lli_lazysize);
+}
+
+static ssize_t pcc_copy_data(struct file *src, struct file *dst,
+			     struct pcc_dataset *dataset)
+{
+	struct inode *inode = file_inode(src);
+	struct pcc_super *super = ll_i2pccs(inode);
+	loff_t size = pcc_attach_size(inode);
+	ssize_t rc;
+
+	/*
+	 * Use DIO for files of at least pccs_dio_attach_threshold bytes.
+	 * Encrypted files are copied in the kernel so that the PCC copy
+	 * keeps the ciphertext, see S_PCCCOPY.
+	 */
+	if (!dataset->pccd_lu_pathname || IS_ENCRYPTED(inode) ||
+	    !READ_ONCE(super->pccs_dio_attach_iosize) || size == 0 ||
+	    size < READ_ONCE(super->pccs_dio_attach_threshold))
+		return pcc_copy_data_buffered(src, dst);
+
+	rc = pcc_copy_data_dio(inode, dst, dataset, size);
+	/*
+	 * Fall back to a buffered copy if the helper is not installed or
+	 * fails, e.g. if the PCC backend does not support O_DIRECT.  The
+	 * buffered copy overwrites any partial data from the helper.
+	 */
+	if (rc < 0 && rc != -EINTR) {
+		CDEBUG(D_CACHE, "%s: DIO copy failed, use buffered copy for "DFID": rc = %zd\n",
+		       ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
+		       rc);
+		rc = pcc_copy_data_buffered(src, dst);
+	}
+
+	return rc;
 }
 
 static int pcc_attach_data_archive(struct file *file, struct inode *inode,
@@ -3908,7 +4239,7 @@ static int pcc_attach_data_archive(struct file *file, struct inode *inode,
 		direct = true;
 	}
 
-	ret = pcc_copy_data(file, pcc_file);
+	ret = pcc_copy_data(file, pcc_file, dataset);
 	if (direct)
 		file->f_flags |= O_DIRECT;
 
