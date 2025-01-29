@@ -281,10 +281,10 @@ static int osd_trans_stop(const struct lu_env *env, struct dt_device *dt,
 			  struct thandle *th)
 {
 	struct osd_device *osd = osd_dt_dev(th->th_dev);
-	bool sync = (th->th_sync != 0);
 	struct osd_thandle *oh;
 	LIST_HEAD(unlinked);
 	uint64_t txg;
+	bool sync;
 	int rc;
 
 	ENTRY;
@@ -317,6 +317,7 @@ static int osd_trans_stop(const struct lu_env *env, struct dt_device *dt,
 		       osd->od_svname, rc);
 
 	osd_trans_stop_cb(oh, rc);
+	sync = (th->th_sync != 0); /* hook functions might modify th_sync */
 
 	LASSERT(oh->ot_tx);
 	txg = oh->ot_tx->tx_txg;

@@ -78,6 +78,24 @@ test_0d() {
 }
 run_test 0d "expired recovery with no clients"
 
+test_0e() {
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 to sync new client's first update"
+
+	remount_client $MOUNT
+	local peer_committed1=$($LCTL get_param -n \
+				mdc.$FSNAME-MDT0000-mdc-[^M]*.import |
+				awk '/peer_committed/ { print $2 }')
+	$MULTIOP $DIR/$tfile Oc
+	local peer_committed2=$($LCTL get_param -n \
+				mdc.$FSNAME-MDT0000-mdc-[^M]*.import |
+				awk '/peer_committed/ { print $2 }')
+	# first mdd_create after mount should be synchronous
+	(( peer_committed1 < peer_committed2 )) ||
+		error "exp_need_sync did not work"
+}
+run_test 0e "test exp_need_sync flag for new client export"
+
 test_1() {
 	replay_barrier $SINGLEMDS
 	mcreate $DIR/$tfile

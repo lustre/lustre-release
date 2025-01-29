@@ -118,6 +118,9 @@ int dt_txn_hook_stop(const struct lu_env *env, struct thandle *th)
 		rc = cb->dtc_txn_stop(env, dtc_th, cb->dtc_cookie);
 		if (rc < 0)
 			break;
+		/* top thandle could get sync flag, transfer to sub thandle */
+		if (dtc_th->th_sync)
+			th->th_sync = 1;
 	}
 	return rc;
 }
