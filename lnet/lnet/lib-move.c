@@ -1475,6 +1475,20 @@ lnet_dev_prio_of_md(struct lnet_ni *ni, struct lnet_device_id *dev_id)
 	return ni->ni_net->net_lnd->lnd_get_dev_prio(ni, dev_id);
 }
 
+/*
+ * GPU memory needs an LND with GDS support, and kernel P2PDMA memory
+ * also needs a device that can map it. Any other NI would send garbage.
+ */
+static inline bool
+lnet_ni_can_send_p2p(struct lnet_ni *ni, struct lnet_device_id *dev_id)
+{
+	if (!ni->ni_net || !ni->ni_net->net_lnd ||
+	    !ni->ni_net->net_lnd->lnd_get_dev_prio)
+		return false;
+
+	return dev_id->ldi_type != LNET_DEV_TYPE_P2P || ni->ni_p2pdma;
+}
+
 static struct lnet_ni *
 lnet_get_best_ni(struct lnet_net *local_net, struct lnet_ni *best_ni,
 		 struct lnet_peer *peer, struct lnet_peer_net *peer_net,
@@ -1491,18 +1505,19 @@ lnet_get_best_ni(struct lnet_net *local_net, struct lnet_ni *best_ni,
 	int best_ni_fatal;
 	struct lnet_device_id dev_id = { .ldi_type = LNET_DEV_TYPE_NONE };
 	struct page *page = lnet_get_first_page(&md, offset);
+	bool is_p2p = lnet_md_is_p2p(md);
 
-	if (lnet_md_is_p2p(md))
+	if (is_p2p)
 		lnet_get_device_id(page, &dev_id);
 
 	/*
 	 * If there is no peer_ni that we can send to on this network,
 	 * then there is no point in looking for a new best_ni here.
-	*/
+	 */
 	if (!lnet_get_next_peer_ni_locked(peer, peer_net, NULL))
 		return best_ni;
 
-	if (best_ni == NULL) {
+	if (!best_ni) {
 		best_sel_prio = LNET_MAX_SELECTION_PRIORITY;
 		shortest_distance = UINT_MAX;
 		best_dev_prio = UINT_MAX;
@@ -1526,6 +1541,9 @@ lnet_get_best_ni(struct lnet_net *local_net, struct lnet_ni *best_ni,
 		int ni_fatal;
 		__u32 ni_sel_prio;
 		unsigned int ni_dev_prio;
+
+		if (is_p2p && !lnet_ni_can_send_p2p(ni, &dev_id))
+			continue;
 
 		ni_credits = atomic_read(&ni->ni_tx_credits);
 		ni_healthv = atomic_read(&ni->ni_healthv);
