@@ -708,7 +708,8 @@ static ssize_t grant_shrink_interval_show(struct kobject *kobj,
 	struct obd_device *obd = container_of(kobj, struct obd_device,
 					      obd_kset.kobj);
 
-	return sprintf(buf, "%lld\n", obd->u.cli.cl_grant_shrink_interval);
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 obd->u.cli.cl_grant_shrink_interval);
 }
 
 static ssize_t grant_shrink_interval_store(struct kobject *kobj,
@@ -718,23 +719,49 @@ static ssize_t grant_shrink_interval_store(struct kobject *kobj,
 {
 	struct obd_device *obd = container_of(kobj, struct obd_device,
 					      obd_kset.kobj);
-	unsigned int val;
+	timeout_t val;
 	int rc;
 
-	rc = kstrtouint(buffer, 0, &val);
+	rc = kstrtoint(buffer, 0, &val);
 	if (rc)
 		return rc;
 
-	if (val == 0)
-		return -ERANGE;
+	rc = osc_grant_shrink_interval_set(&obd->u.cli, val);
 
-	obd->u.cli.cl_grant_shrink_interval = val;
-	osc_update_next_shrink(&obd->u.cli);
-	osc_schedule_grant_work();
-
-	return count;
+	return rc ?: count;
 }
 LUSTRE_RW_ATTR(grant_shrink_interval);
+
+static ssize_t grant_shrink_next_show(struct kobject *kobj,
+				      struct attribute *attr,
+				      char *buf)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+
+	return scnprintf(buf, PAGE_SIZE, "%lld\n",
+			 obd->u.cli.cl_next_shrink_grant - ktime_get_seconds());
+}
+
+static ssize_t grant_shrink_next_store(struct kobject *kobj,
+				       struct attribute *attr,
+				       const char *buffer,
+				       size_t count)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	timeout_t val;
+	int rc;
+
+	rc = kstrtoint(buffer, 0, &val);
+	if (rc)
+		return rc;
+
+	rc = osc_grant_shrink_next_set(&obd->u.cli, val);
+
+	return rc ?: count;
+}
+LUSTRE_RW_ATTR(grant_shrink_next);
 
 LUSTRE_OBD_UINT_PARAM_ATTR(at_min);
 LUSTRE_OBD_UINT_PARAM_ATTR(at_max);
@@ -759,6 +786,7 @@ static struct attribute *mdc_attrs[] = {
 	&lustre_attr_ping.attr,
 	&lustre_attr_grant_shrink.attr,
 	&lustre_attr_grant_shrink_interval.attr,
+	&lustre_attr_grant_shrink_next.attr,
 	&lustre_attr_cur_lost_grant_bytes.attr,
 	&lustre_attr_cur_dirty_grant_bytes.attr,
 	&lustre_attr_cur_grant_bytes.attr,

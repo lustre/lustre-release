@@ -375,8 +375,11 @@ struct client_obd {
 	long			cl_reserved_grant;
 	wait_queue_head_t	cl_cache_waiters; /* waiting for cache/grant */
 	time64_t		cl_next_shrink_grant;	/* seconds */
-	struct list_head	cl_grant_chain;
-	time64_t		cl_grant_shrink_interval; /* seconds */
+	struct delayed_work	cl_grant_work;	/* returns idle grant */
+	timeout_t		cl_grant_shrink_interval; /* seconds */
+	/* not bitfields: set by the grant work without a common lock */
+	bool			cl_grant_shrink_interval_inited;
+	bool			cl_grant_work_started;
 
 	/* A chunk is an optimal size used by osc_extent to determine
 	 * the extent size. A chunk is max(PAGE_SIZE, OST block size)

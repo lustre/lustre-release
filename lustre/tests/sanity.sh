@@ -13707,18 +13707,19 @@ test_64h() {
 	save_lustre_params client "osc.*OST0000*.grant_shrink_interval" >> $p
 	stack_trap "restore_lustre_params < $p; rm -f $p" EXIT
 	$LCTL set_param osc.*OST0000*.grant_shrink=1
-	$LCTL set_param osc.*OST0000*.grant_shrink_interval=10
 
-	$LFS setstripe -c 1 -i 0 $DIR/$tfile
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
 	stack_trap "rm -f $DIR/$tfile"
 	dd if=/dev/zero of=$DIR/$tfile bs=1M count=10 oflag=sync
 
 	# drop cache so that coming read would do rpc
 	cancel_lru_locks osc
 
-	# shrink interval is set to 10, pause for 7 seconds so that
-	# grant thread did not wake up yet but coming read entered
-	# shrink mode for rpc (osc_should_shrink_grant())
+	# Arm the grant work here, not before the write: the interval counts
+	# from this point, so after 7 seconds the grant thread has not woken
+	# yet but the coming read enters shrink mode for rpc
+	# (osc_should_shrink_grant())
+	$LCTL set_param osc.*OST0000*.grant_shrink_interval=10
 	sleep 7
 
 	declare -a cur_grant_bytes
@@ -13749,7 +13750,7 @@ test_64i() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 	remote_ost_nodsh && skip "remote OSTs with nodsh"
 
-	$LFS setstripe -c 1 -i 0 $DIR/$tfile
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
 	stack_trap "rm -f $DIR/$tfile"
 
 	dd if=/dev/zero of=$DIR/$tfile bs=1M count=64
@@ -13774,6 +13775,9 @@ test_64i() {
 	do_facet ost1 dmesg | tac | sed "/$testid/,$ d" |
 		grep "GRANT, real grant" &&
 		error "client has more grants then it owns" || true
+
+	# clean up lost grants
+	$MULTIOP $DIR/$tfile oO_RDWR:O_SYNC:w4096c
 }
 run_test 64i "shrink on reconnect"
 

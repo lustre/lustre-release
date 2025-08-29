@@ -1,0 +1,71 @@
+.TH GRANT_SHRINK_NEXT 4 2026-12-04 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+grant_shrink_next \- seconds until a client next returns unused grant
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param osc." FSNAME -OST*.grant_shrink_next
+.SY
+.BI "lctl set_param osc." FSNAME -OST*.grant_shrink_next= SECONDS
+.SY
+.BI "lctl set_param mdc." FSNAME -MDT*.grant_shrink_next= SECONDS
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+per import (OSC, MDC)
+.TP
+.B Default
+derived from
+.BR grant_shrink_interval (4)
+.TP
+.B Valid Range
+0 and above
+.SH DESCRIPTION
+A target grants space to each client so that the client can cache writes
+without running out of space.  A client that does not write for a while
+returns part of its unused grant to the target.
+.B grant_shrink_next
+is the number of seconds until the client next checks whether to return
+grant to the target.
+.PP
+Writing a number of seconds sets the delay before the next check.
+Writing
+.B 0
+checks at once.
+Only unused grant is returned.
+Grant held for dirty data is kept.
+.SH NOTES
+.IP \(bu 2
+Grant is returned only while the import is FULL.
+.IP \(bu 2
+Every write sets the next check back to a full interval, so a delay
+written here holds only while the client is not writing.
+.IP \(bu 2
+The client checks at least once per
+.BR grant_shrink_interval (4),
+which is shorter when the target is small or nearly full.
+.SH EXAMPLES
+.SS Show the time until the next grant shrink:
+.EX
+.B # lctl get_param osc.*.grant_shrink_next
+.EE
+.SS Return unused grant now:
+.EX
+.B # lctl set_param osc.*.grant_shrink_next=0
+.EE
+.SS Return unused grant in 60 seconds:
+.EX
+.B # lctl set_param osc.testfs-OST0005*.grant_shrink_next=60
+.EE
+.SH AVAILABILITY
+.B grant_shrink_next
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" commit 2.17.62
+.SH SEE ALSO
+.BR grant_shrink_interval (4),
+.BR lctl (8)

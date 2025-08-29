@@ -3103,6 +3103,8 @@ int mdc_setup(struct obd_device *obd, struct lustre_cfg *cfg)
 
 	obd->u.cli.cl_dom_min_inline_repsize = MDC_DOM_DEF_INLINE_REPSIZE;
 	obd->u.cli.cl_lsom_update = true;
+	/* MDT size says little about DoM space: do not derive the interval */
+	obd->u.cli.cl_grant_shrink_interval_inited = true;
 
 	ns_register_cancel(obd->obd_namespace, mdc_cancel_weight);
 

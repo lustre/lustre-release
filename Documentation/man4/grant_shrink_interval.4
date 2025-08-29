@@ -1,0 +1,59 @@
+.TH GRANT_SHRINK_INTERVAL 4 2026-12-03 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+grant_shrink_interval \- seconds before an idle client returns its grant
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param osc." FSNAME -OST*.grant_shrink_interval
+.SY
+.BI "lctl set_param osc." FSNAME -OST*.grant_shrink_interval= SECONDS
+.SY
+.BI "lctl set_param mdc." FSNAME -MDT*.grant_shrink_interval= SECONDS
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+per import (OSC, MDC)
+.TP
+.B Default
+For an OSC, the OST size in GiB as seconds, at least 30 and at most 1200.
+For an MDC, 1200.
+.TP
+.B Valid Range
+1 and above
+.SH DESCRIPTION
+A target grants space to each client so that the client can cache writes
+without running out of space.
+.B grant_shrink_interval
+is the number of seconds that a client must not write to the target before
+it returns the grant that it does not need.
+.PP
+An OSC sets the default from the size of the OST when it first connects, so
+that the grant held on a small OST, which can fill quickly, is returned
+sooner.  When the OST has less than 25 percent free space, the interval used
+is reduced in proportion to its free space, but not below 30 seconds.
+.PP
+A value written to
+.B grant_shrink_interval
+replaces the value derived from the OST size until the client is unmounted.
+.SH EXAMPLES
+.SS Show the interval of every OSC:
+.EX
+.B # lctl get_param osc.*.grant_shrink_interval
+.EE
+.SS Return idle grant to the OSTs after 5 minutes:
+.EX
+.B # lctl set_param osc.*.grant_shrink_interval=300
+.EE
+.SH AVAILABILITY
+.B grant_shrink_interval
+is part of the
+.BR lustre (7)
+filesystem package since release 1.8.2.
+.\" commit 1.6.1-2672-g492f2f801f
+Its default is derived from the OST size since release 2.18.0.
+.SH SEE ALSO
+.BR grant_shrink_next (4),
+.BR lctl (8)

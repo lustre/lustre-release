@@ -778,13 +778,42 @@ static void osc_announce_cached(struct client_obd *cli, struct obdo *oa,
 	       oa->o_grant, cli->cl_lost_grant);
 }
 
+static void osc_update_shrink_after(struct client_obd *cli,
+				    timeout_t shrink_interval_sec)
+{
+	cli->cl_next_shrink_grant = ktime_get_seconds() + shrink_interval_sec;
+
+	CDEBUG(D_CACHE, "%s: next time %lld to shrink grant\n",
+	       cli_name(cli), cli->cl_next_shrink_grant);
+}
+
 void osc_update_next_shrink(struct client_obd *cli)
 {
-	cli->cl_next_shrink_grant = ktime_get_seconds() +
-				    cli->cl_grant_shrink_interval;
+	struct obd_device *obd = container_of(cli, struct obd_device, u.cli);
+	struct obd_statfs *osfs = &obd->obd_osfs;
+	timeout_t shrink_interval = cli->cl_grant_shrink_interval;
 
-	CDEBUG(D_CACHE, "next time %lld to shrink grant\n",
-	       cli->cl_next_shrink_grant);
+	u64 free_pct;
+
+	/* When the OST has less than GRANT_SHRINK_FREE_PCT free space, reduce
+	 * the interval in proportion to its free space, so clients release
+	 * grant more quickly and avoid out-of-space errors.
+	 */
+	if (shrink_interval <= GRANT_SHRINK_INTERVAL_MIN || !osfs->os_blocks)
+		goto out;
+
+	free_pct = div64_u64(osfs->os_bavail * 100, osfs->os_blocks);
+	if (free_pct < GRANT_SHRINK_FREE_PCT) {
+		shrink_interval = max_t(timeout_t,
+					shrink_interval * free_pct /
+					GRANT_SHRINK_FREE_PCT,
+					GRANT_SHRINK_INTERVAL_MIN);
+		CDEBUG(D_CACHE, "%s: shrink interval %d to %d\n",
+		       obd->obd_name, cli->cl_grant_shrink_interval,
+		       shrink_interval);
+	}
+out:
+	osc_update_shrink_after(cli, shrink_interval);
 }
 EXPORT_SYMBOL(osc_update_next_shrink);
 
@@ -802,16 +831,6 @@ static void osc_update_grant(struct client_obd *cli, struct ost_body *body)
 		__osc_update_grant(cli, body->oa.o_grant);
 	}
 }
-
-/*
- * grant thread data for shrinking space.
- */
-struct grant_thread_data {
-	struct list_head	gtd_clients;
-	struct mutex		gtd_mutex;
-	unsigned long		gtd_stopped:1;
-};
-static struct grant_thread_data client_gtd;
 
 static int osc_shrink_grant_interpret(const struct lu_env *env,
 				      struct ptlrpc_request *req,
@@ -952,94 +971,176 @@ static int osc_should_shrink_grant(struct client_obd *client)
 	return 0;
 }
 
-#define GRANT_SHRINK_RPC_BATCH	100
+/**
+ * osc_grant_interval_init() - Set the grant shrink interval from the OST size
+ * @cli: client_obd of the OSC
+ *
+ * Estimate that a small OST can be written at 1GiB/s, and use its size in
+ * GiB as the base interval in seconds, between GRANT_SHRINK_INTERVAL_MIN
+ * and GRANT_SHRINK_INTERVAL.  osc_update_next_shrink() shortens it further
+ * as the OST becomes full.
+ *
+ * Return: true when the interval is set, false if statfs must be retried.
+ */
+static bool osc_grant_interval_init(struct client_obd *cli)
+{
+	struct obd_device *obd = container_of(cli, struct obd_device, u.cli);
+	struct obd_statfs osfs;
+	u64 size_gb;
+	int rc;
 
-static struct delayed_work work;
+	if (cli->cl_grant_shrink_interval_inited)
+		return true;
+
+	/* obd_statfs() uses and refreshes the cached obd_osfs */
+	rc = obd_statfs(NULL, obd->obd_self_export, &osfs,
+			ktime_get_seconds() - OBD_STATFS_CACHE_SECONDS,
+			OBD_STATFS_NODELAY);
+	if (rc || !osfs.os_blocks) {
+		CDEBUG(D_CACHE, "%s: statfs failed, will retry: rc = %d\n",
+		       obd->obd_name, rc);
+		return false;
+	}
+
+	size_gb = (osfs.os_blocks * osfs.os_bsize) >> 30;
+	cli->cl_grant_shrink_interval = clamp_t(u64, size_gb,
+						GRANT_SHRINK_INTERVAL_MIN,
+						GRANT_SHRINK_INTERVAL);
+	cli->cl_grant_shrink_interval_inited = true;
+	CDEBUG(D_CACHE, "%s: grant shrink interval is %d\n", obd->obd_name,
+	       cli->cl_grant_shrink_interval);
+	osc_update_next_shrink(cli);
+
+	return true;
+}
 
 static void osc_grant_work_handler(struct work_struct *data)
 {
-	struct client_obd *cli;
-	int rpc_sent;
-	bool init_next_shrink = true;
-	time64_t next_shrink = ktime_get_seconds() + GRANT_SHRINK_INTERVAL;
+	struct client_obd *cli = container_of(data, struct client_obd,
+					      cl_grant_work.work);
+	struct obd_import *imp = cli->cl_import;
+	time64_t now = ktime_get_seconds();
+	time64_t next_shrink;
 
-	rpc_sent = 0;
-	mutex_lock(&client_gtd.gtd_mutex);
-	list_for_each_entry(cli, &client_gtd.gtd_clients,
-			    cl_grant_chain) {
-		if (rpc_sent < GRANT_SHRINK_RPC_BATCH &&
-		    osc_should_shrink_grant(cli)) {
-			osc_shrink_grant(cli);
-			rpc_sent++;
-		}
-
-		if (!init_next_shrink) {
-			if (cli->cl_next_shrink_grant < next_shrink &&
-			    cli->cl_next_shrink_grant > ktime_get_seconds())
-				next_shrink = cli->cl_next_shrink_grant;
-		} else {
-			init_next_shrink = false;
-			next_shrink = cli->cl_next_shrink_grant;
-		}
-	}
-	mutex_unlock(&client_gtd.gtd_mutex);
-
-	if (client_gtd.gtd_stopped == 1)
+	if (!cli->cl_grant_work_started || !imp)
 		return;
 
-	if (next_shrink > ktime_get_seconds()) {
-		time64_t delay = next_shrink - ktime_get_seconds();
-
-		queue_delayed_work(system_dfl_wq, &work,
-				   cfs_time_seconds(delay));
+	if (imp->imp_state != LUSTRE_IMP_FULL) {
+		/* osc_grant_work_kick() reschedules this when it is FULL */
+		next_shrink = now + cli->cl_grant_shrink_interval;
+	} else if (!osc_grant_interval_init(cli)) {
+		/* statfs failed, e.g. the OSC is inactive */
+		next_shrink = now + GRANT_SHRINK_INTERVAL_MIN;
 	} else {
-		queue_work(system_dfl_wq, &work.work);
+		if (osc_should_shrink_grant(cli)) {
+			struct obd_device *obd;
+			struct obd_statfs osfs;
+
+			/* refresh obd_osfs so the next deadline sees the
+			 * free space of the OST
+			 */
+			obd = container_of(cli, struct obd_device, u.cli);
+			obd_statfs(NULL, obd->obd_self_export, &osfs,
+				   now - cli->cl_grant_shrink_interval,
+				   OBD_STATFS_NODELAY);
+			osc_shrink_grant(cli);
+		}
+		/* a shrink that sent nothing does not move the deadline */
+		if (cli->cl_next_shrink_grant <= now)
+			osc_update_next_shrink(cli);
+		next_shrink = cli->cl_next_shrink_grant;
 	}
+
+	/* a write may move the deadline earlier, so never sleep longer
+	 * than one interval
+	 */
+	next_shrink = min_t(time64_t, next_shrink,
+			    now + cli->cl_grant_shrink_interval);
+
+	if (!cli->cl_grant_work_started)
+		return;
+
+	queue_delayed_work(system_dfl_wq, &cli->cl_grant_work,
+			   cfs_time_seconds(max_t(time64_t,
+						  next_shrink - now, 1)));
 }
 
-void osc_schedule_grant_work(void)
-{
-	cancel_delayed_work_sync(&work);
-	queue_work(system_dfl_wq, &work.work);
-}
-EXPORT_SYMBOL(osc_schedule_grant_work);
-
-/*
- * Start grant thread for returing grant to server for idle clients.
+/**
+ * osc_schedule_grant_work() - Run the grant shrink work of a client now
+ * @cli: client_obd of the OSC or MDC
+ *
+ * Used after a tunable changed the shrink deadline.  Does nothing until the
+ * import has connected with OBD_CONNECT_GRANT_SHRINK.
  */
-static int osc_start_grant_work(void)
+static void osc_schedule_grant_work(struct client_obd *cli)
 {
-	client_gtd.gtd_stopped = 0;
-	mutex_init(&client_gtd.gtd_mutex);
-	INIT_LIST_HEAD(&client_gtd.gtd_clients);
+	if (cli->cl_grant_work_started)
+		mod_delayed_work(system_dfl_wq, &cli->cl_grant_work, 0);
+}
 
-	INIT_DELAYED_WORK(&work, osc_grant_work_handler);
-	queue_work(system_dfl_wq, &work.work);
+/**
+ * osc_grant_shrink_interval_set() - Set the grant shrink interval
+ * @cli: client_obd of the OSC or MDC
+ * @interval: new interval in seconds, must be positive
+ *
+ * A value set here replaces the one derived from the OST size.
+ *
+ * Return: 0 on success, -ERANGE for an interval that is not positive.
+ */
+int osc_grant_shrink_interval_set(struct client_obd *cli, timeout_t interval)
+{
+	if (interval <= 0)
+		return -ERANGE;
+
+	cli->cl_grant_shrink_interval = interval;
+	cli->cl_grant_shrink_interval_inited = true;
+	osc_update_next_shrink(cli);
+	osc_schedule_grant_work(cli);
 
 	return 0;
 }
+EXPORT_SYMBOL(osc_grant_shrink_interval_set);
 
-static void osc_stop_grant_work(void)
+/**
+ * osc_grant_shrink_next_set() - Set when the next grant shrink happens
+ * @cli: client_obd of the OSC or MDC
+ * @delay: seconds from now, 0 to shrink at once
+ *
+ * The next write sets the deadline back to a full interval.
+ *
+ * Return: 0 on success, -ERANGE for a negative delay.
+ */
+int osc_grant_shrink_next_set(struct client_obd *cli, timeout_t delay)
 {
-	client_gtd.gtd_stopped = 1;
-	cancel_delayed_work_sync(&work);
+	if (delay < 0)
+		return -ERANGE;
+
+	osc_update_shrink_after(cli, delay);
+	osc_schedule_grant_work(cli);
+
+	return 0;
+}
+EXPORT_SYMBOL(osc_grant_shrink_next_set);
+
+/* The import is usable again: check the grant without waiting.
+ * Called from ptlrpcd context, so it must not block on the work item.
+ */
+static void osc_grant_work_kick(struct client_obd *cli)
+{
+	osc_schedule_grant_work(cli);
 }
 
-static void osc_add_grant_list(struct client_obd *client)
+/* Start the work that returns grant of an idle client to the target */
+static void osc_start_grant_work(struct client_obd *cli)
 {
-	mutex_lock(&client_gtd.gtd_mutex);
-	list_add(&client->cl_grant_chain, &client_gtd.gtd_clients);
-	mutex_unlock(&client_gtd.gtd_mutex);
+	cli->cl_grant_work_started = true;
+	mod_delayed_work(system_dfl_wq, &cli->cl_grant_work, 0);
 }
 
-static void osc_del_grant_list(struct client_obd *client)
+static void osc_stop_grant_work(struct client_obd *cli)
 {
-	if (list_empty(&client->cl_grant_chain))
-		return;
-
-	mutex_lock(&client_gtd.gtd_mutex);
-	list_del_init(&client->cl_grant_chain);
-	mutex_unlock(&client_gtd.gtd_mutex);
+	cli->cl_grant_work_started = false;
+	cancel_delayed_work_sync(&cli->cl_grant_work);
 }
 
 void osc_init_grant(struct client_obd *cli, struct obd_connect_data *ocd)
@@ -1104,8 +1205,8 @@ void osc_init_grant(struct client_obd *cli, struct obd_connect_data *ocd)
 	       cli->cl_avail_grant, cli->cl_lost_grant, cli->cl_chunkbits,
 	       cli->cl_max_extent_pages);
 
-	if (OCD_HAS_FLAG(ocd, GRANT_SHRINK) && list_empty(&cli->cl_grant_chain))
-		osc_add_grant_list(cli);
+	if (OCD_HAS_FLAG(ocd, GRANT_SHRINK) && !cli->cl_grant_work_started)
+		osc_start_grant_work(cli);
 }
 EXPORT_SYMBOL(osc_init_grant);
 
@@ -4585,21 +4686,19 @@ int osc_disconnect(struct obd_export *exp)
 
 	rc = client_disconnect_export(exp);
 	/**
-	 * Initially we put del_shrink_grant before disconnect_export, but it
-	 * causes the following problem if setup (connect) and cleanup
-	 * (disconnect) are tangled together.
+	 * Stop the grant work after disconnect_export.  A connect that is
+	 * tangled with cleanup can still start it again (BUG18662):
 	 *      connect p1                     disconnect p2
 	 *   ptlrpc_connect_import
 	 *     ...............               class_manual_cleanup
 	 *                                     osc_disconnect
-	 *                                     del_shrink_grant
+	 *                                     osc_stop_grant_work
 	 *   ptlrpc_connect_interrupt
 	 *     osc_init_grant
-	 *   add this client to shrink list
-	 *                                      cleanup_osc
-	 * Bang! grant shrink thread trigger the shrink. BUG18662
+	 *     osc_start_grant_work
+	 * so osc_precleanup_common() stops it again before the import goes.
 	 */
-	osc_del_grant_list(&obd->u.cli);
+	osc_stop_grant_work(&obd->u.cli);
 	return rc;
 }
 EXPORT_SYMBOL(osc_disconnect);
@@ -4700,6 +4799,7 @@ static int osc_import_event(struct obd_device *obd, struct obd_import *imp,
 		break;
 	}
 	case IMP_EVENT_ACTIVE: {
+		osc_grant_work_kick(&obd->u.cli);
 		rc = obd_notify_observer(obd, obd, OBD_NOTIFY_ACTIVE);
 		break;
 	}
@@ -4843,6 +4943,7 @@ int osc_setup_common(struct obd_device *obd, struct lustre_cfg *lcfg)
 	cli->cl_grant_shrink_interval = GRANT_SHRINK_INTERVAL;
 	cli->cl_slow_read_pct = OSC_SLOW_READ_PCT_DEFAULT;
 	cli->cl_root_squash = 0;
+	INIT_DELAYED_WORK(&cli->cl_grant_work, osc_grant_work_handler);
 	osc_update_next_shrink(cli);
 
 	RETURN(rc);
@@ -4928,6 +5029,8 @@ int osc_precleanup_common(struct obd_device *obd)
 	list_del_init(&cli->cl_shrink_list);
 	spin_unlock(&osc_shrink_lock);
 
+	/* a late connect may have restarted it after osc_disconnect() */
+	osc_stop_grant_work(cli);
 	obd_cleanup_client_import(obd);
 	RETURN(0);
 }
@@ -4949,6 +5052,9 @@ int osc_cleanup_common(struct obd_device *obd)
 		cl_cache_decref(cli->cl_cache);
 		cli->cl_cache = NULL;
 	}
+
+	/* also for a device whose setup failed before precleanup */
+	osc_stop_grant_work(cli);
 
 	/* free memory of osc quota cache */
 	osc_quota_cleanup(obd);
@@ -5040,14 +5146,10 @@ static int __init osc_init(void)
 	if (osc_rq_pool == NULL)
 		GOTO(out_shrinker, rc = -ENOMEM);
 
-	rc = osc_start_grant_work();
-	if (rc != 0)
-		GOTO(out_req_pool, rc);
-
 	rc = class_register_type(&osc_obd_ops, NULL, false,
 				 LUSTRE_OSC_NAME, &osc_device_type);
 	if (rc < 0)
-		GOTO(out_stop_grant, rc);
+		GOTO(out_req_pool, rc);
 
 	type = class_search_type(LUSTRE_OSC_NAME);
 
@@ -5058,8 +5160,6 @@ static int __init osc_init(void)
 	kobject_put(&type->typ_kobj);
 	RETURN(rc);
 
-out_stop_grant:
-	osc_stop_grant_work();
 out_req_pool:
 	ptlrpc_free_rq_pool(osc_rq_pool);
 out_shrinker:
@@ -5074,7 +5174,6 @@ static void __exit osc_exit(void)
 {
 	class_unregister_type(LUSTRE_OSC_NAME);
 	ptlrpc_free_rq_pool(osc_rq_pool);
-	osc_stop_grant_work();
 	ll_shrinker_free(osc_cache_shrinker);
 	lu_kmem_fini(osc_caches);
 }

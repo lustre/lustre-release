@@ -129,10 +129,13 @@ extern bool obd_enable_fname_encoding;
 #define PTLRPC_REQ_LONG_UNLINK	300
 
 /**
- * Time interval of shrink, if the client is "idle" more than this interval,
- * then the ll_grant thread will return the requested grant space to filter
+ * Grant shrink interval: a client that has not written to a target for this
+ * many seconds returns part of its grant.  The interval is shorter for small
+ * targets, and for targets with less than GRANT_SHRINK_FREE_PCT free space.
  */
-#define GRANT_SHRINK_INTERVAL            1200/*20 minutes*/
+#define GRANT_SHRINK_INTERVAL		1200 /* 20 minutes */
+#define GRANT_SHRINK_INTERVAL_MIN	30
+#define GRANT_SHRINK_FREE_PCT		25
 
 #define OBD_FAIL_MDS				0x100
 #define OBD_FAIL_MDS_HANDLE_UNPACK		0x101

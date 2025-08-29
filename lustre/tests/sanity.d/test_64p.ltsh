@@ -1,0 +1,80 @@
+# ---
+# summary: check grant shrink interval
+# jira: LU-19262
+# description: >
+#   A new OSC derives grant_shrink_interval from the OST size: the size
+#   in GiB as seconds, at least 30 and at most 1200.  When the OST has
+#   less than 25 percent free space, the time until the next shrink is
+#   reduced in proportion to the free space.  Check the derived
+#   interval after a remount, then fill the OST to about 2 percent free
+#   and check that grant_shrink_next is reduced.
+# keywords: [osc, grant]
+# modifies: [mount, tunables]
+# observes: [grant, free_space]
+# ...
+
+test_64p() {
+	check_fallocate_or_skip
+
+	# Any earlier write to grant_shrink_interval pins the value, only a new
+	# client device derives the interval from the OST size again
+	remount_client $MOUNT || error "failed to remount client"
+	# kbytestotal returns EAGAIN until the import has connected
+	wait_osc_import_state client ost1 FULL
+
+	local instance=$($LFS getname -i $DIR)
+	local osc="$FSNAME-OST0000-osc-$instance"
+	local gsi_path="osc.$osc.grant_shrink_interval"
+	local gsn_path="osc.$osc.grant_shrink_next"
+	local ost1_size=$($LCTL get_param -n osc.$osc.kbytestotal)
+	local gsi_min=30 gsi_max=1200 want_gsi
+
+	(( ost1_size > 0 )) || error "OST0000 kbytestotal is empty"
+	if (( ost1_size < gsi_min*1024*1024 )); then
+		want_gsi=$gsi_min
+	elif (( ost1_size > gsi_max*1024*1024 )); then
+		want_gsi=$gsi_max
+	else
+		want_gsi=$((ost1_size/1024/1024))
+	fi
+	wait_update_cond $HOSTNAME "$LCTL get_param -n $gsi_path" \
+		"==" "$want_gsi" 60 ||
+		error "interval $($LCTL get_param -n $gsi_path) != $want_gsi"
+	echo "grant shrink interval $want_gsi ost1_size ${ost1_size}K"
+
+	stack_trap "rm -f $DIR/$tfile.*; wait_delete_completed"
+	wait_delete_completed
+
+	# Leave ~2% free, so the interval is reduced to about 1200 * 2 / 25.
+	# Space of files deleted by earlier subtests can still be returning
+	# to the OST, so check the free space again after each fill.
+	local want_free=$((ost1_size * 2 / 100))
+	local ost1_avail fill i
+
+	for ((i = 0; i < 5; i++)); do
+		# the OSC caches statfs for 1s
+		sleep 2
+		$LFS df $MOUNT > /dev/null
+		ost1_avail=$($LCTL get_param -n osc.$osc.kbytesavail)
+		(( ost1_avail > want_free * 2 )) || break
+		fill=$((ost1_avail - want_free))
+		echo "fallocate ${fill}K, avail ${ost1_avail}K"
+		$LFS setstripe -c 1 -i 0 $DIR/$tfile.$i ||
+			error "setstripe $tfile.$i failed"
+		fallocate -l ${fill}K $DIR/$tfile.$i ||
+			error "fallocate $tfile.$i failed"
+	done
+	(( ost1_avail <= want_free * 2 )) ||
+		error "OST0000 still has ${ost1_avail}K free"
+
+	local old=$($LCTL get_param $gsi_path | tr '\n' ' ')
+	stack_trap "$LCTL set_param $old"
+	# the loop above refreshed the cached obd_osfs that the interval
+	# store uses to recalculate shrink_next
+	$LCTL set_param $gsi_path=$gsi_max
+	local shrink_next=$($LCTL get_param -n $gsn_path)
+	echo "shrink_next $shrink_next"
+	# below 25% free the interval scales with the free space
+	(( shrink_next < gsi_max / 4 )) ||
+		error "shrink_next $shrink_next not reduced for 2% free"
+}

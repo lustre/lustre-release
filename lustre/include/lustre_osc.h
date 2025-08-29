@@ -638,7 +638,8 @@ int osc_punch_send(struct obd_export *exp, struct obdo *oa,
 int osc_fallocate_base(struct obd_export *exp, struct obdo *oa,
 		       obd_enqueue_update_f upcall, void *cookie, int mode);
 void osc_update_next_shrink(struct client_obd *cli);
-void osc_schedule_grant_work(void);
+int osc_grant_shrink_interval_set(struct client_obd *cli, timeout_t interval);
+int osc_grant_shrink_next_set(struct client_obd *cli, timeout_t delay);
 
 /* osc_io.c */
 int osc_io_submit(const struct lu_env *env, struct cl_io *io,
