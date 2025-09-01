@@ -640,6 +640,8 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_LLOG_PAUSE_AFTER_PAD               0x131c
 #define OBD_FAIL_LLOG_ADD_GAP			    0x131d
 #define OBD_FAIL_LLOG_BACKUP_ENOSPC		    0x131e
+#define OBD_FAIL_LLOG_LOST_RECORD		    0x131f
+#define OBD_FAIL_LLOG_DROP_INDEX_SUPPORT	    0x1320
 
 #define OBD_FAIL_LLITE                              0x1400
 #define OBD_FAIL_LLITE_FAULT_TRUNC_RACE             0x1401
