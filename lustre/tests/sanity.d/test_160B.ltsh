@@ -1,0 +1,73 @@
+# ---
+# summary: load multiple changelog users after remount
+# jira: LU-19704
+# description: >
+#   At mount the MDT read only the newest changelog user record, so the
+#   changelog mask held only that user's record types.  Register users
+#   with different masks, restart mds1, and check that the mask holds
+#   both types.  Also check that a new user still gets a higher ID than
+#   all existing users, now that every user record is processed.
+# keywords: [mdd, changelog]
+# requires:
+#   mds1_version: 2.17.62
+#   reason: all changelog users loaded at mount
+# modifies: [changelog, mount, tunables]
+# observes: [changelog]
+# ...
+
+test_160B() {
+	[[ $PARALLEL == "yes" ]] && skip "skip parallel run"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+
+	changelog_register --user ${TESTNAME}_mkdir -m mkdir ||
+		error "mkdir changelog_register failed"
+
+	changelog_register --user ${TESTNAME}_creat -m creat ||
+		error "creat changelog_register failed"
+
+	stop mds1
+	start mds1 $(mdsdevname 1) $MDS_MOUNT_OPTS ||
+		error "cannot start mds1"
+
+	local mask=$(do_facet mds1 $LCTL \
+		get_param mdd.$FSNAME-MDT0000.changelog_current_mask)
+	local expected='=MARK CREAT MKDIR $'
+	[[ $mask =~ $expected ]] ||
+		error "mask '$mask' should contain only MKDIR and CREAT"
+
+	changelog_clear 0 || error "changelog_clear failed"
+
+	local dir="$DIR/$tdir"
+	mkdir_on_mdt0 $dir || error "mkdir failed"
+	touch $dir/$tfile || error "touch failed"
+
+	local records=$(changelog_dump)
+
+	[[ "$records" =~ "MKDIR" ]] ||
+		error "changelog should include MKDIR record"
+	[[ "$records" =~ "CREAT" ]] ||
+		error "changelog should include CREAT record"
+
+	# Register a new user to test that IDs are not re-used after restarting
+	# the MDT.
+	changelog_register --user ${TESTNAME}_third ||
+		error "new changelog_register failed"
+
+	local -a users
+	local user
+	local cur_id
+	local last_id=0
+
+	read -r -a users <<< "${CL_USERS[mds1]}"
+	for user in "${users[@]}"; do
+		# Extract the numeric ID, e.g., "cl3-foo" => "3".
+		cur_id=${user%%-*}
+		cur_id=${cur_id#cl}
+
+		# Compare the current ID to the previous one; it should have
+		# increased.
+		(( cur_id > last_id )) ||
+			error "user '$user' ID is not greater than $last_id"
+		last_id=$cur_id
+	done
+}

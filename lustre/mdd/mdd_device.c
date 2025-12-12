@@ -248,8 +248,8 @@ static int changelog_user_init_cb(const struct lu_env *env,
 	if (rec->cur_hdr.lrh_type != CHANGELOG_USER_REC &&
 	    rec->cur_hdr.lrh_type != CHANGELOG_USER_REC2) {
 		CWARN("%s: unknown user type %x at index %u in log "DFID"\n",
-		      mdd2obd_dev(mdd)->obd_name, hdr->lrh_index,
-		      rec->cur_hdr.lrh_type, PLOGID(&llh->lgh_id));
+		      mdd2obd_dev(mdd)->obd_name, rec->cur_hdr.lrh_type,
+		      hdr->lrh_index, PLOGID(&llh->lgh_id));
 
 		return 0;
 	}
@@ -261,7 +261,8 @@ static int changelog_user_init_cb(const struct lu_env *env,
 	       PLOGID(&llh->lgh_id));
 
 	spin_lock(&mdd->mdd_cl.mc_user_lock);
-	mdd->mdd_cl.mc_lastuser = rec->cur_id;
+	if (rec->cur_id > mdd->mdd_cl.mc_lastuser)
+		mdd->mdd_cl.mc_lastuser = rec->cur_id;
 	mdd->mdd_cl.mc_users++;
 	if (rec->cur_hdr.lrh_type == CHANGELOG_USER_REC2 && rec->cur_mask)
 		mdd->mdd_cl.mc_current_mask |= rec->cur_mask;
@@ -275,7 +276,7 @@ static int changelog_user_init_cb(const struct lu_env *env,
 		mdd->mdd_cl.mc_index = rec->cur_endrec;
 	spin_unlock(&mdd->mdd_cl.mc_lock);
 
-	return LLOG_PROC_BREAK;
+	return 0;
 }
 
 struct changelog_orphan_data {
@@ -333,8 +334,8 @@ static int changelog_user_detect_orphan_cb(const struct lu_env *env,
 	if (rec->cur_hdr.lrh_type != CHANGELOG_USER_REC &&
 	    rec->cur_hdr.lrh_type != CHANGELOG_USER_REC2) {
 		CWARN("%s: unknown user type %u at index %u in log "DFID"\n",
-		      mdd2obd_dev(mdd)->obd_name, hdr->lrh_index,
-		      rec->cur_hdr.lrh_type, PLOGID(&llh->lgh_id));
+		      mdd2obd_dev(mdd)->obd_name, rec->cur_hdr.lrh_type,
+		      hdr->lrh_index, PLOGID(&llh->lgh_id));
 		/* try to find some next valid record and thus allow to recover
 		 * from a corrupted LLOG, instead to assert and force a crash
 		 */
