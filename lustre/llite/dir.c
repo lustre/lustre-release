@@ -2014,14 +2014,1035 @@ static const char *const ladvise_names[] = LU_LADVISE_NAMES;
 
 #define ll_putname(filename) OBD_FREE(filename, NAME_MAX + 1);
 
+static long ll_dir_ioctl_lookup(struct inode *inode, void __user *uarg)
+{
+	struct obd_ioctl_data *data = NULL;
+	struct ll_sb_info *sbi = ll_i2sbi(inode);
+	int namelen;
+	char *filename;
+	int len = 0;
+	int rc;
+
+	ENTRY;
+
+	rc = obd_ioctl_getdata(&data, &len, uarg);
+	if (rc != 0)
+		RETURN(rc);
+
+	if (!data->ioc_inlbuf1 || data->ioc_inllen1 < 1)
+		GOTO(out_free, rc = -EINVAL);
+	/* NAME_MAX is the *actual* usable name length, +1 for NUL */
+	if (data->ioc_inllen1 > NAME_MAX + 1)
+		GOTO(out_free, rc = -ENAMETOOLONG);
+
+	filename = data->ioc_inlbuf1;
+	namelen = strnlen(filename, data->ioc_inllen1);
+	if (namelen != data->ioc_inllen1 - 1) {
+		CDEBUG(D_INFO, "IOC_MDC_LOOKUP bad namelen %u != %u\n",
+		       namelen, data->ioc_inllen1 - 1);
+		GOTO(out_free, rc = -EINVAL);
+	}
+
+	rc = ll_get_fid_by_name(inode, filename, namelen, NULL, NULL);
+	if (rc < 0) {
+		CERROR("%s: lookup "DNAME" failed: rc = %d\n",
+		       sbi->ll_fsname,
+		       encode_fn_dname(namelen, filename), rc);
+		GOTO(out_free, rc);
+	}
+out_free:
+	OBD_FREE_LARGE(data, len);
+
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_lmv_setstripe(struct file *file, void __user *uarg)
+{
+	struct obd_ioctl_data *data = NULL;
+	struct lmv_user_md *lum;
+	char *filename;
+	int namelen = 0;
+	int lumlen = 0;
+	umode_t mode;
+	bool createonly = false;
+	int len;
+	int rc;
+
+	ENTRY;
+
+	rc = obd_ioctl_getdata(&data, &len, uarg);
+	if (rc)
+		RETURN(rc);
+
+	if (!data->ioc_inlbuf1 || !data->ioc_inlbuf2 ||
+	    data->ioc_inllen1 < 1 || data->ioc_inllen2 == 0)
+		GOTO(lmv_out_free, rc = -EINVAL);
+	/* NAME_MAX is the *actual* usable name length, +1 for NUL */
+	if (data->ioc_inllen1 > NAME_MAX + 1)
+		GOTO(lmv_out_free, rc = -ENAMETOOLONG);
+	if (data->ioc_inllen2 > XATTR_SIZE_MAX)
+		GOTO(lmv_out_free, rc = -EOVERFLOW);
+
+	filename = data->ioc_inlbuf1;
+	namelen = strnlen(filename, data->ioc_inllen1) + 1;
+	if (namelen != data->ioc_inllen1) {
+		CDEBUG(D_INFO, "LL_IOC_MDC_SETSTRIPE bad namelen %u != %u\n",
+		       namelen, data->ioc_inllen1);
+		GOTO(lmv_out_free, rc = -EINVAL);
+	}
+	lum = (struct lmv_user_md *)data->ioc_inlbuf2;
+	lumlen = data->ioc_inllen2;
+
+	if (!lmv_user_magic_supported(lum->lum_magic)) {
+		CERROR("%s: wrong lum magic %x : rc = %d\n",
+		       encode_fn_len(filename, namelen),
+		       lum->lum_magic, -EINVAL);
+		GOTO(lmv_out_free, rc = -EINVAL);
+	}
+
+	if ((lum->lum_magic == LMV_USER_MAGIC ||
+	     lum->lum_magic == LMV_USER_MAGIC_SPECIFIC) &&
+	    lumlen < sizeof(*lum)) {
+		CERROR("%s: wrong lum size %d for magic %x : rc = %d\n",
+		       encode_fn_len(filename, namelen), lumlen,
+		       lum->lum_magic, -EINVAL);
+		GOTO(lmv_out_free, rc = -EINVAL);
+	}
+
+	if (lum->lum_magic == LMV_MAGIC_FOREIGN &&
+	    lumlen < sizeof(struct lmv_foreign_md)) {
+		CERROR("%s: wrong lum magic %x or size %d: rc = %d\n",
+		       encode_fn_len(filename, namelen),
+		       lum->lum_magic, lumlen, -EFAULT);
+		GOTO(lmv_out_free, rc = -EINVAL);
+	}
+
+	mode = data->ioc_type;
+	createonly = data->ioc_obdo1.o_flags & OBD_FL_OBDMDEXISTS;
+	rc = ll_dir_setdirstripe(file_dentry(file), lum, lumlen,
+				 filename, mode, createonly);
+lmv_out_free:
+	OBD_FREE_LARGE(data, len);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_lmv_set_default_stripe(struct inode *inode,
+						void __user *uarg)
+{
+	struct lmv_user_md lum;
+	struct lmv_user_md __user *ulump = uarg;
+	int rc;
+
+	ENTRY;
+
+	if (copy_from_user(&lum, ulump, sizeof(lum)))
+		RETURN(-EFAULT);
+
+	if (lum.lum_magic != LMV_USER_MAGIC)
+		RETURN(-EINVAL);
+
+	rc = ll_dir_setstripe(inode, (struct lov_user_md *)&lum, 0);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_lov_setstripe(struct inode *inode, void __user *uarg)
+{
+	struct lov_user_md_v3 *lumv3 = NULL;
+	struct lov_user_md_v1 lumv1;
+	struct lov_user_md_v1 *lumv1_ptr = &lumv1;
+	struct lov_user_md_v1 __user *lumv1p = uarg;
+	struct lov_user_md_v3 __user *lumv3p = uarg;
+	int lum_size = 0;
+	int set_default = 0;
+	int rc;
+
+	ENTRY;
+
+	BUILD_BUG_ON(sizeof(struct lov_user_md_v3) <=
+		     sizeof(struct lov_comp_md_v1));
+	BUILD_BUG_ON(sizeof(*lumv3) != sizeof(*lumv3p));
+	/* first try with v1 which is smaller than v3 */
+	if (copy_from_user(&lumv1, lumv1p, sizeof(lumv1)))
+		RETURN(-EFAULT);
+
+	if (is_root_inode(inode))
+		set_default = 1;
+
+	switch (lumv1.lmm_magic) {
+	case LOV_USER_MAGIC_V3:
+	case LOV_USER_MAGIC_SPECIFIC:
+		lum_size = ll_lov_user_md_size(&lumv1);
+		if (lum_size < 0)
+			RETURN(lum_size);
+		OBD_ALLOC(lumv3, lum_size);
+		if (!lumv3)
+			RETURN(-ENOMEM);
+		if (copy_from_user(lumv3, lumv3p, lum_size))
+			GOTO(out, rc = -EFAULT);
+		lumv1_ptr = (struct lov_user_md_v1 *)lumv3;
+		break;
+	case LOV_USER_MAGIC_V1:
+		break;
+	default:
+		GOTO(out, rc = -EOPNOTSUPP);
+	}
+
+	rc = ll_layout_patterns_check(ll_i2sbi(inode), lumv1_ptr,
+				      lum_size ?: sizeof(lumv1));
+	if (rc)
+		GOTO(out, rc);
+
+	/* in v1 and v3 cases lumv1 points to data */
+	rc = ll_dir_setstripe(inode, lumv1_ptr, set_default);
+out:
+	OBD_FREE(lumv3, lum_size);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_lmv_getstripe(struct inode *inode,
+				       void __user *uarg)
+{
+	struct ll_sb_info *sbi = ll_i2sbi(inode);
+	struct ptlrpc_request *request = NULL;
+	struct lmv_user_md __user *ulmv = uarg;
+	struct lmv_user_md lum;
+	union lmv_mds_md *lmm = NULL;
+	u64 valid = 0;
+	struct lmv_user_md *tmp = NULL;
+	int mdt_index;
+	int lum_size;
+	int stripe_count;
+	int max_stripe_count;
+	int i;
+	int lmmsize;
+	int rc;
+
+	ENTRY;
+
+	if (copy_from_user(&lum, ulmv, sizeof(*ulmv)))
+		RETURN(-EFAULT);
+
+	/* get default LMV */
+	if (lum.lum_magic == LMV_USER_MAGIC &&
+	    lum.lum_type != LMV_TYPE_RAW) {
+		rc = ll_dir_get_default_lmv(inode, &lum);
+		if (rc)
+			RETURN(rc);
+
+		if (copy_to_user(ulmv, &lum, sizeof(lum)))
+			RETURN(-EFAULT);
+
+		RETURN(0);
+	}
+
+	max_stripe_count = lum.lum_stripe_count;
+	/* lum_magic will indicate which stripe the ioctl will like
+	 * to get, LMV_MAGIC_V1 is for normal LMV stripe, LMV_USER_MAGIC
+	 * is for default LMV stripe
+	 */
+	if (lum.lum_magic == LMV_MAGIC_V1)
+		valid |= OBD_MD_MEA;
+	else if (lum.lum_magic == LMV_USER_MAGIC)
+		valid |= OBD_MD_DEFAULT_MEA;
+	else
+		RETURN(-EINVAL);
+
+	rc = ll_dir_getstripe_default(inode, (void **)&lmm, &lmmsize,
+				      &request, NULL, valid);
+	if (rc != 0)
+		GOTO(finish_lmv_req, rc);
+
+	/* get default LMV in raw mode */
+	if (lum.lum_magic == LMV_USER_MAGIC) {
+		if (copy_to_user(ulmv, lmm, lmmsize))
+			GOTO(finish_lmv_req, rc = -EFAULT);
+		GOTO(finish_lmv_req, rc);
+	}
+
+	/* if foreign LMV case, fake stripes number */
+	if (lmm->lmv_magic == LMV_MAGIC_FOREIGN) {
+		struct lmv_foreign_md *lfm;
+
+		lfm = (struct lmv_foreign_md *)lmm;
+		if (lfm->lfm_length < XATTR_SIZE_MAX -
+		    offsetof(typeof(*lfm), lfm_value)) {
+			__u32 size = lfm->lfm_length +
+				     offsetof(typeof(*lfm), lfm_value);
+			stripe_count = lmv_foreign_to_md_stripes(size);
+		} else {
+			rc = -EINVAL;
+			CERROR("%s: invalid %d foreign size: rc = %d\n",
+			       sbi->ll_fsname, lfm->lfm_length, rc);
+			GOTO(finish_lmv_req, rc);
+		}
+	} else {
+		stripe_count = lmv_mds_md_stripe_count_get(lmm);
+	}
+	if (max_stripe_count < stripe_count) {
+		lum.lum_stripe_count = stripe_count;
+		if (copy_to_user(ulmv, &lum, sizeof(lum)))
+			GOTO(finish_lmv_req, rc = -EFAULT);
+		GOTO(finish_lmv_req, rc = -E2BIG);
+	}
+
+	/* enough room on user side and foreign case */
+	if (lmm->lmv_magic == LMV_MAGIC_FOREIGN) {
+		struct lmv_foreign_md *lfm;
+		__u32 size;
+
+		lfm = (struct lmv_foreign_md *)lmm;
+		size = lfm->lfm_length +
+		       offsetof(struct lmv_foreign_md, lfm_value);
+		if (copy_to_user(ulmv, lfm, size))
+			GOTO(finish_lmv_req, rc = -EFAULT);
+		GOTO(finish_lmv_req, rc);
+	}
+
+	lum_size = lmv_user_md_size(stripe_count,
+				    LMV_USER_MAGIC_SPECIFIC);
+	OBD_ALLOC(tmp, lum_size);
+	if (tmp == NULL)
+		GOTO(finish_lmv_req, rc = -ENOMEM);
+
+	mdt_index = ll_get_mdt_idx(inode);
+	if (mdt_index < 0)
+		GOTO(out_lmv_tmp, rc = -ENOMEM);
+
+	tmp->lum_magic = LMV_MAGIC_V1;
+	tmp->lum_stripe_count = 0;
+	tmp->lum_stripe_offset = mdt_index;
+	tmp->lum_hash_type = lmv_mds_md_hash_type_get(lmm);
+	for (i = 0; i < stripe_count; i++) {
+		struct lu_fid fid;
+
+		fid_le_to_cpu(&fid,
+			      &lmm->lmv_md_v1.lmv_stripe_fids[i]);
+		if (fid_is_sane(&fid)) {
+			mdt_index = ll_get_mdt_idx_by_fid(sbi, &fid);
+			if (mdt_index < 0)
+				GOTO(out_lmv_tmp, rc = mdt_index);
+
+			tmp->lum_objects[i].lum_mds = mdt_index;
+			tmp->lum_objects[i].lum_fid = fid;
+		}
+
+		tmp->lum_stripe_count++;
+	}
+
+	if (copy_to_user(ulmv, tmp, lum_size))
+		GOTO(out_lmv_tmp, rc = -EFAULT);
+out_lmv_tmp:
+	OBD_FREE(tmp, lum_size);
+finish_lmv_req:
+	ptlrpc_req_put(request);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_remove_entry(struct inode *inode, void __user *uarg)
+{
+	struct ll_sb_info *sbi = ll_i2sbi(inode);
+	char *filename = NULL;
+	int namelen = 0;
+	int rc;
+
+	ENTRY;
+
+	/* Here is a little hack to avoid sending REINT_RMENTRY to
+	 * unsupported server, which might crash the server(LU-2730),
+	 * Because both LVB_TYPE and REINT_RMENTRY will be supported
+	 * on 2.4, we use OBD_CONNECT_LVB_TYPE to detect whether the
+	 * server will support REINT_RMENTRY XXX
+	 */
+	if (!(exp_connect_flags(sbi->ll_md_exp) & OBD_CONNECT_LVB_TYPE))
+		RETURN(-EOPNOTSUPP);
+
+	filename = ll_getname(uarg);
+	if (IS_ERR(filename))
+		RETURN(PTR_ERR(filename));
+
+	namelen = strlen(filename);
+	if (namelen < 1)
+		GOTO(out_rmdir, rc = -EINVAL);
+
+	rc = ll_rmdir_entry(inode, filename, namelen);
+out_rmdir:
+	if (filename)
+		ll_putname(filename);
+	RETURN(rc);
+}
+
+/*
+ * ll_dir_ioctl_getstripe - Handle stripe/information GET operations
+ *
+ * Handles: LL_IOC_LOV_GETSTRIPE, LL_IOC_LOV_GETSTRIPE_NEW,
+ *         LL_IOC_MDC_GETINFO_V1/V2, IOC_MDC_GETFILEINFO_V1/V2,
+ *         IOC_MDC_GETFILESTRIPE
+ */
+static long ll_dir_ioctl_getstripe(unsigned int cmd, struct inode *inode,
+				   void __user *uarg)
+{
+	struct ll_sb_info *sbi = ll_i2sbi(inode);
+	struct ptlrpc_request *request = NULL;
+	struct ptlrpc_request *root_request = NULL;
+	struct lov_user_md __user *lump;
+	struct lov_mds_md *lmm = NULL;
+	struct mdt_body *body;
+	char *filename = NULL;
+	lstat_t __user *statp = NULL;
+	lstatx_t __user *stxp = NULL;
+	__u64 __user *flagsp = NULL;
+	__u32 __user *lmmsizep = NULL;
+	struct lu_fid __user *fidp = NULL;
+	int lmmsize;
+	bool api32;
+	int rc;
+
+	ENTRY;
+
+	if (cmd == IOC_MDC_GETFILEINFO_V1 || cmd == IOC_MDC_GETFILEINFO_V2 ||
+	    cmd == IOC_MDC_GETFILESTRIPE) {
+		filename = ll_getname(uarg);
+		if (IS_ERR(filename))
+			RETURN(PTR_ERR(filename));
+
+		rc = ll_lov_getstripe_ea_info(inode, filename, &lmm,
+					      &lmmsize, &request);
+	} else {
+		rc = ll_dir_getstripe_default(inode, (void **)&lmm,
+					      &lmmsize, &request,
+					      &root_request, 0);
+	}
+
+	if (request) {
+		body = req_capsule_server_get(&request->rq_pill,
+					      &RMF_MDT_BODY);
+		LASSERT(body != NULL);
+	} else {
+		GOTO(out_req, rc);
+	}
+
+	if (rc == -ENODATA && (cmd == IOC_MDC_GETFILEINFO_V1 ||
+			       cmd == LL_IOC_MDC_GETINFO_V1 ||
+			       cmd == IOC_MDC_GETFILEINFO_V2 ||
+			       cmd == LL_IOC_MDC_GETINFO_V2)) {
+		lmmsize = 0;
+		rc = 0;
+	}
+
+	if (rc < 0)
+		GOTO(out_req, rc);
+
+	if (cmd == IOC_MDC_GETFILESTRIPE || cmd == LL_IOC_LOV_GETSTRIPE ||
+	    cmd == LL_IOC_LOV_GETSTRIPE_NEW) {
+		lump = uarg;
+	} else if (cmd == IOC_MDC_GETFILEINFO_V1 ||
+		   cmd == LL_IOC_MDC_GETINFO_V1) {
+		struct lov_user_mds_data_v1 __user *lmdp;
+
+		lmdp = uarg;
+		statp = &lmdp->lmd_st;
+		lump = &lmdp->lmd_lmm;
+	} else {
+		struct lov_user_mds_data __user *lmdp;
+
+		lmdp = uarg;
+		fidp = &lmdp->lmd_fid;
+		stxp = &lmdp->lmd_stx;
+		flagsp = &lmdp->lmd_flags;
+		lmmsizep = &lmdp->lmd_lmmsize;
+		lump = &lmdp->lmd_lmm;
+	}
+
+	if (lmmsize == 0) {
+		/* If the file has no striping then zero out *lump so
+		 * that the caller isn't confused by garbage.
+		 */
+		if (clear_user(lump, sizeof(*lump)))
+			GOTO(out_req, rc = -EFAULT);
+	} else if (copy_to_user(lump, lmm, lmmsize)) {
+		if (copy_to_user(lump, lmm, sizeof(*lump)))
+			GOTO(out_req, rc = -EFAULT);
+		rc = -EOVERFLOW;
+	}
+	api32 = test_bit(LL_SBI_32BIT_API, sbi->ll_flags);
+
+	if (cmd == IOC_MDC_GETFILEINFO_V1 || cmd == LL_IOC_MDC_GETINFO_V1) {
+		lstat_t st = { 0 };
+
+		st.st_dev = inode->i_sb->s_dev;
+		st.st_mode = body->mbo_mode;
+		st.st_nlink = body->mbo_nlink;
+		st.st_uid = body->mbo_uid;
+		st.st_gid = body->mbo_gid;
+		st.st_rdev = body->mbo_rdev;
+		if (IS_ENCRYPTED(inode) && !ll_has_encryption_key(inode))
+			st.st_size = round_up(st.st_size,
+					      LUSTRE_ENCRYPTION_UNIT_SIZE);
+		else
+			st.st_size = body->mbo_size;
+		st.st_blksize = PAGE_SIZE;
+		st.st_blocks = body->mbo_blocks;
+		st.st_atime = body->mbo_atime;
+		st.st_mtime = body->mbo_mtime;
+		st.st_ctime = body->mbo_ctime;
+		st.st_ino = cl_fid_build_ino(&body->mbo_fid1, api32);
+
+		if (copy_to_user(statp, &st, sizeof(st)))
+			GOTO(out_req, rc = -EFAULT);
+	} else if (cmd == IOC_MDC_GETFILEINFO_V2 ||
+		   cmd == LL_IOC_MDC_GETINFO_V2) {
+		lstatx_t stx = { 0 };
+		__u64 valid = body->mbo_valid;
+
+		stx.stx_blksize = PAGE_SIZE;
+		stx.stx_nlink = body->mbo_nlink;
+		stx.stx_uid = body->mbo_uid;
+		stx.stx_gid = body->mbo_gid;
+		stx.stx_mode = body->mbo_mode;
+		stx.stx_ino = cl_fid_build_ino(&body->mbo_fid1, api32);
+		if (IS_ENCRYPTED(inode) && !ll_has_encryption_key(inode))
+			stx.stx_size = round_up(stx.stx_size,
+						LUSTRE_ENCRYPTION_UNIT_SIZE);
+		else
+			stx.stx_size = body->mbo_size;
+		stx.stx_blocks = body->mbo_blocks;
+		stx.stx_atime.tv_sec = body->mbo_atime;
+		stx.stx_ctime.tv_sec = body->mbo_ctime;
+		stx.stx_mtime.tv_sec = body->mbo_mtime;
+		stx.stx_btime.tv_sec = body->mbo_btime;
+		stx.stx_rdev_major = MAJOR(body->mbo_rdev);
+		stx.stx_rdev_minor = MINOR(body->mbo_rdev);
+		stx.stx_dev_major = MAJOR(inode->i_sb->s_dev);
+		stx.stx_dev_minor = MINOR(inode->i_sb->s_dev);
+		stx.stx_mask |= STATX_BASIC_STATS | STATX_BTIME;
+
+		stx.stx_attributes_mask = STATX_ATTR_IMMUTABLE |
+					  STATX_ATTR_APPEND;
+#ifdef HAVE_LUSTRE_CRYPTO
+		stx.stx_attributes_mask |= STATX_ATTR_ENCRYPTED;
+#endif
+		if (body->mbo_valid & OBD_MD_FLFLAGS) {
+			stx.stx_attributes |= body->mbo_flags;
+			/* if Lustre specific LUSTRE_ENCRYPT_FL flag is
+			 * set, also set ext4 equivalent to please statx
+			 */
+			if (body->mbo_flags & LUSTRE_ENCRYPT_FL)
+				stx.stx_attributes |= STATX_ATTR_ENCRYPTED;
+		}
+
+		/* For a striped directory, the size and blocks returned
+		 * from MDT is not correct.
+		 * The size and blocks are aggregated by client across
+		 * all stripes.
+		 * Thus for a striped directory, do not return the valid
+		 * FLSIZE and FLBLOCKS flags to the caller.
+		 * However, this whould be better decided by the MDS
+		 * instead of the client.
+		 */
+		if (cmd == LL_IOC_MDC_GETINFO_V2 && ll_dir_striped(inode))
+			valid &= ~(OBD_MD_FLSIZE | OBD_MD_FLBLOCKS);
+
+		if (flagsp && copy_to_user(flagsp, &valid, sizeof(*flagsp)))
+			GOTO(out_req, rc = -EFAULT);
+
+		if (fidp && copy_to_user(fidp, &body->mbo_fid1, sizeof(*fidp)))
+			GOTO(out_req, rc = -EFAULT);
+
+		if (!(valid & OBD_MD_FLSIZE))
+			stx.stx_mask &= ~STATX_SIZE;
+		if (!(valid & OBD_MD_FLBLOCKS))
+			stx.stx_mask &= ~STATX_BLOCKS;
+
+		if (stxp && copy_to_user(stxp, &stx, sizeof(stx)))
+			GOTO(out_req, rc = -EFAULT);
+
+		if (lmmsizep &&
+		    copy_to_user(lmmsizep, &lmmsize, sizeof(*lmmsizep)))
+			GOTO(out_req, rc = -EFAULT);
+	}
+
+out_req:
+	ptlrpc_req_put(request);
+	ptlrpc_req_put(root_request);
+	if (filename)
+		ll_putname(filename);
+
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_quota(struct inode *inode, void __user *uarg)
+{
+	struct if_quotactl *qctl;
+	int qctl_len = sizeof(*qctl) + max(LOV_MAXPOOLNAME + 1,
+					   LQA_NAME_MAX + 1);
+	int rc;
+
+	ENTRY;
+
+	OBD_ALLOC(qctl, qctl_len);
+	if (!qctl)
+		RETURN(-ENOMEM);
+
+	if (copy_from_user(qctl, uarg, sizeof(*qctl)))
+		GOTO(out_quotactl, rc = -EFAULT);
+
+	if (LUSTRE_Q_CMD_IS_POOL(qctl->qc_cmd) ||
+	    LUSTRE_Q_CMD_IS_LQA(qctl->qc_cmd)) {
+		char __user *from;
+		unsigned long len;
+
+		BUILD_BUG_ON(LQA_NAME_MAX != LOV_MAXPOOLNAME);
+		from = uarg + offsetof(typeof(*qctl), qc_poolname);
+		len = LOV_MAXPOOLNAME + 1;
+		if (copy_from_user(qctl->qc_poolname, from, len))
+			GOTO(out_quotactl, rc = -EFAULT);
+	}
+
+	rc = quotactl_ioctl(inode->i_sb, qctl, false);
+	if ((rc == 0 || rc == -ENODATA) &&
+	    copy_to_user(uarg, qctl, sizeof(*qctl)))
+		rc = -EFAULT;
+
+out_quotactl:
+	OBD_FREE(qctl, qctl_len);
+
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_getobdcount(struct ll_sb_info *sbi,
+				     void __user *uarg)
+{
+	u32 count, vallen;
+	struct obd_export *exp;
+	int rc;
+
+	ENTRY;
+
+	if (copy_from_user(&count, uarg, sizeof(count)))
+		RETURN(-EFAULT);
+
+	/* get ost count when count is zero, get mdt count otherwise */
+	exp = count ? sbi->ll_md_exp : sbi->ll_dt_exp;
+	vallen = sizeof(count);
+	rc = obd_get_info(NULL, exp, sizeof(KEY_TGT_COUNT),
+			  KEY_TGT_COUNT, &vallen, &count);
+	if (rc) {
+		CERROR("%s: get target count failed: rc = %d\n",
+		       sbi->ll_fsname, rc);
+		RETURN(rc);
+	}
+
+	if (copy_to_user(uarg, &count, sizeof(count)))
+		RETURN(-EFAULT);
+
+	RETURN(0);
+}
+
+static long ll_dir_ioctl_fid2mdtidx(struct inode *inode, void __user *uarg)
+{
+	struct obd_export *exp = ll_i2mdexp(inode);
+	struct lu_fid fid;
+	__u32 index;
+	int rc;
+
+	ENTRY;
+
+	if (copy_from_user(&fid, uarg, sizeof(fid)))
+		RETURN(-EFAULT);
+
+	/* Call mdc_iocontrol */
+	rc = obd_iocontrol(LL_IOC_FID2MDTIDX, exp, sizeof(fid), &fid,
+			   (__u32 __user *)&index);
+	if (rc != 0)
+		RETURN(rc);
+
+	RETURN(index);
+}
+
+static long ll_dir_ioctl_hsm_request(unsigned int cmd, struct inode *inode,
+				     void __user *uarg)
+{
+	struct hsm_user_request hdr, *hur;
+	ssize_t totalsize;
+	int rc = 0;
+
+	ENTRY;
+
+	/* We don't know the true size yet; copy the fixed-size part */
+	if (copy_from_user(&hdr, uarg, sizeof(hdr)))
+		RETURN(-EFAULT);
+
+	/* Compute the whole struct size */
+	totalsize = hur_len(&hdr);
+	if (totalsize < 0)
+		RETURN(-E2BIG);
+
+	/* Final size will be more than double totalsize */
+	if (totalsize >= MDS_MAXREQSIZE / 3)
+		RETURN(-E2BIG);
+
+	OBD_ALLOC_LARGE(hur, totalsize);
+	if (!hur)
+		RETURN(-ENOMEM);
+
+	/* Copy the rest of the struct if needed */
+	if (totalsize > sizeof(*hur) &&
+	    copy_from_user(hur->hur_user_item, uarg + sizeof(*hur),
+			   totalsize - sizeof(*hur)))
+		GOTO(out_hur, rc = -EFAULT);
+	memcpy(hur, &hdr, sizeof(*hur));
+
+	if (hur->hur_request.hr_action == HUA_RELEASE) {
+		const struct lu_fid *fid;
+		struct inode *f;
+		int i;
+
+		for (i = 0; i < hur->hur_request.hr_itemcount; i++) {
+			fid = &hur->hur_user_item[i].hui_fid;
+			f = search_inode_for_lustre(inode->i_sb, fid);
+			if (IS_ERR(f)) {
+				rc = PTR_ERR(f);
+				break;
+			}
+
+			rc = ll_hsm_release(f);
+			iput(f);
+			if (rc != 0)
+				break;
+		}
+	} else {
+		rc = obd_iocontrol(cmd, ll_i2mdexp(inode), totalsize,
+				   hur, NULL);
+	}
+out_hur:
+	OBD_FREE_LARGE(hur, totalsize);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_hsm_progress(unsigned int cmd,
+				      struct ll_sb_info *sbi,
+				      void __user *uarg)
+{
+	struct hsm_progress_kernel hpk;
+	struct hsm_progress hp;
+
+	ENTRY;
+
+	if (copy_from_user(&hp, uarg, sizeof(hp)))
+		RETURN(-EFAULT);
+
+	hpk.hpk_fid = hp.hp_fid;
+	hpk.hpk_cookie = hp.hp_cookie;
+	hpk.hpk_extent = hp.hp_extent;
+	hpk.hpk_flags = hp.hp_flags;
+	hpk.hpk_errval = hp.hp_errval;
+	hpk.hpk_data_version = 0;
+
+	/* File may not exist in Lustre; all progress
+	 * reported to Lustre root
+	 */
+	RETURN(obd_iocontrol(cmd, sbi->ll_md_exp, sizeof(hpk), &hpk, NULL));
+}
+
+static long ll_dir_ioctl_hsm_ct_start(unsigned int cmd, struct file *file,
+				      void __user *uarg)
+{
+	ENTRY;
+
+	if (!capable(CAP_SYS_ADMIN))
+		RETURN(-EPERM);
+
+	RETURN(copy_and_ct_start(cmd, file, uarg));
+}
+
+static long ll_dir_ioctl_hsm_copy_start(struct inode *inode,
+					void __user *uarg)
+{
+	struct hsm_copy *copy;
+	int rc;
+
+	ENTRY;
+
+	OBD_ALLOC_PTR(copy);
+	if (copy == NULL)
+		RETURN(-ENOMEM);
+	if (copy_from_user(copy, uarg, sizeof(*copy))) {
+		OBD_FREE_PTR(copy);
+		RETURN(-EFAULT);
+	}
+
+	rc = ll_ioc_copy_start(inode->i_sb, copy);
+	if (copy_to_user(uarg, copy, sizeof(*copy)))
+		rc = -EFAULT;
+
+	OBD_FREE_PTR(copy);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_hsm_copy_end(struct inode *inode, void __user *uarg)
+{
+	struct hsm_copy *copy;
+	int rc;
+
+	ENTRY;
+
+	OBD_ALLOC_PTR(copy);
+	if (copy == NULL)
+		RETURN(-ENOMEM);
+	if (copy_from_user(copy, uarg, sizeof(*copy))) {
+		OBD_FREE_PTR(copy);
+		RETURN(-EFAULT);
+	}
+
+	rc = ll_ioc_copy_end(inode->i_sb, copy);
+	if (copy_to_user(uarg, copy, sizeof(*copy)))
+		rc = -EFAULT;
+
+	OBD_FREE_PTR(copy);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_migrate(struct file *file, void __user *uarg)
+{
+	struct obd_ioctl_data *data = NULL;
+	struct lmv_user_md *lum;
+	int len;
+	char *filename;
+	int namelen;
+	__u32 flags;
+	int rc;
+
+	ENTRY;
+
+	rc = obd_ioctl_getdata(&data, &len, uarg);
+	if (rc)
+		RETURN(rc);
+	if (data->ioc_inlbuf1 == NULL || data->ioc_inlbuf2 == NULL ||
+	    data->ioc_inllen1 < 1 || data->ioc_inllen2 < sizeof(*lum))
+		GOTO(migrate_free, rc = -EINVAL);
+	/* NAME_MAX is the *actual* usable name length, +1 for NUL */
+	if (data->ioc_inllen1 > NAME_MAX + 1)
+		GOTO(migrate_free, rc = -ENAMETOOLONG);
+	if (data->ioc_inllen2 > XATTR_SIZE_MAX)
+		GOTO(migrate_free, rc = -EOVERFLOW);
+
+	filename = data->ioc_inlbuf1;
+	namelen = strnlen(filename, data->ioc_inllen1) + 1;
+	flags = data->ioc_type;
+	if (namelen != data->ioc_inllen1) {
+		CDEBUG(D_INFO, "IOC_MDC_MIGRATE bad filename len %u != %u\n",
+		       namelen, data->ioc_inllen1);
+		GOTO(migrate_free, rc = -EINVAL);
+	}
+
+	lum = (struct lmv_user_md *)data->ioc_inlbuf2;
+	if (lum->lum_magic != LMV_USER_MAGIC &&
+	    lum->lum_magic != LMV_USER_MAGIC_SPECIFIC) {
+		rc = -EINVAL;
+		CERROR("%s: wrong lum magic %x: rc = %d\n",
+		       encode_fn_len(filename, namelen), lum->lum_magic, rc);
+		GOTO(migrate_free, rc);
+	}
+
+	rc = ll_migrate(file_inode(file), file, lum, filename, flags);
+migrate_free:
+	OBD_FREE_LARGE(data, len);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_ladvise(struct file *file, void __user *uarg)
+{
+	struct ll_sb_info *sbi = ll_i2sbi(file_inode(file));
+	struct llapi_lu_ladvise2 *ladvise;
+	int rc;
+
+	ENTRY;
+
+	OBD_ALLOC_PTR(ladvise);
+	if (ladvise == NULL)
+		RETURN(-ENOMEM);
+
+	if (copy_from_user(ladvise, uarg, sizeof(*ladvise)))
+		GOTO(out_ladvise, rc = -EFAULT);
+
+	switch (ladvise->lla_advice) {
+	case LU_LADVISE_AHEAD:
+		if (ladvise->lla_start >= ladvise->lla_end) {
+			CDEBUG(D_VFSTRACE,
+			       "%s: Invalid range (%llu %llu) for %s\n",
+			       sbi->ll_fsname,
+			       ladvise->lla_start, ladvise->lla_end,
+			       ladvise_names[LU_LADVISE_AHEAD]);
+			GOTO(out_ladvise, rc = -EINVAL);
+		}
+
+		/* Currently we only support name indexing format
+		 * ahead operations.
+		 */
+		if (ladvise->lla_ahead_mode != LU_AH_NAME_INDEX) {
+			CDEBUG(D_VFSTRACE,
+			       "%s: Invalid access mode (%d) for %s\n",
+			       sbi->ll_fsname,
+			       ladvise->lla_ahead_mode,
+			       ladvise_names[LU_LADVISE_AHEAD]);
+			GOTO(out_ladvise, rc = -EINVAL);
+		}
+
+		/* Currently we only support stat-ahead operations. */
+		if (!(ladvise->lla_access_flags & ACCESS_FL_STAT)) {
+			CDEBUG(D_VFSTRACE,
+			       "%s: Invalid access flags (%x) for %s\n",
+			       sbi->ll_fsname,
+			       ladvise->lla_access_flags,
+			       ladvise_names[LU_LADVISE_AHEAD]);
+			GOTO(out_ladvise, rc = -EINVAL);
+		}
+
+		rc = ll_ioctl_ahead(file, ladvise);
+		break;
+	default:
+		rc = -EINVAL;
+	}
+
+out_ladvise:
+	OBD_FREE_PTR(ladvise);
+
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_pcc_state(struct inode *inode,
+				   struct ll_sb_info *sbi,
+				   struct file *file, void __user *uarg)
+{
+	struct lu_pcc_state __user *ustate = uarg;
+	struct lu_pcc_state *state;
+	struct dentry *parent = file_dentry(file);
+	struct dentry *dchild = NULL;
+	struct inode *child_inode = NULL;
+	struct qstr qstr;
+	int namelen = 0;
+	char *name;
+	int rc;
+
+	ENTRY;
+
+	OBD_ALLOC_PTR(state);
+	if (state == NULL)
+		RETURN(-ENOMEM);
+
+	if (copy_from_user(state, ustate, sizeof(*state)))
+		GOTO(out_state_free, rc = -EFAULT);
+
+	name = state->pccs_path;
+	namelen = strlen(name);
+	if (namelen < 0 || state->pccs_namelen != namelen + 1) {
+		CDEBUG(D_INFO, "IOC_PCC_STATE missing filename\n");
+		GOTO(out_state_free, rc = -EINVAL);
+	}
+
+	/* Get Child from dcache first. */
+	qstr.hash = full_name_hash(parent, name, namelen);
+	qstr.name = name;
+	qstr.len = namelen;
+	dchild = d_lookup(parent, &qstr);
+	if (dchild) {
+		if (dchild->d_inode)
+			child_inode = igrab(dchild->d_inode);
+		dput(dchild);
+	}
+
+	if (!child_inode) {
+		unsigned long ino;
+		struct lu_fid fid;
+
+		rc = ll_get_fid_by_name(parent->d_inode, name, namelen,
+					&fid, NULL);
+		if (rc)
+			GOTO(out_state_free, rc);
+
+		ino = cl_fid_build_ino(&fid, ll_need_32bit_api(sbi));
+		child_inode = ilookup5(inode->i_sb, ino,
+				       ll_test_inode_by_fid, &fid);
+	}
+
+	if (!child_inode) {
+		/*
+		 * Target inode is not in inode cache, the
+		 * corresponding PCC file may be already released,
+		 * return immediately.
+		 */
+		state->pccs_type = LU_PCC_NONE;
+		GOTO(out_copy_to, rc = 0);
+	}
+
+	if (!S_ISREG(child_inode->i_mode))
+		GOTO(out_child_iput, rc = -EINVAL);
+
+	rc = pcc_ioctl_state(NULL, child_inode, state);
+	if (rc)
+		GOTO(out_child_iput, rc);
+out_copy_to:
+	if (copy_to_user(ustate, state, sizeof(*state)))
+		GOTO(out_child_iput, rc = -EFAULT);
+out_child_iput:
+	iput(child_inode);
+out_state_free:
+	OBD_FREE_PTR(state);
+	RETURN(rc);
+}
+
+static long ll_dir_ioctl_pcc_detach(struct inode *inode,
+				    struct ll_sb_info *sbi,
+				    void __user *uarg)
+{
+	struct lu_pcc_detach_fid *detach;
+	struct lu_fid *fid;
+	struct inode *inode2;
+	unsigned long ino;
+	int rc;
+
+	ENTRY;
+
+	OBD_ALLOC_PTR(detach);
+	if (detach == NULL)
+		RETURN(-ENOMEM);
+
+	if (copy_from_user(detach, uarg, sizeof(*detach)))
+		GOTO(out_detach, rc = -EFAULT);
+
+	fid = &detach->pccd_fid;
+	ino = cl_fid_build_ino(fid, ll_need_32bit_api(sbi));
+	inode2 = ilookup5(inode->i_sb, ino, ll_test_inode_by_fid, fid);
+	if (inode2 == NULL)
+		/* Target inode is not in inode cache, and PCC file
+		 * has aleady released, return immdiately.
+		 */
+		GOTO(out_detach, rc = 0);
+
+	if (!S_ISREG(inode2->i_mode))
+		GOTO(out_iput, rc = -EINVAL);
+
+	if (!pcc_inode_permission(inode2))
+		GOTO(out_iput, rc = -EPERM);
+
+	rc = pcc_ioctl_detach(inode2, &detach->pccd_flags);
+	if (rc)
+		GOTO(out_iput, rc);
+
+	if (copy_to_user(uarg, detach, sizeof(*detach)))
+		GOTO(out_iput, rc = -EFAULT);
+out_iput:
+	iput(inode2);
+out_detach:
+	OBD_FREE_PTR(detach);
+	RETURN(rc);
+}
+
 static long ll_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	struct dentry *dentry = file_dentry(file);
 	struct inode *inode = file_inode(file);
 	struct ll_sb_info *sbi = ll_i2sbi(inode);
-	struct obd_ioctl_data *data = NULL;
 	void __user *uarg = (void __user *)arg;
-	int rc = 0;
 
 	ENTRY;
 	CDEBUG(D_VFSTRACE|D_IOCTL, "VFS Op:inode="DFID"(%pK) cmd=%x arg=%lx\n",
@@ -2029,953 +3050,81 @@ static long ll_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	/* asm-ppc{,64} declares TCGETS, et. al. as type 't' not 'T' */
 	if (_IOC_TYPE(cmd) == 'T' || _IOC_TYPE(cmd) == 't') /* tty ioctls */
-		return -ENOTTY;
+		RETURN(-ENOTTY);
 
 	ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_IOCTL, 1);
+
 	switch (cmd) {
-	case IOC_MDC_LOOKUP: {
-		int namelen, len = 0;
-		char *filename;
+	case IOC_MDC_LOOKUP:
+		RETURN(ll_dir_ioctl_lookup(inode, uarg));
 
-		rc = obd_ioctl_getdata(&data, &len, uarg);
-		if (rc)
-			RETURN(rc);
-		if (!data->ioc_inlbuf1 || data->ioc_inllen1 < 1)
-			GOTO(out_free, rc = -EINVAL);
-		/* NAME_MAX is the *actual* usable name length, +1 for NUL */
-		if (data->ioc_inllen1 > NAME_MAX + 1)
-			GOTO(out_free, rc = -ENAMETOOLONG);
-
-		filename = data->ioc_inlbuf1;
-		namelen = strnlen(filename, data->ioc_inllen1);
-		if (namelen != data->ioc_inllen1 - 1) {
-			CDEBUG(D_INFO, "IOC_MDC_LOOKUP bad namelen %u != %u\n",
-			       namelen, data->ioc_inllen1 - 1);
-			GOTO(out_free, rc = -EINVAL);
-		}
-
-		rc = ll_get_fid_by_name(inode, filename, namelen, NULL, NULL);
-		if (rc < 0) {
-			CERROR("%s: lookup "DNAME" failed: rc = %d\n",
-			       sbi->ll_fsname,
-			       encode_fn_dname(namelen, filename), rc);
-			GOTO(out_free, rc);
-		}
-out_free:
-		OBD_FREE_LARGE(data, len);
-		return rc;
-	}
-	case LL_IOC_LMV_SETSTRIPE: {
-		struct lmv_user_md  *lum;
-		char *filename;
-		int namelen = 0;
-		int lumlen = 0;
-		umode_t mode;
-		bool createonly = false;
-		int len;
-		int rc;
-
-		rc = obd_ioctl_getdata(&data, &len, uarg);
-		if (rc)
-			RETURN(rc);
-		if (!data->ioc_inlbuf1 || !data->ioc_inlbuf2 ||
-		    data->ioc_inllen1 < 1 || data->ioc_inllen2 == 0)
-			GOTO(lmv_out_free, rc = -EINVAL);
-		/* NAME_MAX is the *actual* usable name length, +1 for NUL */
-		if (data->ioc_inllen1 > NAME_MAX + 1)
-			GOTO(lmv_out_free, rc = -ENAMETOOLONG);
-		if (data->ioc_inllen2 > XATTR_SIZE_MAX)
-			GOTO(lmv_out_free, rc = -EOVERFLOW);
-
-		filename = data->ioc_inlbuf1;
-		namelen = strnlen(filename, data->ioc_inllen1) + 1;
-		if (namelen != data->ioc_inllen1) {
-			CDEBUG(D_INFO,
-			       "LL_IOC_MDC_SETSTRIPE bad namelen %u != %u\n",
-			       namelen, data->ioc_inllen1);
-			GOTO(lmv_out_free, rc = -EINVAL);
-		}
-		lum = (struct lmv_user_md *)data->ioc_inlbuf2;
-		lumlen = data->ioc_inllen2;
-
-		if (!lmv_user_magic_supported(lum->lum_magic)) {
-			CERROR("%s: wrong lum magic %x : rc = %d\n",
-			       encode_fn_len(filename, namelen),
-			       lum->lum_magic, -EINVAL);
-			GOTO(lmv_out_free, rc = -EINVAL);
-		}
-
-		if ((lum->lum_magic == LMV_USER_MAGIC ||
-		     lum->lum_magic == LMV_USER_MAGIC_SPECIFIC) &&
-		    lumlen < sizeof(*lum)) {
-			CERROR("%s: wrong lum size %d for magic %x : rc = %d\n",
-			       encode_fn_len(filename, namelen), lumlen,
-			       lum->lum_magic, -EINVAL);
-			GOTO(lmv_out_free, rc = -EINVAL);
-		}
-
-		if (lum->lum_magic == LMV_MAGIC_FOREIGN &&
-		    lumlen < sizeof(struct lmv_foreign_md)) {
-			CERROR("%s: wrong lum magic %x or size %d: rc = %d\n",
-			       encode_fn_len(filename, namelen),
-			       lum->lum_magic, lumlen, -EFAULT);
-			GOTO(lmv_out_free, rc = -EINVAL);
-		}
-
-		mode = data->ioc_type;
-		createonly = data->ioc_obdo1.o_flags & OBD_FL_OBDMDEXISTS;
-		rc = ll_dir_setdirstripe(dentry, lum, lumlen, filename, mode,
-					 createonly);
-lmv_out_free:
-		OBD_FREE_LARGE(data, len);
-		RETURN(rc);
-
-	}
-	case LL_IOC_LMV_SET_DEFAULT_STRIPE: {
-		struct lmv_user_md lum;
-		struct lmv_user_md __user *ulump = uarg;
-		int rc;
-
-		if (copy_from_user(&lum, ulump, sizeof(lum)))
-			RETURN(-EFAULT);
-
-		if (lum.lum_magic != LMV_USER_MAGIC)
-			RETURN(-EINVAL);
-
-		rc = ll_dir_setstripe(inode, (struct lov_user_md *)&lum, 0);
-
-		RETURN(rc);
-	}
+	case LL_IOC_LMV_SETSTRIPE:
+		RETURN(ll_dir_ioctl_lmv_setstripe(file, uarg));
+	case LL_IOC_LMV_SET_DEFAULT_STRIPE:
+		RETURN(ll_dir_ioctl_lmv_set_default_stripe(inode, uarg));
 	case LL_IOC_LOV_SETSTRIPE_NEW:
-	case LL_IOC_LOV_SETSTRIPE: {
-		struct lov_user_md_v3 *lumv3 = NULL;
-		struct lov_user_md_v1 lumv1;
-		struct lov_user_md_v1 *lumv1_ptr = &lumv1;
-		struct lov_user_md_v1 __user *lumv1p = uarg;
-		struct lov_user_md_v3 __user *lumv3p = uarg;
-		int lum_size = 0;
-		int set_default = 0;
+	case LL_IOC_LOV_SETSTRIPE:
+		RETURN(ll_dir_ioctl_lov_setstripe(inode, uarg));
 
-		BUILD_BUG_ON(sizeof(struct lov_user_md_v3) <=
-			     sizeof(struct lov_comp_md_v1));
-		BUILD_BUG_ON(sizeof(*lumv3) != sizeof(*lumv3p));
-		/* first try with v1 which is smaller than v3 */
-		if (copy_from_user(&lumv1, lumv1p, sizeof(lumv1)))
-			RETURN(-EFAULT);
+	case LL_IOC_LMV_GETSTRIPE:
+		RETURN(ll_dir_ioctl_lmv_getstripe(inode, uarg));
 
-		if (is_root_inode(inode))
-			set_default = 1;
-
-		switch (lumv1.lmm_magic) {
-		case LOV_USER_MAGIC_V3:
-		case LOV_USER_MAGIC_SPECIFIC:
-			lum_size = ll_lov_user_md_size(&lumv1);
-			if (lum_size < 0)
-				RETURN(lum_size);
-			OBD_ALLOC(lumv3, lum_size);
-			if (!lumv3)
-				RETURN(-ENOMEM);
-			if (copy_from_user(lumv3, lumv3p, lum_size))
-				GOTO(out, rc = -EFAULT);
-			lumv1_ptr = (struct lov_user_md_v1 *)lumv3;
-			break;
-		case LOV_USER_MAGIC_V1:
-			break;
-		default:
-			GOTO(out, rc = -EOPNOTSUPP);
-		}
-
-		rc = ll_layout_patterns_check(sbi, lumv1_ptr,
-					      lum_size ?: sizeof(lumv1));
-		if (rc)
-			GOTO(out, rc);
-
-		/* in v1 and v3 cases lumv1 points to data */
-		rc = ll_dir_setstripe(inode, lumv1_ptr, set_default);
-out:
-		OBD_FREE(lumv3, lum_size);
-		RETURN(rc);
-	}
-	case LL_IOC_LMV_GETSTRIPE: {
-		struct lmv_user_md __user *ulmv = uarg;
-		struct lmv_user_md lum;
-		struct ptlrpc_request *request = NULL;
-		union lmv_mds_md *lmm = NULL;
-		int lmmsize;
-		u64 valid = 0;
-		struct lmv_user_md *tmp = NULL;
-		int mdt_index;
-		int lum_size;
-		int stripe_count;
-		int max_stripe_count;
-		int i;
-		int rc;
-
-		if (copy_from_user(&lum, ulmv, sizeof(*ulmv)))
-			RETURN(-EFAULT);
-
-		/* get default LMV */
-		if (lum.lum_magic == LMV_USER_MAGIC &&
-		    lum.lum_type != LMV_TYPE_RAW) {
-			rc = ll_dir_get_default_lmv(inode, &lum);
-			if (rc)
-				RETURN(rc);
-
-			if (copy_to_user(ulmv, &lum, sizeof(lum)))
-				RETURN(-EFAULT);
-
-			RETURN(0);
-		}
-
-		max_stripe_count = lum.lum_stripe_count;
-		/* lum_magic will indicate which stripe the ioctl will like
-		 * to get, LMV_MAGIC_V1 is for normal LMV stripe, LMV_USER_MAGIC
-		 * is for default LMV stripe
-		 */
-		if (lum.lum_magic == LMV_MAGIC_V1)
-			valid |= OBD_MD_MEA;
-		else if (lum.lum_magic == LMV_USER_MAGIC)
-			valid |= OBD_MD_DEFAULT_MEA;
-		else
-			RETURN(-EINVAL);
-
-		rc = ll_dir_getstripe_default(inode, (void **)&lmm, &lmmsize,
-					      &request, NULL, valid);
-		if (rc != 0)
-			GOTO(finish_req, rc);
-
-		/* get default LMV in raw mode */
-		if (lum.lum_magic == LMV_USER_MAGIC) {
-			if (copy_to_user(ulmv, lmm, lmmsize))
-				GOTO(finish_req, rc = -EFAULT);
-			GOTO(finish_req, rc);
-		}
-
-		/* if foreign LMV case, fake stripes number */
-		if (lmm->lmv_magic == LMV_MAGIC_FOREIGN) {
-			struct lmv_foreign_md *lfm;
-
-			lfm = (struct lmv_foreign_md *)lmm;
-			if (lfm->lfm_length < XATTR_SIZE_MAX -
-			    offsetof(typeof(*lfm), lfm_value)) {
-				__u32 size = lfm->lfm_length +
-					     offsetof(typeof(*lfm), lfm_value);
-
-				stripe_count = lmv_foreign_to_md_stripes(size);
-			} else {
-				CERROR("%s: invalid %d foreign size returned: rc = %d\n",
-				       sbi->ll_fsname, lfm->lfm_length,
-				       -EINVAL);
-				return -EINVAL;
-			}
-		} else {
-			stripe_count = lmv_mds_md_stripe_count_get(lmm);
-		}
-		if (max_stripe_count < stripe_count) {
-			lum.lum_stripe_count = stripe_count;
-			if (copy_to_user(ulmv, &lum, sizeof(lum)))
-				GOTO(finish_req, rc = -EFAULT);
-			GOTO(finish_req, rc = -E2BIG);
-		}
-
-		/* enough room on user side and foreign case */
-		if (lmm->lmv_magic == LMV_MAGIC_FOREIGN) {
-			struct lmv_foreign_md *lfm;
-			__u32 size;
-
-			lfm = (struct lmv_foreign_md *)lmm;
-			size = lfm->lfm_length +
-			       offsetof(struct lmv_foreign_md, lfm_value);
-			if (copy_to_user(ulmv, lfm, size))
-				GOTO(finish_req, rc = -EFAULT);
-			GOTO(finish_req, rc);
-		}
-
-		lum_size = lmv_user_md_size(stripe_count,
-					    LMV_USER_MAGIC_SPECIFIC);
-		OBD_ALLOC(tmp, lum_size);
-		if (tmp == NULL)
-			GOTO(finish_req, rc = -ENOMEM);
-
-		mdt_index = ll_get_mdt_idx(inode);
-		if (mdt_index < 0)
-			GOTO(out_tmp, rc = -ENOMEM);
-
-		tmp->lum_magic = LMV_MAGIC_V1;
-		tmp->lum_stripe_count = 0;
-		tmp->lum_stripe_offset = mdt_index;
-		tmp->lum_hash_type = lmv_mds_md_hash_type_get(lmm);
-		for (i = 0; i < stripe_count; i++) {
-			struct lu_fid	fid;
-
-			fid_le_to_cpu(&fid, &lmm->lmv_md_v1.lmv_stripe_fids[i]);
-			if (fid_is_sane(&fid)) {
-				mdt_index = ll_get_mdt_idx_by_fid(sbi, &fid);
-				if (mdt_index < 0)
-					GOTO(out_tmp, rc = mdt_index);
-
-				tmp->lum_objects[i].lum_mds = mdt_index;
-				tmp->lum_objects[i].lum_fid = fid;
-			}
-
-			tmp->lum_stripe_count++;
-		}
-
-		if (copy_to_user(ulmv, tmp, lum_size))
-			GOTO(out_tmp, rc = -EFAULT);
-out_tmp:
-		OBD_FREE(tmp, lum_size);
-finish_req:
-		ptlrpc_req_put(request);
-		return rc;
-	}
-	case LL_IOC_REMOVE_ENTRY: {
-		char *filename = NULL;
-		int namelen;
-		int rc;
-
-		/* Here is a little hack to avoid sending REINT_RMENTRY to
-		 * unsupported server, which might crash the server(LU-2730),
-		 * Because both LVB_TYPE and REINT_RMENTRY will be supported
-		 * on 2.4, we use OBD_CONNECT_LVB_TYPE to detect whether the
-		 * server will support REINT_RMENTRY XXX
-		 */
-		if (!(exp_connect_flags(sbi->ll_md_exp) & OBD_CONNECT_LVB_TYPE))
-			RETURN(-EOPNOTSUPP);
-
-		filename = ll_getname(uarg);
-		if (IS_ERR(filename))
-			RETURN(PTR_ERR(filename));
-
-		namelen = strlen(filename);
-		if (namelen < 1)
-			GOTO(out_rmdir, rc = -EINVAL);
-
-		rc = ll_rmdir_entry(inode, filename, namelen);
-out_rmdir:
-		if (filename)
-			ll_putname(filename);
-		RETURN(rc);
-	}
+	case LL_IOC_REMOVE_ENTRY:
+		RETURN(ll_dir_ioctl_remove_entry(inode, uarg));
 	case LL_IOC_RMFID:
 		RETURN(ll_rmfid(file, uarg));
 	case LL_IOC_LOV_SWAP_LAYOUTS:
 	case LL_IOC_LOV_SWAP_LAYOUTS_FID:
 		RETURN(-EPERM);
+
 	case LL_IOC_LOV_GETSTRIPE:
 	case LL_IOC_LOV_GETSTRIPE_NEW:
 	case LL_IOC_MDC_GETINFO_V1:
 	case LL_IOC_MDC_GETINFO_V2:
 	case IOC_MDC_GETFILEINFO_V1:
 	case IOC_MDC_GETFILEINFO_V2:
-	case IOC_MDC_GETFILESTRIPE: {
-		struct ptlrpc_request *request = NULL;
-		struct ptlrpc_request *root_request = NULL;
-		struct lov_user_md __user *lump;
-		struct lov_mds_md *lmm = NULL;
-		struct mdt_body *body;
-		char *filename = NULL;
-		lstat_t __user *statp = NULL;
-		lstatx_t __user *stxp = NULL;
-		__u64 __user *flagsp = NULL;
-		__u32 __user *lmmsizep = NULL;
-		struct lu_fid __user *fidp = NULL;
-		int lmmsize;
-		bool api32;
+	case IOC_MDC_GETFILESTRIPE:
+		RETURN(ll_dir_ioctl_getstripe(cmd, inode, uarg));
 
-		if (cmd == IOC_MDC_GETFILEINFO_V1 ||
-		    cmd == IOC_MDC_GETFILEINFO_V2 ||
-		    cmd == IOC_MDC_GETFILESTRIPE) {
-			filename = ll_getname(uarg);
-			if (IS_ERR(filename))
-				RETURN(PTR_ERR(filename));
+	case OBD_IOC_QUOTACTL:
+		RETURN(ll_dir_ioctl_quota(inode, uarg));
 
-			rc = ll_lov_getstripe_ea_info(inode, filename, &lmm,
-						      &lmmsize, &request);
-		} else {
-			rc = ll_dir_getstripe_default(inode, (void **)&lmm,
-						      &lmmsize, &request,
-						      &root_request, 0);
-		}
-
-		if (request) {
-			body = req_capsule_server_get(&request->rq_pill,
-						      &RMF_MDT_BODY);
-			LASSERT(body != NULL);
-		} else {
-			GOTO(out_req, rc);
-		}
-
-		if (rc == -ENODATA && (cmd == IOC_MDC_GETFILEINFO_V1 ||
-				       cmd == LL_IOC_MDC_GETINFO_V1 ||
-				       cmd == IOC_MDC_GETFILEINFO_V2 ||
-				       cmd == LL_IOC_MDC_GETINFO_V2)) {
-			lmmsize = 0;
-			rc = 0;
-		}
-
-		if (rc < 0)
-			GOTO(out_req, rc);
-
-		if (cmd == IOC_MDC_GETFILESTRIPE ||
-		    cmd == LL_IOC_LOV_GETSTRIPE ||
-		    cmd == LL_IOC_LOV_GETSTRIPE_NEW) {
-			lump = uarg;
-		} else if (cmd == IOC_MDC_GETFILEINFO_V1 ||
-			   cmd == LL_IOC_MDC_GETINFO_V1){
-			struct lov_user_mds_data_v1 __user *lmdp;
-
-			lmdp = uarg;
-			statp = &lmdp->lmd_st;
-			lump = &lmdp->lmd_lmm;
-		} else {
-			struct lov_user_mds_data __user *lmdp;
-
-			lmdp = uarg;
-			fidp = &lmdp->lmd_fid;
-			stxp = &lmdp->lmd_stx;
-			flagsp = &lmdp->lmd_flags;
-			lmmsizep = &lmdp->lmd_lmmsize;
-			lump = &lmdp->lmd_lmm;
-		}
-
-		if (lmmsize == 0) {
-			/* If the file has no striping then zero out *lump so
-			 * that the caller isn't confused by garbage.
-			 */
-			if (clear_user(lump, sizeof(*lump)))
-				GOTO(out_req, rc = -EFAULT);
-		} else if (copy_to_user(lump, lmm, lmmsize)) {
-			if (copy_to_user(lump, lmm, sizeof(*lump)))
-				GOTO(out_req, rc = -EFAULT);
-			rc = -EOVERFLOW;
-		}
-		api32 = test_bit(LL_SBI_32BIT_API, sbi->ll_flags);
-
-		if (cmd == IOC_MDC_GETFILEINFO_V1 ||
-		    cmd == LL_IOC_MDC_GETINFO_V1) {
-			lstat_t st = { 0 };
-
-			st.st_dev	= inode->i_sb->s_dev;
-			st.st_mode	= body->mbo_mode;
-			st.st_nlink	= body->mbo_nlink;
-			st.st_uid	= body->mbo_uid;
-			st.st_gid	= body->mbo_gid;
-			st.st_rdev	= body->mbo_rdev;
-			if (IS_ENCRYPTED(inode) &&
-			    !ll_has_encryption_key(inode))
-				st.st_size = round_up(st.st_size,
-						   LUSTRE_ENCRYPTION_UNIT_SIZE);
-			else
-				st.st_size = body->mbo_size;
-			st.st_blksize	= PAGE_SIZE;
-			st.st_blocks	= body->mbo_blocks;
-			st.st_atime	= body->mbo_atime;
-			st.st_mtime	= body->mbo_mtime;
-			st.st_ctime	= body->mbo_ctime;
-			st.st_ino	= cl_fid_build_ino(&body->mbo_fid1,
-							   api32);
-
-			if (copy_to_user(statp, &st, sizeof(st)))
-				GOTO(out_req, rc = -EFAULT);
-		} else if (cmd == IOC_MDC_GETFILEINFO_V2 ||
-			   cmd == LL_IOC_MDC_GETINFO_V2) {
-			lstatx_t stx = { 0 };
-			__u64 valid = body->mbo_valid;
-
-			stx.stx_blksize = PAGE_SIZE;
-			stx.stx_nlink = body->mbo_nlink;
-			stx.stx_uid = body->mbo_uid;
-			stx.stx_gid = body->mbo_gid;
-			stx.stx_mode = body->mbo_mode;
-			stx.stx_ino = cl_fid_build_ino(&body->mbo_fid1,
-						       api32);
-			if (IS_ENCRYPTED(inode) &&
-			    !ll_has_encryption_key(inode))
-				stx.stx_size = round_up(stx.stx_size,
-						   LUSTRE_ENCRYPTION_UNIT_SIZE);
-			else
-				stx.stx_size = body->mbo_size;
-			stx.stx_blocks = body->mbo_blocks;
-			stx.stx_atime.tv_sec = body->mbo_atime;
-			stx.stx_ctime.tv_sec = body->mbo_ctime;
-			stx.stx_mtime.tv_sec = body->mbo_mtime;
-			stx.stx_btime.tv_sec = body->mbo_btime;
-			stx.stx_rdev_major = MAJOR(body->mbo_rdev);
-			stx.stx_rdev_minor = MINOR(body->mbo_rdev);
-			stx.stx_dev_major = MAJOR(inode->i_sb->s_dev);
-			stx.stx_dev_minor = MINOR(inode->i_sb->s_dev);
-			stx.stx_mask |= STATX_BASIC_STATS | STATX_BTIME;
-
-			stx.stx_attributes_mask = STATX_ATTR_IMMUTABLE |
-						  STATX_ATTR_APPEND;
-#ifdef HAVE_LUSTRE_CRYPTO
-			stx.stx_attributes_mask |= STATX_ATTR_ENCRYPTED;
-#endif
-			if (body->mbo_valid & OBD_MD_FLFLAGS) {
-				stx.stx_attributes |= body->mbo_flags;
-				/* if Lustre specific LUSTRE_ENCRYPT_FL flag is
-				 * set, also set ext4 equivalent to please statx
-				 */
-				if (body->mbo_flags & LUSTRE_ENCRYPT_FL)
-					stx.stx_attributes |=
-						STATX_ATTR_ENCRYPTED;
-			}
-
-			/* For a striped directory, the size and blocks returned
-			 * from MDT is not correct.
-			 * The size and blocks are aggregated by client across
-			 * all stripes.
-			 * Thus for a striped directory, do not return the valid
-			 * FLSIZE and FLBLOCKS flags to the caller.
-			 * However, this whould be better decided by the MDS
-			 * instead of the client.
-			 */
-			if (cmd == LL_IOC_MDC_GETINFO_V2 &&
-			    ll_dir_striped(inode))
-				valid &= ~(OBD_MD_FLSIZE | OBD_MD_FLBLOCKS);
-
-			if (flagsp && copy_to_user(flagsp, &valid,
-						   sizeof(*flagsp)))
-				GOTO(out_req, rc = -EFAULT);
-
-			if (fidp && copy_to_user(fidp, &body->mbo_fid1,
-						 sizeof(*fidp)))
-				GOTO(out_req, rc = -EFAULT);
-
-			if (!(valid & OBD_MD_FLSIZE))
-				stx.stx_mask &= ~STATX_SIZE;
-			if (!(valid & OBD_MD_FLBLOCKS))
-				stx.stx_mask &= ~STATX_BLOCKS;
-
-			if (stxp && copy_to_user(stxp, &stx, sizeof(stx)))
-				GOTO(out_req, rc = -EFAULT);
-
-			if (lmmsizep && copy_to_user(lmmsizep, &lmmsize,
-						     sizeof(*lmmsizep)))
-				GOTO(out_req, rc = -EFAULT);
-		}
-
-		EXIT;
-out_req:
-		ptlrpc_req_put(request);
-		ptlrpc_req_put(root_request);
-		if (filename)
-			ll_putname(filename);
-		return rc;
-	}
-	case OBD_IOC_QUOTACTL: {
-		struct if_quotactl *qctl;
-		int qctl_len = sizeof(*qctl) + max(LOV_MAXPOOLNAME + 1,
-						   LQA_NAME_MAX + 1);
-
-		OBD_ALLOC(qctl, qctl_len);
-		if (!qctl)
-			RETURN(-ENOMEM);
-
-		if (copy_from_user(qctl, uarg, sizeof(*qctl)))
-			GOTO(out_quotactl, rc = -EFAULT);
-
-		if (LUSTRE_Q_CMD_IS_POOL(qctl->qc_cmd) ||
-		    LUSTRE_Q_CMD_IS_LQA(qctl->qc_cmd)) {
-			char __user *from;
-			unsigned long len;
-
-			BUILD_BUG_ON(LQA_NAME_MAX != LOV_MAXPOOLNAME);
-			from = uarg + offsetof(typeof(*qctl), qc_poolname);
-			len = LOV_MAXPOOLNAME + 1;
-			if (copy_from_user(qctl->qc_poolname, from, len))
-				GOTO(out_quotactl, rc = -EFAULT);
-		}
-
-		rc = quotactl_ioctl(inode->i_sb, qctl, false);
-		if ((rc == 0 || rc == -ENODATA) &&
-		    copy_to_user(uarg, qctl, sizeof(*qctl)))
-			rc = -EFAULT;
-out_quotactl:
-		OBD_FREE(qctl, qctl_len);
-		RETURN(rc);
-	}
-	case LL_IOC_GETOBDCOUNT: {
-		u32 count, vallen;
-		struct obd_export *exp;
-
-		if (copy_from_user(&count, uarg, sizeof(count)))
-			RETURN(-EFAULT);
-
-		/* get ost count when count is zero, get mdt count otherwise */
-		exp = count ? sbi->ll_md_exp : sbi->ll_dt_exp;
-		vallen = sizeof(count);
-		rc = obd_get_info(NULL, exp, sizeof(KEY_TGT_COUNT),
-				  KEY_TGT_COUNT, &vallen, &count);
-		if (rc) {
-			CERROR("%s: get target count failed: rc = %d\n",
-			       sbi->ll_fsname, rc);
-			RETURN(rc);
-		}
-
-		if (copy_to_user(uarg, &count, sizeof(count)))
-			RETURN(-EFAULT);
-
-		RETURN(0);
-	}
+	case LL_IOC_GETOBDCOUNT:
+		RETURN(ll_dir_ioctl_getobdcount(sbi, uarg));
 	case LL_IOC_GET_CONNECT_FLAGS:
 		RETURN(obd_iocontrol(cmd, sbi->ll_md_exp, 0, NULL, uarg));
-	case LL_IOC_FID2MDTIDX: {
-		struct obd_export *exp = ll_i2mdexp(inode);
-		struct lu_fid fid;
-		__u32 index;
+	case LL_IOC_FID2MDTIDX:
+		RETURN(ll_dir_ioctl_fid2mdtidx(inode, uarg));
 
-		if (copy_from_user(&fid, uarg, sizeof(fid)))
-			RETURN(-EFAULT);
-
-		/* Call mdc_iocontrol */
-		rc = obd_iocontrol(LL_IOC_FID2MDTIDX, exp, sizeof(fid), &fid,
-				   (__u32 __user *)&index);
-		if (rc != 0)
-			RETURN(rc);
-
-		RETURN(index);
-	}
-	case LL_IOC_HSM_REQUEST: {
-		struct hsm_user_request hdr, *hur;
-		ssize_t totalsize;
-
-		/* We don't know the true size yet; copy the fixed-size part */
-		if (copy_from_user(&hdr, uarg, sizeof(hdr)))
-			RETURN(-EFAULT);
-
-		/* Compute the whole struct size */
-		totalsize = hur_len(&hdr);
-		if (totalsize < 0)
-			RETURN(-E2BIG);
-
-		/* Final size will be more than double totalsize */
-		if (totalsize >= MDS_MAXREQSIZE / 3)
-			RETURN(-E2BIG);
-
-		OBD_ALLOC_LARGE(hur, totalsize);
-		if (!hur)
-			RETURN(-ENOMEM);
-
-		/* Copy the rest of the struct if needed */
-		if (totalsize > sizeof(*hur) &&
-		    copy_from_user(hur->hur_user_item, uarg + sizeof(*hur),
-				   totalsize - sizeof(*hur)))
-			GOTO(out_hur, rc = -EFAULT);
-		memcpy(hur, &hdr, sizeof(*hur));
-
-		if (hur->hur_request.hr_action == HUA_RELEASE) {
-			const struct lu_fid *fid;
-			struct inode *f;
-			int i;
-
-			for (i = 0; i < hur->hur_request.hr_itemcount; i++) {
-				fid = &hur->hur_user_item[i].hui_fid;
-				f = search_inode_for_lustre(inode->i_sb, fid);
-				if (IS_ERR(f)) {
-					rc = PTR_ERR(f);
-					break;
-				}
-
-				rc = ll_hsm_release(f);
-				iput(f);
-				if (rc != 0)
-					break;
-			}
-		} else {
-			rc = obd_iocontrol(cmd, ll_i2mdexp(inode), totalsize,
-					   hur, NULL);
-		}
-out_hur:
-		OBD_FREE_LARGE(hur, totalsize);
-
-		RETURN(rc);
-	}
-	case LL_IOC_HSM_PROGRESS: {
-		struct hsm_progress_kernel hpk;
-		struct hsm_progress hp;
-
-		if (copy_from_user(&hp, uarg, sizeof(hp)))
-			RETURN(-EFAULT);
-
-		hpk.hpk_fid = hp.hp_fid;
-		hpk.hpk_cookie = hp.hp_cookie;
-		hpk.hpk_extent = hp.hp_extent;
-		hpk.hpk_flags = hp.hp_flags;
-		hpk.hpk_errval = hp.hp_errval;
-		hpk.hpk_data_version = 0;
-
-		/* File may not exist in Lustre; all progress
-		 * reported to Lustre root
-		 */
-		rc = obd_iocontrol(cmd, sbi->ll_md_exp, sizeof(hpk), &hpk,
-				   NULL);
-		RETURN(rc);
-	}
+	case LL_IOC_HSM_REQUEST:
+		RETURN(ll_dir_ioctl_hsm_request(cmd, inode, uarg));
+	case LL_IOC_HSM_PROGRESS:
+		RETURN(ll_dir_ioctl_hsm_progress(cmd, sbi, uarg));
 	case LL_IOC_HSM_CT_START:
-		if (!capable(CAP_SYS_ADMIN))
-			RETURN(-EPERM);
+		RETURN(ll_dir_ioctl_hsm_ct_start(cmd, file, uarg));
+	case LL_IOC_HSM_COPY_START:
+		RETURN(ll_dir_ioctl_hsm_copy_start(inode, uarg));
+	case LL_IOC_HSM_COPY_END:
+		RETURN(ll_dir_ioctl_hsm_copy_end(inode, uarg));
+	case LL_IOC_MIGRATE:
+		RETURN(ll_dir_ioctl_migrate(file, uarg));
 
-		rc = copy_and_ct_start(cmd, file, uarg);
-		RETURN(rc);
+	case LL_IOC_LADVISE2:
+		RETURN(ll_dir_ioctl_ladvise(file, uarg));
 
-	case LL_IOC_HSM_COPY_START: {
-		struct hsm_copy *copy;
-		int rc;
+	case LL_IOC_PCC_STATE:
+		RETURN(ll_dir_ioctl_pcc_state(inode, sbi, file, uarg));
+	case LL_IOC_PCC_DETACH_BY_FID:
+		RETURN(ll_dir_ioctl_pcc_detach(inode, sbi, uarg));
 
-		OBD_ALLOC_PTR(copy);
-		if (copy == NULL)
-			RETURN(-ENOMEM);
-		if (copy_from_user(copy, uarg, sizeof(*copy))) {
-			OBD_FREE_PTR(copy);
-			RETURN(-EFAULT);
-		}
+	default: {
+		long rc;
 
-		rc = ll_ioc_copy_start(inode->i_sb, copy);
-		if (copy_to_user(uarg, copy, sizeof(*copy)))
-			rc = -EFAULT;
-
-		OBD_FREE_PTR(copy);
-		RETURN(rc);
-	}
-	case LL_IOC_HSM_COPY_END: {
-		struct hsm_copy *copy;
-		int rc;
-
-		OBD_ALLOC_PTR(copy);
-		if (copy == NULL)
-			RETURN(-ENOMEM);
-		if (copy_from_user(copy, uarg, sizeof(*copy))) {
-			OBD_FREE_PTR(copy);
-			RETURN(-EFAULT);
-		}
-
-		rc = ll_ioc_copy_end(inode->i_sb, copy);
-		if (copy_to_user(uarg, copy, sizeof(*copy)))
-			rc = -EFAULT;
-
-		OBD_FREE_PTR(copy);
-		RETURN(rc);
-	}
-	case LL_IOC_MIGRATE: {
-		struct lmv_user_md *lum;
-		int len;
-		char *filename;
-		int namelen;
-		__u32 flags;
-		int rc;
-
-		rc = obd_ioctl_getdata(&data, &len, uarg);
-		if (rc)
-			RETURN(rc);
-		if (data->ioc_inlbuf1 == NULL || data->ioc_inlbuf2 == NULL ||
-		    data->ioc_inllen1 < 1 || data->ioc_inllen2 < sizeof(*lum))
-			GOTO(migrate_free, rc = -EINVAL);
-		/* NAME_MAX is the *actual* usable name length, +1 for NUL */
-		if (data->ioc_inllen1 > NAME_MAX + 1)
-			GOTO(migrate_free, rc = -ENAMETOOLONG);
-		if (data->ioc_inllen2 > XATTR_SIZE_MAX)
-			GOTO(migrate_free, rc = -EOVERFLOW);
-
-		filename = data->ioc_inlbuf1;
-		namelen = strnlen(filename, data->ioc_inllen1) + 1;
-		flags = data->ioc_type;
-		if (namelen != data->ioc_inllen1) {
-			CDEBUG(D_INFO,
-			       "IOC_MDC_MIGRATE bad filename len %u != %u\n",
-			       namelen, data->ioc_inllen1);
-			GOTO(migrate_free, rc = -EINVAL);
-		}
-
-		lum = (struct lmv_user_md *)data->ioc_inlbuf2;
-		if (lum->lum_magic != LMV_USER_MAGIC &&
-		    lum->lum_magic != LMV_USER_MAGIC_SPECIFIC) {
-			rc = -EINVAL;
-			CERROR("%s: wrong lum magic %x: rc = %d\n",
-			       encode_fn_len(filename, namelen),
-			       lum->lum_magic, rc);
-			GOTO(migrate_free, rc);
-		}
-
-		rc = ll_migrate(inode, file, lum, filename, flags);
-migrate_free:
-		OBD_FREE_LARGE(data, len);
-
-		RETURN(rc);
-	}
-	case LL_IOC_LADVISE2: {
-		struct llapi_lu_ladvise2 *ladvise;
-
-		OBD_ALLOC_PTR(ladvise);
-		if (ladvise == NULL)
-			RETURN(-ENOMEM);
-
-		if (copy_from_user(ladvise, uarg, sizeof(*ladvise)))
-			GOTO(out_ladvise, rc = -EFAULT);
-
-		switch (ladvise->lla_advice) {
-		case LU_LADVISE_AHEAD:
-			if (ladvise->lla_start >= ladvise->lla_end) {
-				CDEBUG(D_VFSTRACE,
-				       "%s: Invalid range (%llu %llu) for %s\n",
-				       sbi->ll_fsname, ladvise->lla_start,
-				       ladvise->lla_end,
-				       ladvise_names[ladvise->lla_advice]);
-				GOTO(out_ladvise, rc = -EINVAL);
-			}
-
-			/*
-			 * Currently we only support name indexing format
-			 * ahead operations.
-			 */
-			if (ladvise->lla_ahead_mode != LU_AH_NAME_INDEX) {
-				CDEBUG(D_VFSTRACE,
-				       "%s: Invalid access mode (%d) for %s\n",
-				       sbi->ll_fsname, ladvise->lla_ahead_mode,
-				       ladvise_names[ladvise->lla_advice]);
-				GOTO(out_ladvise, rc = -EINVAL);
-			}
-
-			/* Currently we only support stat-ahead operations. */
-			if (!(ladvise->lla_access_flags & ACCESS_FL_STAT)) {
-				CDEBUG(D_VFSTRACE,
-				       "%s: Invalid access flags (%x) for %s\n",
-				       sbi->ll_fsname,
-				       ladvise->lla_access_flags,
-				       ladvise_names[ladvise->lla_advice]);
-				GOTO(out_ladvise, rc = -EINVAL);
-			}
-
-			rc = ll_ioctl_ahead(file, ladvise);
-			break;
-		default:
-			rc = -EINVAL;
-		}
-out_ladvise:
-		OBD_FREE_PTR(ladvise);
-		RETURN(rc);
-	}
-	case LL_IOC_PCC_STATE: {
-		struct lu_pcc_state __user *ustate =
-			(struct lu_pcc_state __user *)arg;
-		struct lu_pcc_state *state;
-		struct dentry *parent = file_dentry(file);
-		struct dentry *dchild = NULL;
-		struct inode *child_inode = NULL;
-		struct qstr qstr;
-		int namelen = 0;
-		char *name;
-
-		OBD_ALLOC_PTR(state);
-		if (state == NULL)
-			RETURN(-ENOMEM);
-
-		if (copy_from_user(state, ustate, sizeof(*state)))
-			GOTO(out_state_free, rc = -EFAULT);
-
-		name = state->pccs_path;
-		namelen = strlen(name);
-		if (namelen < 0 || state->pccs_namelen != namelen + 1) {
-			CDEBUG(D_INFO, "IOC_PCC_STATE missing filename\n");
-			GOTO(out_state_free, rc = -EINVAL);
-		}
-
-		/* Get Child from dcache first. */
-		qstr.hash = full_name_hash(parent, name, namelen);
-		qstr.name = name;
-		qstr.len = namelen;
-		dchild = d_lookup(parent, &qstr);
-		if (dchild) {
-			if (dchild->d_inode)
-				child_inode = igrab(dchild->d_inode);
-			dput(dchild);
-		}
-
-		if (!child_inode) {
-			unsigned long ino;
-			struct lu_fid fid;
-
-			rc = ll_get_fid_by_name(parent->d_inode, name, namelen,
-						&fid, NULL);
-			if (rc)
-				GOTO(out_state_free, rc);
-
-			ino = cl_fid_build_ino(&fid, ll_need_32bit_api(sbi));
-			child_inode = ilookup5(inode->i_sb, ino,
-					       ll_test_inode_by_fid, &fid);
-		}
-
-		if (!child_inode) {
-			/*
-			 * Target inode is not in inode cache, the
-			 * corresponding PCC file may be already released,
-			 * return immediately.
-			 */
-			state->pccs_type = LU_PCC_NONE;
-			GOTO(out_copy_to, rc = 0);
-		}
-
-		if (!S_ISREG(child_inode->i_mode))
-			GOTO(out_child_iput, rc = -EINVAL);
-
-		rc = pcc_ioctl_state(NULL, child_inode, state);
-		if (rc)
-			GOTO(out_child_iput, rc);
-out_copy_to:
-		if (copy_to_user(ustate, state, sizeof(*state)))
-			GOTO(out_child_iput, rc = -EFAULT);
-out_child_iput:
-		iput(child_inode);
-out_state_free:
-		OBD_FREE_PTR(state);
-		RETURN(rc);
-	}
-	case LL_IOC_PCC_DETACH_BY_FID: {
-		struct lu_pcc_detach_fid *detach;
-		struct lu_fid *fid;
-		struct inode *inode2;
-		unsigned long ino;
-
-		OBD_ALLOC_PTR(detach);
-		if (detach == NULL)
-			RETURN(-ENOMEM);
-
-		if (copy_from_user(detach, uarg, sizeof(*detach)))
-			GOTO(out_detach, rc = -EFAULT);
-
-		fid = &detach->pccd_fid;
-		ino = cl_fid_build_ino(fid, ll_need_32bit_api(sbi));
-		inode2 = ilookup5(inode->i_sb, ino, ll_test_inode_by_fid, fid);
-		if (inode2 == NULL)
-			/* Target inode is not in inode cache, and PCC file
-			 * has aleady released, return immdiately.
-			 */
-			GOTO(out_detach, rc = 0);
-
-		if (!S_ISREG(inode2->i_mode))
-			GOTO(out_iput, rc = -EINVAL);
-
-		if (!pcc_inode_permission(inode2))
-			GOTO(out_iput, rc = -EPERM);
-
-		rc = pcc_ioctl_detach(inode2, &detach->pccd_flags);
-		if (rc)
-			GOTO(out_iput, rc);
-
-		if (copy_to_user((char __user *)arg, detach, sizeof(*detach)))
-			GOTO(out_iput, rc = -EFAULT);
-out_iput:
-		iput(inode2);
-out_detach:
-		OBD_FREE_PTR(detach);
-		RETURN(rc);
-	}
-	default:
 		rc = ll_iocontrol(inode, file, cmd, uarg);
 		if (rc != -ENOTTY)
 			RETURN(rc);
 		RETURN(obd_iocontrol(cmd, sbi->ll_dt_exp, 0, NULL, uarg));
+	}
 	}
 }
 
