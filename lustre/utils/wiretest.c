@@ -2355,7 +2355,7 @@ void lustre_assert_wire_constants(void)
 		 (long long)(int)sizeof(((struct lmv_user_mds_data *)0)->lum_mds));
 
 	/* Checks for struct obd_statfs */
-	LASSERTF((int)sizeof(struct obd_statfs) == 144, "found %lld\n",
+	LASSERTF((int)sizeof(struct obd_statfs) == 192, "found %lld\n",
 		 (long long)(int)sizeof(struct obd_statfs));
 	LASSERTF((int)offsetof(struct obd_statfs, os_type) == 0, "found %lld\n",
 		 (long long)(int)offsetof(struct obd_statfs, os_type));
@@ -2437,6 +2437,46 @@ void lustre_assert_wire_constants(void)
 		 (long long)(int)offsetof(struct obd_statfs, os_spare9));
 	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_spare9) == 4, "found %lld\n",
 		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_spare9));
+	LASSERTF((int)offsetof(struct obd_statfs, os_read_kbs) == 144, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_read_kbs));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_read_kbs) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_read_kbs));
+	LASSERTF((int)offsetof(struct obd_statfs, os_write_kbs) == 148, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_write_kbs));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_write_kbs) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_write_kbs));
+	LASSERTF((int)offsetof(struct obd_statfs, os_read_ops) == 152, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_read_ops));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_read_ops) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_read_ops));
+	LASSERTF((int)offsetof(struct obd_statfs, os_write_ops) == 156, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_write_ops));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_write_ops) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_write_ops));
+	LASSERTF((int)offsetof(struct obd_statfs, os_read_kbs_max) == 160, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_read_kbs_max));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_read_kbs_max) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_read_kbs_max));
+	LASSERTF((int)offsetof(struct obd_statfs, os_write_kbs_max) == 164, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_write_kbs_max));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_write_kbs_max) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_write_kbs_max));
+	LASSERTF((int)offsetof(struct obd_statfs, os_read_ops_max) == 168, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_read_ops_max));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_read_ops_max) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_read_ops_max));
+	LASSERTF((int)offsetof(struct obd_statfs, os_write_ops_max) == 172, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_write_ops_max));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_write_ops_max) == 4, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_write_ops_max));
+	LASSERTF((int)offsetof(struct obd_statfs, os_sparea) == 176, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_sparea));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_sparea) == 8, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_sparea));
+	LASSERTF((int)offsetof(struct obd_statfs, os_spareb) == 184, "found %lld\n",
+		 (long long)(int)offsetof(struct obd_statfs, os_spareb));
+	LASSERTF((int)sizeof(((struct obd_statfs *)0)->os_spareb) == 8, "found %lld\n",
+		 (long long)(int)sizeof(((struct obd_statfs *)0)->os_spareb));
 	LASSERTF(OS_STATFS_DEGRADED == 0x00000001UL, "found 0x%.8xUL\n",
 		 (unsigned int)OS_STATFS_DEGRADED);
 	LASSERTF(OS_STATFS_READONLY == 0x00000002UL, "found 0x%.8xUL\n",
@@ -2451,6 +2491,10 @@ void lustre_assert_wire_constants(void)
 		 (unsigned int)OS_STATFS_SUM);
 	LASSERTF(OS_STATFS_NONROT == 0x00000200UL, "found 0x%.8xUL\n",
 		 (unsigned int)OS_STATFS_NONROT);
+	LASSERTF(OS_STATFS_PERFSTATS == 0x00000400UL, "found 0x%.8xUL\n",
+		 (unsigned int)OS_STATFS_PERFSTATS);
+	LASSERTF(OBD_STATFS_PERFSTATS == 0x00000100UL, "found 0x%.8xUL\n",
+		 (unsigned int)OBD_STATFS_PERFSTATS);
 	LASSERTF(OS_STATFS_QSPACE == 0x00000800UL, "found 0x%.8xUL\n",
 		 (unsigned int)OS_STATFS_QSPACE);
 	LASSERTF(OS_STATFS_QINODES == 0x00001000UL, "found 0x%.8xUL\n",

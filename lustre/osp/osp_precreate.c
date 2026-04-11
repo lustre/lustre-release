@@ -133,6 +133,7 @@ static int osp_statfs_interpret(const struct lu_env *env,
 	struct obd_import *imp = req->rq_import;
 	struct obd_statfs *msfs;
 	struct obd_statfs *sfs;
+	struct obd_statfs osfs;
 	struct osp_device *d;
 	u64 maxage_ns;
 
@@ -149,10 +150,13 @@ static int osp_statfs_interpret(const struct lu_env *env,
 	if (msfs == NULL)
 		GOTO(out, rc = -EPROTO);
 
+	obd_statfs_copy(&osfs, msfs,
+			req_capsule_get_size(&req->rq_pill, &RMF_OBD_STATFS,
+					     RCL_SERVER));
 	if (d->opd_pre)
-		osp_pre_update_status_msfs(d, msfs, 0);
+		osp_pre_update_status_msfs(d, &osfs, 0);
 	else
-		osp_pre_update_msfs(d, msfs);
+		osp_pre_update_msfs(d, &osfs);
 
 	/* schedule next update */
 	maxage_ns = d->opd_statfs_maxage * NSEC_PER_SEC;

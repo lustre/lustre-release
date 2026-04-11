@@ -1921,6 +1921,13 @@ static int ofd_statfs_hdl(struct tgt_session_info *tsi)
 
 	CFS_FAIL_TIMEOUT(OBD_FAIL_OST_STATFS_DELAY, 10);
 
+	/* newer clients may send an ost_body with the request flags */
+	req_capsule_extend(tsi->tsi_pill, &RQF_OST_STATFS_NEW);
+	if (req_capsule_field_present(tsi->tsi_pill, &RMF_OST_BODY,
+				      RCL_CLIENT) &&
+	    !req_capsule_client_get(tsi->tsi_pill, &RMF_OST_BODY))
+		RETURN(-EPROTO);
+
 	osfs = req_capsule_server_get(tsi->tsi_pill, &RMF_OBD_STATFS);
 
 	rc = ofd_statfs(tsi->tsi_env, tsi->tsi_exp, osfs,
@@ -1928,6 +1935,10 @@ static int ofd_statfs_hdl(struct tgt_session_info *tsi)
 	if (rc != 0)
 		CERROR("%s: statfs failed: rc = %d\n",
 		       tgt_name(tsi->tsi_tgt), rc);
+
+	if (!(exp_connect_flags2(tsi->tsi_exp) & OBD_CONNECT2_PERFSTATS))
+		req_capsule_shrink(tsi->tsi_pill, &RMF_OBD_STATFS,
+				   OBD_STATFS_V1_SIZE, RCL_SERVER);
 
 	if (CFS_FAIL_CHECK(OBD_FAIL_OST_STATFS_EINPROGRESS))
 		rc = -EINPROGRESS;

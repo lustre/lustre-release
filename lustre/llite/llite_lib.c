@@ -727,7 +727,8 @@ static int client_common_fill_super(struct super_block *sb, char *md, char *dt)
 				   OBD_CONNECT2_READDIR_OPEN |
 				   OBD_CONNECT2_FLR_EC |
 				   OBD_CONNECT2_ONE_OBJ_SWAP |
-				   OBD_CONNECT2_DNE_INTENT;
+				   OBD_CONNECT2_DNE_INTENT |
+				   OBD_CONNECT2_PERFSTATS;
 
 	data->ocd_layout_pattern_types = LOV_LAYOUT_PATTERN_TYPES_217 |
 					 LOV_PATTERN_PARITY;
@@ -991,6 +992,7 @@ retry_connect:
 	data->ocd_connect_flags2 = OBD_CONNECT2_LOCKAHEAD |
 				   OBD_CONNECT2_INC_XID | OBD_CONNECT2_LSEEK |
 				   OBD_CONNECT2_REP_MBITS |
+				   OBD_CONNECT2_PERFSTATS |
 				   OBD_CONNECT2_UNALIGNED_DIO;
 	/* negotiated with the MDS only */
 	data->ocd_layout_pattern_types = 0;
@@ -4419,7 +4421,8 @@ int ll_obd_statfs(struct inode *inode, void __user *uarg)
 
 	if (data->ioc_inllen1 != sizeof(__u32) ||
 	    data->ioc_inllen2 != sizeof(__u32) ||
-	    data->ioc_plen1 != sizeof(struct obd_statfs) ||
+	    data->ioc_plen1 < OBD_STATFS_V1_SIZE ||
+	    data->ioc_plen1 > sizeof(struct obd_statfs) + 256 ||
 	    data->ioc_plen2 != sizeof(struct obd_uuid))
 		GOTO(out_statfs, rc = -EINVAL);
 

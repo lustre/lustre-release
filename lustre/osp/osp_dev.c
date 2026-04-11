@@ -1614,7 +1614,9 @@ static int osp_obd_statfs(const struct lu_env *env, struct obd_export *exp,
 	if (msfs == NULL)
 		GOTO(out, rc = -EPROTO);
 
-	*osfs = *msfs;
+	obd_statfs_copy(osfs, msfs,
+			req_capsule_get_size(&req->rq_pill, &RMF_OBD_STATFS,
+					     RCL_SERVER));
 
 	EXIT;
 out:

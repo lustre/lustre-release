@@ -1626,19 +1626,24 @@ static int mdc_statfs_interpret(const struct lu_env *env,
 				struct ptlrpc_request *req, void *args, int rc)
 {
 	struct obd_info *oinfo = args;
-	struct obd_statfs *osfs;
+	struct obd_statfs *msfs;
+	struct obd_statfs osfs;
 
 	if (!rc) {
-		osfs = req_capsule_server_get(&req->rq_pill, &RMF_OBD_STATFS);
-		if (!osfs)
+		msfs = req_capsule_server_get(&req->rq_pill, &RMF_OBD_STATFS);
+		if (!msfs)
 			return -EPROTO;
 
-		oinfo->oi_osfs = osfs;
+		obd_statfs_copy(&osfs, msfs,
+				req_capsule_get_size(&req->rq_pill,
+						     &RMF_OBD_STATFS,
+						     RCL_SERVER));
+		oinfo->oi_osfs = &osfs;
 
 		CDEBUG(D_CACHE,
 		       "blocks=%llu free=%llu avail=%llu objects=%llu free=%llu state=%x\n",
-			osfs->os_blocks, osfs->os_bfree, osfs->os_bavail,
-			osfs->os_files, osfs->os_ffree, osfs->os_state);
+			osfs.os_blocks, osfs.os_bfree, osfs.os_bavail,
+			osfs.os_files, osfs.os_ffree, osfs.os_state);
 	}
 
 	oinfo->oi_cb_up(oinfo, rc);
@@ -1739,7 +1744,9 @@ static int mdc_statfs(const struct lu_env *env,
 	if (msfs == NULL)
 		GOTO(out, rc = -EPROTO);
 
-	*osfs = *msfs;
+	obd_statfs_copy(osfs, msfs,
+			req_capsule_get_size(&req->rq_pill, &RMF_OBD_STATFS,
+					     RCL_SERVER));
 	EXIT;
 out:
 	ptlrpc_req_put(req);

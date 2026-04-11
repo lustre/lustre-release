@@ -4323,7 +4323,9 @@ static int osc_statfs_interpret(const struct lu_env *env,
 	if (msfs == NULL)
 		GOTO(out, rc = -EPROTO);
 
-	*aa->aa_oi->oi_osfs = *msfs;
+	obd_statfs_copy(aa->aa_oi->oi_osfs, msfs,
+			req_capsule_get_size(&req->rq_pill, &RMF_OBD_STATFS,
+					     RCL_SERVER));
 out:
 	rc = aa->aa_oi->oi_cb_up(aa->aa_oi, rc);
 
@@ -4445,7 +4447,9 @@ static int osc_statfs(const struct lu_env *env, struct obd_export *exp,
 	if (msfs == NULL)
 		GOTO(out, rc = -EPROTO);
 
-	*osfs = *msfs;
+	obd_statfs_copy(osfs, msfs,
+			req_capsule_get_size(&req->rq_pill, &RMF_OBD_STATFS,
+					     RCL_SERVER));
 
 	EXIT;
 out:

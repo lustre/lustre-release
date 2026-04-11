@@ -31,21 +31,6 @@
 #include <dt_object.h>
 #endif
 
-#define OBD_STATFS_NODELAY	0x0001	/* requests should be send without delay
-					 * and resends for avoid deadlocks */
-#define OBD_STATFS_FROM_CACHE	0x0002	/* the statfs callback should not update
-					 * obd_osfs_age */
-#define OBD_STATFS_FOR_MDT0	0x0004	/* The statfs is only for retrieving
-					 * information from MDT0. */
-#define OBD_STATFS_SUM		0x0008	/* get aggregated statfs from MDT */
-#define OBD_STATFS_NESTED	0x0010	/* Call while already holding
-					 * the statfs mutex of a different
-					 * device.
-					 */
-#define OBD_STATFS_PRJ_QUOTAS	0x0020	/* Get quota limits, space and inodes
-					 * usage for project id.
-					 */
-
 #define OBD_MAX_INDEX xa_limit_31b.max
 
 #define obd_device_find(devno)						\
@@ -1030,6 +1015,15 @@ static inline int obd_destroy_export(struct obd_export *exp)
 	    exp->exp_obd->obd_type->typ_dt_ops->o_destroy_export)
 		exp->exp_obd->obd_type->typ_dt_ops->o_destroy_export(exp);
 	RETURN(0);
+}
+
+static inline void obd_statfs_copy(struct obd_statfs *osfs,
+				   const struct obd_statfs *msfs, size_t len)
+{
+	memcpy(osfs, msfs, min(len, sizeof(*osfs)));
+	/* zero-fill the rest of the struct if the reply was shorter */
+	if (sizeof(*osfs) > len)
+		memset((char *)osfs + len, 0, sizeof(*osfs) - len);
 }
 
 /* @max_age is the oldest time in seconds that we accept using a cached data.

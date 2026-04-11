@@ -1985,7 +1985,7 @@ void lustre_swab_obdo(struct obdo *o)
 }
 EXPORT_SYMBOL(lustre_swab_obdo);
 
-void lustre_swab_obd_statfs(struct obd_statfs *os)
+int lustre_swab_obd_statfs(struct obd_statfs *os, __u32 size)
 {
 	__swab64s(&os->os_type);
 	__swab64s(&os->os_blocks);
@@ -2007,6 +2007,21 @@ void lustre_swab_obd_statfs(struct obd_statfs *os)
 	BUILD_BUG_ON(offsetof(typeof(*os), os_spare7) == 0);
 	BUILD_BUG_ON(offsetof(typeof(*os), os_spare8) == 0);
 	BUILD_BUG_ON(offsetof(typeof(*os), os_spare9) == 0);
+	if (size >= offsetofend(typeof(*os), os_write_ops_max)) {
+		__swab32s(&os->os_read_kbs);
+		__swab32s(&os->os_write_kbs);
+		__swab32s(&os->os_read_ops);
+		__swab32s(&os->os_write_ops);
+		__swab32s(&os->os_read_kbs_max);
+		__swab32s(&os->os_write_kbs_max);
+		__swab32s(&os->os_read_ops_max);
+		__swab32s(&os->os_write_ops_max);
+	}
+	BUILD_BUG_ON(offsetof(typeof(*os), os_sparea) == 0);
+	BUILD_BUG_ON(offsetof(typeof(*os), os_spareb) == 0);
+
+	/* a positive return makes the caller swab again at os + rmf_size */
+	return 0;
 }
 
 void lustre_swab_obd_ioobj(struct obd_ioobj *ioo)

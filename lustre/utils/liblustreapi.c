@@ -4015,7 +4015,7 @@ int llapi_obd_fstatfs(int fd, __u32 type, __u32 index,
 	data.ioc_inlbuf2 = (char *)&index;
 	data.ioc_inllen2 = sizeof(__u32);
 	data.ioc_pbuf1 = (char *)stat_buf;
-	data.ioc_plen1 = sizeof(struct obd_statfs);
+	data.ioc_plen1 = OBD_STATFS_V1_SIZE;
 	data.ioc_pbuf2 = (char *)uuid_buf;
 	data.ioc_plen2 = sizeof(struct obd_uuid);
 

@@ -664,6 +664,10 @@ static int mdt_statfs(struct tgt_session_info *tsi)
 		mdt_counter_incr(req, LPROC_MDT_STATFS,
 				 ktime_us_delta(ktime_get(), kstart));
 
+	if (rc == 0 &&
+	    !(exp_connect_flags2(req->rq_export) & OBD_CONNECT2_PERFSTATS))
+		req_capsule_shrink(info->mti_pill, &RMF_OBD_STATFS,
+				   OBD_STATFS_V1_SIZE, RCL_SERVER);
 out:
 	mdt_thread_info_fini(info);
 	RETURN(rc);

@@ -277,6 +277,7 @@ enum obd_statfs_state {
 	OS_STATFS_ENOINO	= 0x00000040, /**< not enough inodes */
 	OS_STATFS_SUM		= 0x00000100, /**< aggregated for all tagrets */
 	OS_STATFS_NONROT	= 0x00000200, /**< non-rotational device */
+	OS_STATFS_PERFSTATS	= 0x00000400, /**< performance stats included */
 	OS_STATFS_DOWNGRADE	= OS_STATFS_DEGRADED | OS_STATFS_READONLY |
 				  OS_STATFS_NOCREATE | OS_STATFS_ENOSPC |
 				  OS_STATFS_ENOINO,
@@ -317,6 +318,7 @@ struct obd_statfs_state_name *obd_statfs_state_name_find(__u32 state)
 	  { .osn_state = OS_STATFS_ENOINO,   .osn_name = 'I', .osn_err = true },
 	  { .osn_state = OS_STATFS_SUM,      .osn_name = 'a', /* aggregate */ },
 	  { .osn_state = OS_STATFS_NONROT,   .osn_name = 'f', /* flash */     },
+	  { .osn_state = OS_STATFS_PERFSTATS, .osn_name = 'p', /* perf */ },
 	  { .osn_state = 0, }
 	};
 	int i;
@@ -359,7 +361,24 @@ struct obd_statfs {
 	__u32           os_spare7;
 	__u32           os_spare8;
 	__u32           os_spare9;
+	/* --- V1 compat boundary (144 bytes above) --- */
+	/* Target load, valid only if OS_STATFS_PERFSTATS is set in os_state.
+	 * Rates are a decaying average, the _max values a slowly decaying
+	 * peak.  Bandwidth is in KiB/s for all bulk RPCs, ops are RPCs/s.
+	 */
+	__u32           os_read_kbs;
+	__u32           os_write_kbs;
+	__u32           os_read_ops;
+	__u32           os_write_ops;
+	__u32           os_read_kbs_max;
+	__u32           os_write_kbs_max;
+	__u32           os_read_ops_max;
+	__u32           os_write_ops_max;
+	__u64           os_sparea;
+	__u64           os_spareb;
 };
+
+#define OBD_STATFS_V1_SIZE	offsetof(struct obd_statfs, os_read_kbs)
 
 /**
  * File IDentifier.
@@ -862,9 +881,27 @@ struct fsxattr {
 #define MDT_INVALID_GID		U32_MAX
 #define MDT_INVALID_PROJID	U32_MAX
 
-#define LL_STATFS_LMV		1
-#define LL_STATFS_LOV		2
-#define LL_STATFS_NODELAY	4
+/* statfs request flags.  Userspace may pass LL_STATFS_* in IOC_OBD_STATFS,
+ * the others are kernel internal and may be renumbered, except that
+ * OBD_STATFS_PERFSTATS is also sent in MDS_STATFS mbo_flags and OST_STATFS
+ * o_flags and is fixed.
+ */
+enum obd_statfs_req_flags {
+	OBD_STATFS_LMV		= 0x0001, /* MDT statfs (ioctl only) */
+	OBD_STATFS_LOV		= 0x0002, /* OST statfs (ioctl only) */
+	OBD_STATFS_NODELAY	= 0x0004, /* no wait/resend, avoid deadlock */
+	OBD_STATFS_FROM_CACHE	= 0x0008, /* don't update obd_osfs_age */
+	OBD_STATFS_FOR_MDT0	= 0x0010, /* only for MDT0 information */
+	OBD_STATFS_SUM		= 0x0020, /* get aggregated statfs from MDT */
+	OBD_STATFS_NESTED	= 0x0040, /* holding another dev statfs mutex */
+	OBD_STATFS_PRJ_QUOTAS	= 0x0080, /* get project quota limits+usage */
+	OBD_STATFS_PERFSTATS	= 0x0100, /* get target perf stats, on wire */
+};
+
+#define LL_STATFS_LMV		OBD_STATFS_LMV
+#define LL_STATFS_LOV		OBD_STATFS_LOV
+#define LL_STATFS_NODELAY	OBD_STATFS_NODELAY
+#define LL_STATFS_PERFSTATS	OBD_STATFS_PERFSTATS
 
 #define IOC_MDC_TYPE		'i'
 #define IOC_MDC_LOOKUP		_IOWR(IOC_MDC_TYPE, 20, struct obd_device *)

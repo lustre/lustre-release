@@ -869,6 +869,7 @@ static struct req_format *req_formats[] = {
 	&RQF_OST_BRW_READ,
 	&RQF_OST_BRW_WRITE,
 	&RQF_OST_STATFS,
+	&RQF_OST_STATFS_NEW,
 	&RQF_OST_SET_GRANT_INFO,
 	&RQF_OST_GET_INFO,
 	&RQF_OST_GET_INFO_LAST_ID,
@@ -1079,8 +1080,8 @@ struct req_msg_field RMF_CLOSE_DATA =
 EXPORT_SYMBOL(RMF_CLOSE_DATA);
 
 struct req_msg_field RMF_OBD_STATFS =
-	DEFINE_MSGF("obd_statfs", 0,
-		    sizeof(struct obd_statfs), lustre_swab_obd_statfs, NULL);
+	DEFINE_MSGFL("obd_statfs", RMF_F_MINIMUM_SIZE,
+		     OBD_STATFS_V1_SIZE, lustre_swab_obd_statfs, NULL);
 EXPORT_SYMBOL(RMF_OBD_STATFS);
 
 struct req_msg_field RMF_SETINFO_KEY =
@@ -1834,6 +1835,10 @@ EXPORT_SYMBOL(RQF_OST_BRW_WRITE);
 struct req_format RQF_OST_STATFS =
 	DEFINE_REQ_FMT0("OST_STATFS", empty, obd_statfs_server);
 EXPORT_SYMBOL(RQF_OST_STATFS);
+
+struct req_format RQF_OST_STATFS_NEW =
+	DEFINE_REQ_FMT0("OST_STATFS_NEW", ost_body_only, obd_statfs_server);
+EXPORT_SYMBOL(RQF_OST_STATFS_NEW);
 
 struct req_format RQF_OST_SET_GRANT_INFO =
 	DEFINE_REQ_FMT0("OST_SET_GRANT_INFO", ost_grant_shrink_client,

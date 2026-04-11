@@ -1109,6 +1109,16 @@ check_obd_statfs(void)
 	CHECK_MEMBER(obd_statfs, os_spare7);
 	CHECK_MEMBER(obd_statfs, os_spare8);
 	CHECK_MEMBER(obd_statfs, os_spare9);
+	CHECK_MEMBER(obd_statfs, os_read_kbs);
+	CHECK_MEMBER(obd_statfs, os_write_kbs);
+	CHECK_MEMBER(obd_statfs, os_read_ops);
+	CHECK_MEMBER(obd_statfs, os_write_ops);
+	CHECK_MEMBER(obd_statfs, os_read_kbs_max);
+	CHECK_MEMBER(obd_statfs, os_write_kbs_max);
+	CHECK_MEMBER(obd_statfs, os_read_ops_max);
+	CHECK_MEMBER(obd_statfs, os_write_ops_max);
+	CHECK_MEMBER(obd_statfs, os_sparea);
+	CHECK_MEMBER(obd_statfs, os_spareb);
 
 	CHECK_VALUE_X(OS_STATFS_DEGRADED);
 	CHECK_VALUE_X(OS_STATFS_READONLY);
@@ -1117,6 +1127,8 @@ check_obd_statfs(void)
 	CHECK_VALUE_X(OS_STATFS_ENOINO);
 	CHECK_VALUE_X(OS_STATFS_SUM);
 	CHECK_VALUE_X(OS_STATFS_NONROT);
+	CHECK_VALUE_X(OS_STATFS_PERFSTATS);
+	CHECK_VALUE_X(OBD_STATFS_PERFSTATS);
 	CHECK_VALUE_X(OS_STATFS_QSPACE);
 	CHECK_VALUE_X(OS_STATFS_QINODES);
 	CHECK_VALUE_X(OS_STATFS_QLIMITS);

@@ -496,6 +496,14 @@ static int tgt_handle_request0(struct tgt_session_info *tsi,
 					    &RMF_OBD_QUOTA_ITER, RCL_SERVER, 0);
 		}
 
+		/* handlers shrink this for peers without PERFSTATS */
+		if (req_capsule_has_field(tsi->tsi_pill, &RMF_OBD_STATFS,
+					  RCL_SERVER)) {
+			req_capsule_set_size(tsi->tsi_pill, &RMF_OBD_STATFS,
+					     RCL_SERVER,
+					     sizeof(struct obd_statfs));
+		}
+
 		rc = req_capsule_server_pack(tsi->tsi_pill);
 	}
 
