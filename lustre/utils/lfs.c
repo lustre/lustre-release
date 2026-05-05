@@ -1801,8 +1801,11 @@ static int mirror_create_sanity_check(const char *fname,
 		 * be validated after merging in mirror_create().
 		 */
 		if (!list->m_has_ec) {
-			rc = llapi_layout_v2_sanity(list->m_layout, false, true,
-						    fsname);
+			enum llapi_layout_checks checks =
+				LLAPI_LAYOUT_CHECK_FLR;
+
+			rc = llapi_layout_sanity_check(list->m_layout, fsname,
+						       checks);
 			if (rc) {
 				llapi_layout_sanity_perror(rc);
 				return rc;
@@ -3742,7 +3745,9 @@ static int mirror_split(const char *fname, __u32 id, const char *pool,
 		return -EINVAL;
 	}
 
-	rc = llapi_layout_sanity(layout, false, true);
+	rc = llapi_layout_sanity_check(layout, NULL,
+					LLAPI_LAYOUT_CHECK_FLR |
+					LLAPI_LAYOUT_CHECK_INCOMP_MIRROR);
 	if (rc) {
 		llapi_layout_sanity_perror(rc);
 		rc = -EINVAL;

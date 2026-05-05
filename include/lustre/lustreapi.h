@@ -1917,9 +1917,23 @@ int llapi_heat_set(int fd, __u64 flags);
 
 int llapi_ioctl(int fd, unsigned int cmd, void *buf);
 
+enum llapi_layout_checks {
+	LLAPI_LAYOUT_CHECK_NONE			= 0x00000000,
+	/* Layout may be incomplete; skip checks that require a complete layout. */
+	LLAPI_LAYOUT_CHECK_INCOMPLETE		= 0x00000001,
+	/* Enable FLR-specific layout checks. */
+	LLAPI_LAYOUT_CHECK_FLR			= 0x00000002,
+	/* Allow mirrors that do not extend to EOF (used for recovery operations). */
+	LLAPI_LAYOUT_CHECK_INCOMP_MIRROR	= 0x00000004,
+};
+
 int llapi_layout_sanity(struct llapi_layout *layout, bool incomplete, bool flr);
+/* Deprecated: use llapi_layout_sanity_check() instead. */
 int llapi_layout_v2_sanity(struct llapi_layout *layout, bool incomplete,
 			   bool flr, char *fsname);
+int llapi_layout_sanity_check(struct llapi_layout *layout,
+			      const char *fsname,
+			      enum llapi_layout_checks checks);
 void llapi_layout_sanity_perror(int error);
 int llapi_layout_dom_size(struct llapi_layout *layout, uint64_t *size);
 

@@ -1273,7 +1273,8 @@ int llapi_layout_set_by_fd(int fd, struct llapi_layout *layout)
 		errno = EINVAL;
 		return -1;
 	}
-	rc = llapi_layout_v2_sanity(layout, false, false, NULL);
+	rc = llapi_layout_sanity_check(layout, NULL,
+				       LLAPI_LAYOUT_CHECK_NONE);
 	if (rc) {
 		errno = EINVAL;
 		return -1;
@@ -2014,6 +2015,7 @@ int llapi_layout_file_open(const char *path, int open_flags, mode_t mode,
 {
 	char fsname[MAX_OBD_NAME + 1] = { 0 };
 	struct llapi_layout_comp *comp;
+	enum llapi_layout_checks checks = LLAPI_LAYOUT_CHECK_NONE;
 	int fd;
 	int rc;
 
@@ -2035,10 +2037,12 @@ int llapi_layout_file_open(const char *path, int open_flags, mode_t mode,
 				return -1;
 			}
 		}
-		rc = llapi_layout_v2_sanity((struct llapi_layout *)layout,
-					    false,
-					    !!(layout->llot_mirror_count > 1),
-					    fsname);
+		/* Sanity-check the layout. Enable FLR checks if mirror_count > 1. */
+		if (layout->llot_mirror_count > 1)
+			checks |= LLAPI_LAYOUT_CHECK_FLR;
+
+		rc = llapi_layout_sanity_check((struct llapi_layout *)layout,
+					       fsname, checks);
 		if (rc) {
 			llapi_layout_sanity_perror(rc);
 			/* Not every sanity failure sets errno, and a stale
@@ -3522,7 +3526,8 @@ int llapi_layout_file_comp_add(const char *path,
 		}
 	}
 
-	rc = llapi_layout_v2_sanity(existing_layout, false, false, fsname);
+	rc = llapi_layout_sanity_check(existing_layout, fsname,
+				       LLAPI_LAYOUT_CHECK_NONE);
 	if (rc) {
 		tmp_errno = errno;
 		llapi_layout_sanity_perror(rc);
@@ -3898,7 +3903,8 @@ int llapi_layout_file_comp_set(const char *path, uint32_t *ids, uint32_t *flags,
 		}
 	}
 
-	rc = llapi_layout_v2_sanity(existing_layout, false, false, fsname);
+	rc = llapi_layout_sanity_check(existing_layout, fsname,
+				       LLAPI_LAYOUT_CHECK_NONE);
 	if (rc) {
 		tmp_errno = errno;
 		llapi_layout_sanity_perror(rc);
@@ -6982,19 +6988,19 @@ const char *const llapi_layout_strerror[] =
 };
 
 struct llapi_layout_sanity_args {
-	bool lsa_incomplete;
-	bool lsa_flr;
-	bool lsa_ondisk;
-	int lsa_rc;
-	char *fsname;
-	uint16_t lsa_mirror_count;
+	/* bitmask of llapi_layout_checks */
+	enum llapi_layout_checks	lsa_checks;
+	int				lsa_rc;
+	const char			*lsa_fsname;
+	uint16_t			lsa_mirror_count;
 	/* Track parity state for mixed mirror detection */
-	bool lsa_in_parity;
-	uint64_t lsa_last_parity_end;
+	bool				lsa_in_parity;
+	uint64_t			lsa_last_parity_end;
 };
 
 /* Inline function to verify the pool name */
-static inline int verify_pool_name(char *fsname, struct llapi_layout *layout)
+static inline int verify_pool_name(const char *fsname,
+				   struct llapi_layout *layout)
 {
 	struct llapi_layout_comp *comp;
 
@@ -7029,7 +7035,7 @@ static int llapi_layout_sanity_cb(struct llapi_layout *layout,
 		goto out_err;
 	}
 
-	if (verify_pool_name(args->fsname, layout) != 0) {
+	if (verify_pool_name(args->lsa_fsname, layout) != 0) {
 		args->lsa_rc = -1;
 		goto out_err;
 	}
@@ -7057,8 +7063,13 @@ static int llapi_layout_sanity_cb(struct llapi_layout *layout,
 		/* Most checks apply only within one mirror, this is an
 		 * exception. */
 		if (prev && prev->llc_extent.e_end != LUSTRE_EOF) {
-			args->lsa_rc = LSE_INCOMPLETE_MIRROR;
-			goto out_err;
+			/* Allow incomplete mirrors for recovery operations,
+			 * like split
+			 */
+			if (!(args->lsa_checks & LLAPI_LAYOUT_CHECK_INCOMP_MIRROR)) {
+				args->lsa_rc = LSE_INCOMPLETE_MIRROR;
+				goto out_err;
+			}
 		}
 
 		/* Reset prev at mirror boundary */
@@ -7087,8 +7098,8 @@ static int llapi_layout_sanity_cb(struct llapi_layout *layout,
 	if (comp->llc_ondisk) {
 		if (comp->llc_flags & LCME_FL_NEG)
 			args->lsa_rc = LSE_FLAGS;
-	} else if (!args->lsa_incomplete) {
-		if (args->lsa_flr) {
+	} else if (!(args->lsa_checks & LLAPI_LAYOUT_CHECK_INCOMPLETE)) {
+		if (args->lsa_checks & LLAPI_LAYOUT_CHECK_FLR) {
 			if (comp->llc_flags &
 			    ~(LCME_USER_COMP_FLAGS | LCME_FL_IS_LINK_ID))
 				args->lsa_rc = LSE_FLAGS;
@@ -7143,7 +7154,7 @@ static int llapi_layout_sanity_cb(struct llapi_layout *layout,
 		goto out_err;
 	}
 
-	if (!args->lsa_incomplete) {
+	if (!(args->lsa_checks & LLAPI_LAYOUT_CHECK_INCOMPLETE)) {
 		/* Components followed by extension space (extendable
 		 * components) must be zero length before initialization.
 		 * (Except for first comp, which will be initialized on
@@ -7450,10 +7461,16 @@ void llapi_layout_sanity_perror(int error)
  * * %0 on success
  * * %negative on failure (see llapi_layout_sanity_perror)
  */
-
 int llapi_layout_sanity(struct llapi_layout *layout, bool incomplete, bool flr)
 {
-	return llapi_layout_v2_sanity(layout, incomplete, flr, NULL);
+	enum llapi_layout_checks checks = LLAPI_LAYOUT_CHECK_NONE;
+
+	if (incomplete)
+		checks |= LLAPI_LAYOUT_CHECK_INCOMPLETE;
+	if (flr)
+		checks |= LLAPI_LAYOUT_CHECK_FLR;
+
+	return llapi_layout_sanity_check(layout, NULL, checks);
 }
 
 /**
@@ -7465,6 +7482,8 @@ int llapi_layout_sanity(struct llapi_layout *layout, bool incomplete, bool flr)
  * @fsname: filesystem name is used to check pool name, if
  *          NULL no pool name check is performed
  *
+ * Deprecated: use llapi_layout_sanity_check() instead.
+ *
  * This function has been introduced to do pool name checking
  * on top of llapi_layout_sanity, the file name passed in this
  * function is used later to verify if pool exist. The older version
@@ -7474,9 +7493,33 @@ int llapi_layout_sanity(struct llapi_layout *layout, bool incomplete, bool flr)
  * * %0 on success
  * * %negative on failure (see llapi_layout_sanity_perror)
  */
-
 int llapi_layout_v2_sanity(struct llapi_layout *layout,
-			bool incomplete, bool flr, char *fsname)
+			   bool incomplete, bool flr, char *fsname)
+{
+	enum llapi_layout_checks checks = LLAPI_LAYOUT_CHECK_NONE;
+
+	if (incomplete)
+		checks |= LLAPI_LAYOUT_CHECK_INCOMPLETE;
+	if (flr)
+		checks |= LLAPI_LAYOUT_CHECK_FLR;
+
+	return llapi_layout_sanity_check(layout, fsname, checks);
+}
+
+/**
+ * llapi_layout_sanity_check() - Enforce sanity checks with flag mask
+ *
+ * @layout: component layout list.
+ * @fsname: filesystem name used to check pool name, if NULL no pool check
+ * @checks: bitmask of llapi_layout_checks flags controlling sanity behaviour
+ *
+ * Return:
+ * * %0 on success
+ * * %non-zero error code to pass to llapi_layout_sanity_perror() on failure
+ */
+int llapi_layout_sanity_check(struct llapi_layout *layout,
+			      const char *fsname,
+			      enum llapi_layout_checks checks)
 {
 	struct llapi_layout_sanity_args args = { 0 };
 	struct llapi_layout_comp *curr;
@@ -7491,16 +7534,15 @@ int llapi_layout_v2_sanity(struct llapi_layout *layout,
 
 	/* Set up args */
 	args.lsa_rc = 0;
-	args.lsa_flr = flr;
-	args.lsa_incomplete = incomplete;
-	args.fsname = fsname;
+	args.lsa_checks = checks;
+	args.lsa_fsname = fsname;
 	args.lsa_mirror_count = 0; /* tracks actual mirror count for each cb */
 	args.lsa_in_parity = false;
 	args.lsa_last_parity_end = 0;
 
 	/* When we modify an existing layout, this tells us if it's FLR */
 	if (curr->llc_mirror_id > 0)
-		args.lsa_flr = true;
+		args.lsa_checks |= LLAPI_LAYOUT_CHECK_FLR;
 
 	errno = 0;
 	rc = llapi_layout_comp_iterate(layout,
@@ -7512,7 +7554,9 @@ int llapi_layout_v2_sanity(struct llapi_layout *layout,
 	if (rc != LLAPI_LAYOUT_ITER_CONT)
 		rc = args.lsa_rc;
 
-	/* Verify mirror count is valid and matches component structure */
+	/* Verify mirror count is valid and matches the number of mirrors
+	 * discovered while walking components.
+	 */
 	if (rc == 0 && layout->llot_is_composite) {
 		if (!llapi_layout_mirror_count_is_valid(args.lsa_mirror_count))
 			rc = LSE_MIRROR_COUNT_INVALID;

@@ -4798,6 +4798,49 @@ static void test68(void)
 								 e);
 }
 
+#define T69FILE		"f69"
+#define T69_DESC	"Test llapi_layout_sanity_check with incomplete mirrors"
+static void test69(void)
+{
+	int rc;
+	struct llapi_layout *layout;
+	char path[PATH_MAX];
+
+	snprintf(path, sizeof(path), "%s/%s", lustre_dir, T69FILE);
+	rc = unlink(path);
+	ASSERTF(rc >= 0 || errno == ENOENT, "errno = %d", errno);
+	layout = llapi_layout_alloc();
+	ASSERTF(layout != NULL, "errno = %d", errno);
+	rc = llapi_layout_stripe_count_set(layout, 2);
+	ASSERTF(rc == 0, "errno = %d", errno);
+
+	/* Mirror 1: ends short of EOF */
+	rc = llapi_layout_comp_extent_set(layout, 0, 1048576);
+	ASSERTF(rc == 0, "errno = %d", errno);
+
+	/* Mirror 2: extends to EOF */
+	rc = llapi_layout_add_first_comp(layout);
+	ASSERTF(rc == 0, "errno = %d", errno);
+	rc = llapi_layout_comp_extent_set(layout, 0, LUSTRE_EOF);
+	ASSERTF(rc == 0, "errno = %d", errno);
+
+	rc = llapi_layout_mirror_count_set(layout, 2);
+	ASSERTF(rc == 0, "errno = %d", errno);
+
+	rc = llapi_layout_sanity_check(layout, NULL,
+				       LLAPI_LAYOUT_CHECK_FLR);
+	LAYOUT_ASSERTF(rc != 0, rc,
+		       "sanity_check (FLR, no INCOMP_MIRROR) should fail on incomplete mirror");
+
+	rc = llapi_layout_sanity_check(layout, NULL,
+				       LLAPI_LAYOUT_CHECK_FLR |
+				       LLAPI_LAYOUT_CHECK_INCOMP_MIRROR);
+	LAYOUT_ASSERTF(rc == 0, rc,
+		       "sanity_check (FLR, INCOMP_MIRROR) should pass on incomplete mirror");
+
+	llapi_layout_free(layout);
+}
+
 static struct test_tbl_entry test_tbl[] = {
 	TEST_REGISTER(0),
 	TEST_REGISTER(1),
@@ -4867,6 +4910,7 @@ static struct test_tbl_entry test_tbl[] = {
 	TEST_REGISTER(66),
 	TEST_REGISTER(67),
 	TEST_REGISTER(68),
+	TEST_REGISTER(69),
 	TEST_REGISTER_END
 };
 
