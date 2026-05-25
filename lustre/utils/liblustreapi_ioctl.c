@@ -75,15 +75,17 @@ int llapi_ioctl_pack(struct obd_ioctl_data *data, char **pbuf, int max_len)
 }
 
 /**
- * Call ioctl() on Lustre OBD control device, usually OBD_DEV_ID.
+ * llapi_ioctl_dev() - Remap OBD device ioctl cmd to old one for older modules
+ * @dev_id: ioctl device id registered with llapi_register_ioc_dev(),
+ *          usually OBD_DEV_ID
+ * @cmd: ioctl command
+ * @buf: ioctl data argument, usually obd_ioctl_data
  *
- * Remap OBD device ioctl cmd to old one in case running with older modules.
  * Replaces callers that use "l_ioctl(OBD_DEV_ID, ...)".
  *
- * @dev_id	Lustre device number
- * @cmd		ioctl command
- * @buf		ioctl data argument, usually obd_ioctl_data
- * @return	0 on success, or negative errno on error
+ * Return:
+ * * %0 or the positive ioctl(2) result on success
+ * * %-errno on error
  */
 int llapi_ioctl_dev(int dev_id, unsigned int cmd, void *buf)
 {
@@ -123,12 +125,17 @@ int llapi_ioctl_dev(int dev_id, unsigned int cmd, void *buf)
 }
 
 /**
- * Remap regular file ioctl cmd to old one in case running with older modules.
+ * llapi_ioctl() - Remap regular file ioctl cmd to old one for older modules
+ * @fd: open file descriptor
+ * @cmd: ioctl command
+ * @buf: ioctl data argument
+ *
  * Replaces callers that use "ioctl(fd, ...)".
  *
- * \param fd		open file descriptor
- * \param cmd		ioctl command
- * \param buf		ioctl data argument
+ * Return:
+ * * %-EBADF if @fd is negative
+ * * %0 or the positive ioctl(2) result on success
+ * * %-1 on error, with errno set as for ioctl(2)
  */
 int llapi_ioctl(int fd, unsigned int cmd, void *buf)
 {
@@ -211,13 +218,14 @@ int llapi_ioctl_unpack(struct obd_ioctl_data *data, char *pbuf, int max_len)
 
 /**
  * llapi_obdname2devno() - find OBD device name to get local OBD device number
+ * @name: OBD device name
  *
  * Lookup OBD device name to find locally configured OBD device number
  * used for obd_ioctl_data.dev_id in device ioctls.
  *
- * @name	OBD device name
- * @return	positive device number on success, or negative errno on error
- * @retval	-EINVAL	invalid OBD device name
+ * Return:
+ * * %non-negative device number on success
+ * * %-EINVAL invalid OBD device name (other errors)
  */
 int llapi_obdname2devno(const char *name)
 {
