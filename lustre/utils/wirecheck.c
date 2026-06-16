@@ -3604,6 +3604,15 @@ static void check_gssiam_auth_type(void)
 	CHECK_VALUE_X(GSSIAM_AUTH_RO);
 	CHECK_VALUE_X(GSSIAM_AUTH_RW);
 	CHECK_VALUE_X(GSSIAM_AUTH_EXPIRED);
+	CHECK_VALUE_X(GSSIAM_AUTH_DISABLE_ROOT_SQUASH);
+}
+
+static void check_gssiam_mount_option_flags(void)
+{
+	BLANK_LINE();
+	CHECK_VALUE_X(GSSIAM_OPT_RDONLY);
+	CHECK_VALUE_X(GSSIAM_OPT_DISABLE_ROOT_SQUASH);
+	CHECK_VALUE_X(GSSIAM_OPT_ALL);
 }
 
 static void
@@ -3617,6 +3626,16 @@ check_gssiam_auth_rep(void)
 	CHECK_MEMBER(gssiam_auth_rep, gar_options);
 	CHECK_MEMBER(gssiam_auth_rep, gar_padding);
 	CHECK_MEMBER_IS_FLEXIBLE(gssiam_auth_rep, gar_principal);
+}
+
+static void
+check_gssiam_auth_req(void)
+{
+	BLANK_LINE();
+	CHECK_STRUCT(gssiam_auth_req);
+	CHECK_MEMBER(gssiam_auth_req, gaq_token_len);
+	CHECK_MEMBER(gssiam_auth_req, gaq_options);
+	CHECK_MEMBER_IS_FLEXIBLE(gssiam_auth_req, gaq_data);
 }
 
 int
@@ -4101,6 +4120,8 @@ main(int argc, char **argv)
 
 	check_gssiam_auth_type();
 	check_gssiam_auth_rep();
+	check_gssiam_auth_req();
+	check_gssiam_mount_option_flags();
 
 	printf("}\n");
 

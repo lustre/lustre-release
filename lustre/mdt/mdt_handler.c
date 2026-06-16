@@ -8612,6 +8612,60 @@ static int mdt_rpc_fid2path(struct mdt_thread_info *info, void *key, int keylen,
 }
 
 /**
+ * mdt_gssiam_unpack_req() - check and unpack a forwarded GSSIAM request
+ * @tsi: session of the MDS_GET_INFO(KEY_GSSIAM_AUTHENTICATE) request
+ * @lid: set to the token, subdir and options of the request
+ *
+ * The token and subdir in @lid point into the request buffer.
+ *
+ * Return: 0 on success, -EPROTO if the request is malformed
+ */
+static int mdt_gssiam_unpack_req(struct tgt_session_info *tsi,
+				 struct lustre_gssiam_desc *lid)
+{
+	const char *name = tsi->tsi_tgt->lut_obd->obd_name;
+	struct gssiam_auth_req *areq;
+	__u32 data_len;
+	__u32 token_len;
+	__u32 options;
+	char *subdir;
+	__u32 size;
+
+	areq = req_capsule_client_get(tsi->tsi_pill, &RMF_GETINFO_VAL);
+	size = req_capsule_get_size(tsi->tsi_pill, &RMF_GETINFO_VAL,
+				    RCL_CLIENT);
+	if (!areq || size < sizeof(*areq)) {
+		CERROR("%s: invalid GSSIAM request size %u: rc = %d\n",
+		       name, size, -EPROTO);
+		return -EPROTO;
+	}
+
+	data_len = size - sizeof(*areq);
+	token_len = le32_to_cpu(areq->gaq_token_len);
+	/* Options are requests, so ignore the ones this server doesn't know */
+	options = le32_to_cpu(areq->gaq_options) & GSSIAM_OPT_ALL;
+	/* the subdir needs at least its NUL */
+	if (token_len >= data_len) {
+		CERROR("%s: invalid GSSIAM token_len %u size %u: rc = %d\n",
+		       name, token_len, size, -EPROTO);
+		return -EPROTO;
+	}
+	subdir = areq->gaq_data + token_len;
+	if (strnlen(subdir, data_len - token_len) == data_len - token_len) {
+		CERROR("%s: GSSIAM subdir not terminated: rc = %d\n",
+		       name, -EPROTO);
+		return -EPROTO;
+	}
+
+	lid->lid_token = areq->gaq_data;
+	lid->lid_token_len = token_len;
+	lid->lid_subdir = subdir;
+	lid->lid_options = options;
+
+	return 0;
+}
+
+/**
  * mdt_get_info_gssiam_authenticate() - Handle a remote GSSIAM authentication
  * request.
  * @tsi: The target session info.
@@ -8630,10 +8684,6 @@ static int mdt_get_info_gssiam_authenticate(struct tgt_session_info *tsi)
 	struct gssiam_auth_rep *rep;
 	struct lustre_gssiam_desc lid = { 0 };
 	struct upcall_cache_entry *entry = NULL;
-	char *token;
-	char *subdir;
-	__u32 *p;
-	__u32 token_len;
 	int val_size;
 	int rc = 0;
 
@@ -8648,44 +8698,14 @@ static int mdt_get_info_gssiam_authenticate(struct tgt_session_info *tsi)
 		return err_serious(rc);
 	}
 
-	val_size = req_capsule_get_size(tsi->tsi_pill, &RMF_GETINFO_VAL,
-					RCL_CLIENT);
-	p = req_capsule_client_get(tsi->tsi_pill, &RMF_GETINFO_VAL);
-	if (!p || val_size < sizeof(__u32)) {
-		rc = -EPROTO;
-		CERROR("%s: invalid token buffer size=%d: rc = %d\n",
-		       tsi->tsi_tgt->lut_obd->obd_name, val_size, rc);
+	rc = mdt_gssiam_unpack_req(tsi, &lid);
+	if (rc)
 		return err_serious(rc);
-	}
 
-	token_len = le32_to_cpu(*p);
-	token = (char *)(p + 1);
-
-	if (val_size < sizeof(__u32) + token_len) {
-		rc = -EPROTO;
-		CERROR("%s: invalid token_len=%u size=%d: rc = %d\n",
-		       tsi->tsi_tgt->lut_obd->obd_name, token_len, val_size,
-		       rc);
-		return err_serious(rc);
-	}
-
-	subdir = token + token_len;
-	if (strnlen(subdir, val_size - sizeof(__u32) - token_len) ==
-	    val_size - sizeof(__u32) - token_len) {
-		rc = -EPROTO;
-		CERROR("%s: invalid subdir: token %u size %d rc = %d\n",
-		       tsi->tsi_tgt->lut_obd->obd_name, token_len,
-		       val_size, rc);
-		return err_serious(rc);
-	}
-
-	CDEBUG(D_SEC, "%s: GSSIAM auth RPC: token_len=%u subdir='%s'\n",
-	       tsi->tsi_tgt->lut_obd->obd_name, token_len, subdir);
-
-	lid.lid_token = token;
-	lid.lid_token_len = token_len;
-	lid.lid_subdir = subdir;
-	lid.lid_options = 0;
+	CDEBUG(D_SEC,
+	       "%s: GSSIAM auth RPC: token_len=%u options=%u subdir='%s'\n",
+	       tsi->tsi_tgt->lut_obd->obd_name, lid.lid_token_len,
+	       lid.lid_options, lid.lid_subdir);
 
 	/* tgt_gssiam_get_entry() is the single source of truth for auth.
 	 * On a cache miss, it automatically triggers the upcall chain:
@@ -8749,7 +8769,7 @@ static int mdt_get_info_gssiam_authenticate(struct tgt_session_info *tsi)
 		rep->gar_expire = (entry->ue_expire > now) ?
 			cpu_to_le64(entry->ue_expire - now) : cpu_to_le64(0);
 		rep->gar_projid = cpu_to_le32(entry->u.gssiam.gd_auth_projid);
-		rep->gar_options = 0;
+		rep->gar_options = cpu_to_le32(entry->u.gssiam.gd_options);
 		rep->gar_padding = 0;
 		strscpy(rep->gar_principal, entry->u.gssiam.gd_principal,
 			val_size - sizeof(*rep));

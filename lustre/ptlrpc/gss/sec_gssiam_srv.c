@@ -100,6 +100,8 @@ static struct lu_nodemap *gssiam_get_nodemap(struct obd_device *target,
 	char nm_name[LUSTRE_NODEMAP_NAME_LENGTH + 1];
 	char add_name[LUSTRE_NODEMAP_NAME_LENGTH + 16];
 	const char *subdir = gssiam_info->lii_desc.lid_subdir;
+	__u32 perm = gssiam_info->lii_auth_permission;
+	bool allow_root = perm & GSSIAM_AUTH_DISABLE_ROOT_SQUASH;
 	struct lu_nodemap *nodemap;
 	int rc;
 
@@ -127,7 +129,8 @@ static struct lu_nodemap *gssiam_get_nodemap(struct obd_device *target,
 			 * false on the parent so rootsquash is enforced.
 			 */
 			rc = nodemap_set_raise_privs("gssiam",
-						     NODEMAP_RAISE_PRIV_ADMIN,
+						     NODEMAP_RAISE_PRIV_ADMIN |
+						     NODEMAP_RAISE_PRIV_DENY_UNKN,
 						     NODEMAP_RBAC_NONE);
 			if (rc)
 				return ERR_PTR(rc);
@@ -187,10 +190,16 @@ static struct lu_nodemap *gssiam_get_nodemap(struct obd_device *target,
 	 */
 	rc = nodemap_gssiam_attrs_update(nm_name,
 					 gssiam_info->lii_desc.lid_projid,
-					 (gssiam_info->lii_auth_permission &
-					  GSSIAM_AUTH_RO) != 0, false);
+					 perm & GSSIAM_AUTH_RO, allow_root);
 	if (rc) {
 		CERROR("%s: failed to update gssiam on nodemap %s: rc = %d\n",
+		       target->obd_name, nm_name, rc);
+		GOTO(out_put, rc);
+	}
+
+	rc = nodemap_set_deny_unknown(nm_name, false);
+	if (rc) {
+		CERROR("%s: failed to set deny_unknown on nodemap %s: rc = %d\n",
 		       target->obd_name, nm_name, rc);
 		GOTO(out_put, rc);
 	}
@@ -489,7 +498,10 @@ int gssiam_handle_init(struct ptlrpc_request *req, struct gss_svc_reqctx *grctx,
 	if (!lid)
 		GOTO(out, rc = -ENOMEM);
 
-	lid->lid_options = le32_to_cpu(*(__le32 *)options_obj.data);
+	/* Options are requests, so ignore the ones this server doesn't know */
+	lid->lid_options = le32_to_cpu(*(__le32 *)options_obj.data) &
+			   GSSIAM_OPT_ALL;
+
 	lid->lid_token_len = in_token->len;
 	if (lid->lid_token_len > 0) {
 		OBD_ALLOC(lid->lid_token, lid->lid_token_len);

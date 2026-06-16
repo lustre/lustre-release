@@ -334,10 +334,20 @@ static int ll_upcall_notify_gssiam(struct obd_device *watched,
 	int subdir_sz = strlen(fs_subdir) + 1;
 	int principal_sz = sbi->ll_user_principal ?
 			    strlen(sbi->ll_user_principal) + 1 : 0;
+	__u32 opts = 0;
 	int rc = 0;
 
-	if (cli->cl_import->imp_sec->ps_gssiam)
+	if (test_bit(LMD_FLG_DEV_RDONLY, lmd->lmd_flags) ||
+	    sb->s_flags & SB_RDONLY)
+		opts |= GSSIAM_OPT_RDONLY;
+	if (test_bit(LL_SBI_USER_DISABLE_ROOT_SQUASH, sbi->ll_flags))
+		opts |= GSSIAM_OPT_DISABLE_ROOT_SQUASH;
+
+	/* The next security context init sends the refreshed options */
+	if (cli->cl_import->imp_sec->ps_gssiam) {
+		cli->cl_import->imp_sec->ps_gssiam->lgmi_options = opts;
 		return 0;
+	}
 
 	OBD_ALLOC_PTR(gssiam);
 	if (!gssiam)
@@ -358,9 +368,7 @@ static int ll_upcall_notify_gssiam(struct obd_device *watched,
 			principal_sz);
 	}
 
-	if (test_bit(LMD_FLG_DEV_RDONLY, lmd->lmd_flags) ||
-	    sb->s_flags & SB_RDONLY)
-		gssiam->lgmi_options |= OBD_CONNECT_RDONLY;
+	gssiam->lgmi_options = opts;
 
 	CDEBUG(D_SUPER, "copy IAM subdir:%s options:%u login:%u principal:%s\n",
 	       gssiam->lgmi_subdir, gssiam->lgmi_options, gssiam->lgmi_loginuid,
@@ -1399,6 +1407,7 @@ static const match_table_t ll_sbi_flags_name = {
 	{LL_SBI_SYNC_ON_CLOSE,		"nosync_on_close"},
 	{LL_SBI_TEST_DUMMY_ENCRYPTION,	"test_dummy_encryption=%s"},
 	{LL_SBI_TEST_DUMMY_ENCRYPTION,	"test_dummy_encryption"},
+	{LL_SBI_USER_DISABLE_ROOT_SQUASH,	"disable_rootsquash"},
 	{LL_SBI_USER_FID2PATH,		"user_fid2path"},
 	{LL_SBI_USER_FID2PATH,		"nouser_fid2path"},
 	{LL_SBI_USER_PRINCIPAL,		"user_principal=%s"},
@@ -1510,6 +1519,7 @@ static int ll_options(char *options, struct super_block *sb)
 		case LL_SBI_64BIT_HASH:
 		case LL_SBI_ALWAYS_PING:
 		case LL_SBI_NOLCK:
+		case LL_SBI_USER_DISABLE_ROOT_SQUASH:
 			set_bit(token, sbi->ll_flags);
 			break;
 
