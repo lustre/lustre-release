@@ -160,8 +160,12 @@ static inline struct ldlm_namespace *ldlm_pl2ns(struct ldlm_pool *pl)
 }
 
 /**
- * Calculates suggested grant_step in % of available locks for passed
- * \a period. This is later used in grant_plan calculations.
+ * ldlm_pool_t2gsp() - Calculates suggested grant_step in % of available locks
+ *                     for passed period (@t). This is later used in grant_plan
+ *                     calculations.
+ * @t: Recalculation period (in seconds)
+ *
+ * Return: Value between LDLM_POOL_MIN_GSP and LDLM_POOL_MAX_GSP
  */
 static inline int ldlm_pool_t2gsp(unsigned int t)
 {
@@ -196,9 +200,10 @@ static inline int ldlm_pool_granted(struct ldlm_pool *pl)
 }
 
 /**
- * Recalculates next grant limit on passed \a pl.
+ * ldlm_pool_recalc_grant_plan() - Recalculates next grant limit on passed @pl.
+ * @pl: LDLM pool to recalculate
  *
- * \pre ->pl_lock is locked.
+ * Context: caller must hold ->pl_lock
  */
 static void ldlm_pool_recalc_grant_plan(struct ldlm_pool *pl)
 {
@@ -215,10 +220,10 @@ static void ldlm_pool_recalc_grant_plan(struct ldlm_pool *pl)
 		pl->pl_grant_plan = limit;
 }
 
-/**
- * Recalculates next SLV on passed \a pl.
+/*
+ * Recalculates next SLV on passed @pl.
  *
- * \pre ->pl_lock is locked.
+ * Context: caller must hold ->pl_lock
  */
 static void ldlm_pool_recalc_slv(struct ldlm_pool *pl)
 {
@@ -259,10 +264,10 @@ static void ldlm_pool_recalc_slv(struct ldlm_pool *pl)
 	pl->pl_server_lock_volume = slv;
 }
 
-/**
- * Recalculates next stats on passed \a pl.
+/*
+ * Recalculates next stats on passed @pl
  *
- * \pre ->pl_lock is locked.
+ * Context: caller must hold ->pl_lock
  */
 static void ldlm_pool_recalc_stats(struct ldlm_pool *pl, timeout_t period)
 {
@@ -284,7 +289,7 @@ static void ldlm_pool_recalc_stats(struct ldlm_pool *pl, timeout_t period)
 			    cancel_rate);
 }
 
-/**
+/*
  * Sets current SLV into obd accessible via ldlm_pl2ns(pl)->ns_obd.
  */
 static void ldlm_srv_pool_push_slv(struct ldlm_pool *pl)
@@ -306,9 +311,13 @@ static void ldlm_srv_pool_push_slv(struct ldlm_pool *pl)
 }
 
 /**
- * Recalculates all pool fields on passed \a pl.
+ * ldlm_srv_pool_recalc() - Recalculates all pool fields on passed @pl.
+ * @pl: LDLM pool to recalculate (server)
+ * @force: If %true recalculate regardless
  *
- * \pre ->pl_lock is not locked.
+ * Context: caller must not hold ->pl_lock
+ *
+ * Return: %0 always
  */
 static int ldlm_srv_pool_recalc(struct ldlm_pool *pl, bool force)
 {
@@ -350,12 +359,18 @@ static int ldlm_srv_pool_recalc(struct ldlm_pool *pl, bool force)
 }
 
 /**
- * This function is used on server side as main entry point for memory
- * pressure handling. It decreases SLV on \a pl according to passed
- * \a nr and \a gfp_mask.
+ * ldlm_srv_pool_shrink() - This function is used on server side as main entry
+ *                          point for memory pressure handling. It decreases
+ *                          SLV on @pl according to passed @nr and @gfp_mask.
+ * @pl: LDLM pool to shrink
+ * @nr: count of locks to reclaim
+ * @gfp_mask: (unused)
  *
- * Our goal here is to decrease SLV such a way that clients hold \a nr
- * locks smaller in next 10h.
+ * The goal is to decrease SLV such a way that clients hold @nr locks as long as
+ * one re-calc interval (1s these days)
+ *
+ * Return: Number of locks that could be freed when @nr == 0,
+ *          0 otherwise (for @nr > 0).
  */
 static int ldlm_srv_pool_shrink(struct ldlm_pool *pl,
 				int nr,  gfp_t gfp_mask)
@@ -410,7 +425,11 @@ static int ldlm_srv_pool_shrink(struct ldlm_pool *pl,
 }
 
 /**
- * Setup server side pool \a pl with passed \a limit.
+ * ldlm_srv_pool_setup() - Setup server side pool @pl with passed @limit.
+ * @pl: Lock pool to be configured
+ * @limit: New limit value for the pool
+ *
+ * Return: %0 always
  */
 static int ldlm_srv_pool_setup(struct ldlm_pool *pl, int limit)
 {
@@ -427,8 +446,8 @@ static int ldlm_srv_pool_setup(struct ldlm_pool *pl, int limit)
 	return 0;
 }
 
-/**
- * Sets SLV and Limit from ldlm_pl2ns(pl)->ns_obd tp passed \a pl.
+/*
+ * Sets SLV and Limit from ldlm_pl2ns(pl)->ns_obd to passed @pl.
  */
 static void ldlm_cli_pool_pop_slv(struct ldlm_pool *pl)
 {
@@ -447,7 +466,16 @@ static void ldlm_cli_pool_pop_slv(struct ldlm_pool *pl)
 }
 
 /**
- * Recalculates client size pool \a pl according to current SLV and Limit.
+ * ldlm_cli_pool_recalc() - Recalculates client size pool @pl according to
+ *                          current SLV and Limit.
+ * @pl: LDLM pool to recalculate (client)
+ * @force: If %true recalucuate regardless
+ *
+ * Context: caller must not hold ->pl_lock
+ *
+ * Return:
+ * * ldlm_cancel_lru()'s value, which is a count of locks queued for cancel
+ * * %0 if the recalc period has not elapsed
  */
 static int ldlm_cli_pool_recalc(struct ldlm_pool *pl, bool force)
 {
@@ -497,9 +525,15 @@ static int ldlm_cli_pool_recalc(struct ldlm_pool *pl, bool force)
 }
 
 /**
- * This function is main entry point for memory pressure handling on client
- * side.  Main goal of this function is to cancel some number of locks on
- * passed \a pl according to \a nr and \a gfp_mask.
+ * ldlm_cli_pool_shrink() - This function is main entry point for memory
+ *                          pressure handling on client side.  Main goal of this
+ *                          function is to cancel some number of locks on passed
+ *                          @pl according to @nr and @gfp_mask.
+ * @pl: LDLM pool to cancel
+ * @nr: count of locks to cancel
+ * @gfp_mask: Unused
+ *
+ * Return: the number of locks queued for asynchronous cancel
  */
 static int ldlm_cli_pool_shrink(struct ldlm_pool *pl,
 				int nr, gfp_t gfp_mask)
@@ -544,10 +578,13 @@ static struct ldlm_pool_ops ldlm_cli_pool_ops = {
 };
 
 /**
- * Pool recalc wrapper. Will call either client or server pool recalc callback
- * depending what pool \a pl is used.
+ * ldlm_pool_recalc() - Pool recalc wrapper. Will call either client or server
+ *                      pool recalc callback depending what pool @pl is used.
+ * @pl: LDLM pool to recalculate
+ * @force: If %true recalculate regardless
  *
- * \retval		time in seconds for the next recalc of this pool
+ * Return: seconds (ktime_get_seconds() base) at which this pool should next be
+ * recalculated
  */
 time64_t ldlm_pool_recalc(struct ldlm_pool *pl, bool force)
 {
@@ -584,8 +621,20 @@ time64_t ldlm_pool_recalc(struct ldlm_pool *pl, bool force)
 }
 
 /**
- * Pool shrink wrapper. Will call either client or server pool recalc callback
- * depending what pool \a pl is used.
+ * ldlm_pool_shrink() - Pool shrink wrapper.
+ * @pl: LDLM pool to shrink
+ * @nr: count of locks to shrink
+ * @gfp_mask: GFP flags (eg, GFP_KERNEL)
+ *
+ * Will call either client or server pool po_shrink callback depending on what
+ * pool @pl is used.
+ *
+ * Return:
+ * * For client, nr > 0: Number of locks canceled
+ * * For client, nr == 0: VFS pressure ratio
+ * * For server, nr > 0: Always 0 (async cancellation)
+ * * For server, nr == 0: Number of granted locks
+ * * %0 If po_shrink is NULL or not implemented
  */
 int ldlm_pool_shrink(struct ldlm_pool *pl, int nr, gfp_t gfp_mask)
 {
@@ -609,10 +658,13 @@ int ldlm_pool_shrink(struct ldlm_pool *pl, int nr, gfp_t gfp_mask)
 }
 
 /**
- * Pool setup wrapper. Will call either client or server pool recalc callback
- * depending what pool \a pl is used.
+ * ldlm_pool_setup() - Pool setup wrapper.
+ * @pl: Lock pool to be configured
+ * @limit: New limit value for the pool
  *
- * Sets passed \a limit into pool \a pl.
+ * Will call setup callback depending what pool @pl is used.
+ *
+ * Return: %0 always
  */
 int ldlm_pool_setup(struct ldlm_pool *pl, int limit)
 {
@@ -933,8 +985,8 @@ void ldlm_pool_fini(struct ldlm_pool *pl)
 	EXIT;
 }
 
-/**
- * Add new taken ldlm lock \a lock into pool \a pl accounting.
+/*
+ * Add new taken ldlm lock @lock into pool @pl accounting.
  */
 void ldlm_pool_add(struct ldlm_pool *pl, struct ldlm_lock *lock)
 {
@@ -966,8 +1018,8 @@ void ldlm_pool_add(struct ldlm_pool *pl, struct ldlm_lock *lock)
 		ldlm_pool_recalc(pl, false);
 }
 
-/**
- * Remove ldlm lock \a lock from pool \a pl accounting.
+/*
+ * Remove ldlm lock @lock from pool @pl accounting.
  */
 void ldlm_pool_del(struct ldlm_pool *pl, struct ldlm_lock *lock)
 {
@@ -991,10 +1043,10 @@ void ldlm_pool_del(struct ldlm_pool *pl, struct ldlm_lock *lock)
 		ldlm_pool_recalc(pl, false);
 }
 
-/**
- * Returns current \a pl SLV.
+/*
+ * Return current @pl SLV.
  *
- * \pre ->pl_lock is not locked.
+ * pre ->pl_lock is not locked.
  */
 __u64 ldlm_pool_get_slv(struct ldlm_pool *pl)
 {
@@ -1006,10 +1058,10 @@ __u64 ldlm_pool_get_slv(struct ldlm_pool *pl)
 	return slv;
 }
 
-/**
- * Sets passed \a clv to \a pl.
+/*
+ * Sets passed @clv to @pl.
  *
- * \pre ->pl_lock is not locked.
+ * pre ->pl_lock is not locked.
  */
 void ldlm_pool_set_clv(struct ldlm_pool *pl, __u64 clv)
 {
@@ -1018,24 +1070,24 @@ void ldlm_pool_set_clv(struct ldlm_pool *pl, __u64 clv)
 	spin_unlock(&pl->pl_lock);
 }
 
-/**
- * Returns current \a pl limit.
+/*
+ * Return current @pl limit.
  */
 __u32 ldlm_pool_get_limit(struct ldlm_pool *pl)
 {
 	return atomic_read(&pl->pl_limit);
 }
 
-/**
- * Sets passed \a limit to \a pl.
+/*
+ * Sets passed @limit to @pl.
  */
 void ldlm_pool_set_limit(struct ldlm_pool *pl, __u32 limit)
 {
 	atomic_set(&pl->pl_limit, limit);
 }
 
-/**
- * Returns current LVF from \a pl.
+/*
+ * Return current LVF from @pl.
  */
 __u32 ldlm_pool_get_lvf(struct ldlm_pool *pl)
 {
