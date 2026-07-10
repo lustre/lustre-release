@@ -883,64 +883,49 @@ test_2a() {
 }
 run_test 2a "Test multi open when creating"
 
-get_remote_client() {
-	current_id=$(do_facet $SINGLEAGT hostname)
-	for client in ${CLIENTS//,/ }
-	do
-		r_id=$(do_node $client hostname)
-		if [ $r_id != $current_id ]; then
-			echo $client
-			return
-		fi
-	done
-}
-
 #
-# When a process created a LPCC file and holding the open, another
-# process on the different client should be able to open the file
-# and perform IO on the file.
+# When a process created a LPCC file and is holding it open, another
+# process should be able to open and write the file on a different mount
+# point of the same client.  test_2c does the same between two clients,
+# if there is more than one.
 #
 test_2b() {
-	local agt_facet=$SINGLEAGT
-	local agt_host=$(facet_active_host $SINGLEAGT)
 	local loopfile="$TMP/$tfile"
 	local mntpt="/mnt/pcc.$tdir"
 	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tdir/multiop
+	local file2=$DIR2/$tdir/multiop
 
-	needclients 2 || return 0
-
-	remote_client=$(get_remote_client)
-
-	enable_project_quota
-	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
-	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
-	setup_pcc_mapping $SINGLEAGT "projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ pccrw=1"
-	file=$DIR/$tdir/multiop
+	setup_loopdev client $loopfile $mntpt 50
+	copytool setup --facet client -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping client \
+		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ pccrw=1"
 	mkdir -p $DIR/$tdir
 	rm -f $file
 
-	do_facet $SINGLEAGT "echo -n file_data > $file"
-	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER \
-		$file || error "PCC attach $file failed"
-	check_lpcc_state $file "readwrite"
+	echo -n file_data > $file
+	$LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
+		error "PCC attach $file failed"
+	check_lpcc_state $file "readwrite" client
 
-	rmultiop_start $agt_host $file O_c || error "open $file failed"
+	multiop_bg_pause $file O_c || error "open $file failed"
+	local pid=$!
+	stack_trap "kill -9 $pid 2>/dev/null || true"
 
-	do_node $remote_client "echo -n multiopen_data > $file"
+	echo -n multiopen_data > $file2 || error "write $file2 failed"
 
 	# PCC cached file should be automatically detached
-	check_lpcc_state $file "none"
+	check_lpcc_state $file "none" client
 
-	check_file_data $SINGLEAGT $file "multiopen_data"
-	rmultiop_stop $agt_host || error "close $file failed"
-	check_file_data $SINGLEAGT $file "multiopen_data"
+	check_file_data client $file "multiopen_data"
+	kill -USR1 $pid
+	wait $pid || error "close $file failed"
+	check_file_data client $file "multiopen_data"
 
-	do_node $remote_client cat $file || error \
-		"cat $file on remote client failed"
-	do_node $remote_client echo -n "multiopen_data" > $file \
-		|| error "write $file on remote client failed"
+	cat $file2 || error "cat $file2 failed"
+	echo -n "multiopen_data" > $file2 || error "rewrite $file2 failed"
 }
-run_test 2b "Test multi remote open when creating"
+run_test 2b "Test multi open on another local mount when creating"
 
 test_2c() {
 	local agt_host=$(facet_active_host $SINGLEAGT)
