@@ -610,27 +610,81 @@ static struct dentry *ll_find_alias(struct inode *inode, struct dentry *dentry)
 	return alias;
 }
 
+/* Is @dentry in the by-FID namespace, at any depth below .lustre/fid? */
+static bool ll_dentry_in_obf(struct dentry *dentry)
+{
+	struct dentry *d;
+	unsigned int seq;
+	bool found;
+
+	rcu_read_lock();
+	do {
+		seq = read_seqbegin(&rename_lock);
+		found = false;
+		d = dentry;
+		do {
+			struct inode *dir;
+
+			d = READ_ONCE(d->d_parent);
+			dir = d_inode_rcu(d);
+			if (dir && fid_is_obf(ll_inode2fid(dir))) {
+				found = true;
+				break;
+			}
+		} while (!IS_ROOT(d));
+	} while (read_seqretry(&rename_lock, seq));
+	rcu_read_unlock();
+
+	return found;
+}
+
 /*
- * Similar to d_splice_alias(), but lustre treats invalid alias
- * similar to DCACHE_DISCONNECTED, and tries to use it anyway.
+ * Negative dentries and directories in the normal namespace go through
+ * d_splice_alias(), which keeps a directory to one dentry. Non-directories
+ * and lookups below .lustre/fid keep the legacy handling, which reuses an
+ * invalid alias like a DCACHE_DISCONNECTED one or adds a new dentry: there
+ * d_splice_alias() would move a directory's real dentry into the by-FID tree.
  */
 struct dentry *ll_splice_alias(struct inode *inode, struct dentry *de)
 {
 	struct dentry *new;
 
-	if (inode) {
-		new = ll_find_alias(inode, de);
-		if (new) {
-			d_move(new, de);
+	if (!inode || (S_ISDIR(inode->i_mode) && !ll_dentry_in_obf(de))) {
+		if (inode)
+			ihold(inode);
+		new = d_splice_alias(inode, de);
+		/*
+		 * -ESTALE is a failed trylock in __d_unalias(), not a stale
+		 * inode: fall back to a second dentry rather than fail a
+		 * lookup that succeeded on the MDT.
+		 */
+		if (PTR_ERR_OR_ZERO(new) != -ESTALE) {
 			iput(inode);
-			CDEBUG(D_DENTRY,
-			       "Reuse dentry %p inode %p refc %d flags %#x\n",
-			      new, new->d_inode, d_count(new), new->d_flags);
-			return new;
+			if (IS_ERR(new)) {
+				CDEBUG(D_DENTRY,
+				       "cannot splice "DNAME": rc = %ld\n",
+				       encode_fn_dentry(de), PTR_ERR(new));
+				return new;
+			}
+			if (new)
+				de = new;
+			goto out;
 		}
+		CDEBUG(D_DENTRY, "splice of "DNAME" raced, second dentry\n",
+		       encode_fn_dentry(de));
+	}
+
+	new = ll_find_alias(inode, de);
+	if (new) {
+		d_move(new, de);
+		iput(inode);
+		CDEBUG(D_DENTRY,
+		       "Reuse dentry %p inode %p refc %d flags %#x\n",
+		       new, new->d_inode, d_count(new), new->d_flags);
+		return new;
 	}
 	d_add(de, inode);
-
+out:
 	/* this needs only to be done for foreign symlink dirs as
 	 * DCACHE_SYMLINK_TYPE is already set by d_flags_for_inode()
 	 * kernel routine for files with symlink ops (ie, real symlink)
@@ -767,9 +821,7 @@ static int ll_lookup_it_finish(struct ptlrpc_request *request,
 					      op_data->op_file_secctx_size);
 	}
 
-	/* Only hash *de if it is unhashed (new dentry).
-	 * Atoimc_open may passin hashed dentries for open.
-	 */
+	/* *de is unhashed: ll_atomic_open() drops a hashed dentry first */
 	alias = ll_splice_alias(inode, *de);
 	if (IS_ERR(alias))
 		GOTO(out, rc = PTR_ERR(alias));

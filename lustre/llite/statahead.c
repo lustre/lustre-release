@@ -2142,17 +2142,21 @@ static int revalidate_statahead_dentry(struct inode *dir,
 			if (!(*dentryp)->d_inode) {
 				struct dentry *alias;
 
+				/*
+				 * ll_splice_alias() consumes the inode
+				 * reference in every case, including on error
+				 * (d_splice_alias() iput()s the inode even when
+				 * it returns an error). Transfer ownership away
+				 * from sa_entry before checking the result, or
+				 * the error path iput()s it a second time.
+				 */
 				alias = ll_splice_alias(inode, *dentryp);
+				entry->se_inode = NULL;
 				if (IS_ERR(alias)) {
 					ll_intent_release(&it);
 					GOTO(out, rc = PTR_ERR(alias));
 				}
 				*dentryp = alias;
-				/*
-				 * statahead prepared this inode, transfer inode
-				 * refcount from sa_entry to dentry
-				 */
-				entry->se_inode = NULL;
 			} else if ((*dentryp)->d_inode != inode) {
 				/* revalidate, but inode is recreated */
 				CDEBUG(D_READA,
