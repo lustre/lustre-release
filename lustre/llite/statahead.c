@@ -1658,14 +1658,19 @@ out_stop_agl:
 	spin_unlock(&lli->lli_sa_lock);
 
 	/*
-	 * ll_sai_put() may free sai (via dput of sai_dentry) and lead to
-	 * lli being freed as well and so we need to save the context
-	 * before that.
+	 * Drop the ctx reference this thread was handed, rather than whatever
+	 * lli->lli_sax happens to hold now: @lli is derived from
+	 * @sai->sai_dentry, and depending on a shared field this thread does
+	 * not own is what used to let it put some other inode's context and
+	 * orphan its own.
+	 *
+	 * @sai_sax is set before the thread is created and never changes, and
+	 * this thread's own reference keeps the ctx alive, so reading it here
+	 * (before ll_sai_put() may free @sai) is safe and it is never NULL.
 	 */
-	ctx = lli->lli_sax;
+	ctx = sai->sai_sax;
 	ll_sai_put(sai);
-	if (ctx) // We lost the race to deauthorize statahead?
-		ll_sax_put(ctx);
+	ll_sax_put(ctx);
 
 	return rc;
 }
@@ -2366,10 +2371,35 @@ static int start_statahead_thread(struct inode *dir, struct dentry *dentry,
 
 	ENTRY;
 
-	if (sa_pattern_detect(dir, dentry, &first) == false)
-		RETURN(0);
-
 	parent = dget_parent(dentry);
+	if (unlikely(d_inode(parent) != dir)) {
+		/*
+		 * @dentry was moved into another directory since the caller
+		 * derived @dir from it.  The ctx below is installed on
+		 * ll_i2info(dir)->lli_sax, while @sai would carry @parent and
+		 * its users -- the statahead thread and ll_sai_put() -- derive
+		 * their lli from @sai->sai_dentry->d_inode instead.  The two
+		 * would then disagree about which inode owns the statahead
+		 * state, and ctx->sax_sai_list would be walked under
+		 * ll_i2info(dir)->lli_sa_lock but have entries removed from it
+		 * under the other one.  Just skip statahead for this stat().
+		 *
+		 * Checked before sa_pattern_detect(), which is neither cheap
+		 * (sa_pattern_list_detect() reads the directory) nor free of
+		 * side effects on @dir's lli.
+		 */
+		CDEBUG(D_READA,
+		       "%pd was moved out of "DFID", skip statahead\n",
+		       dentry, PFID(ll_inode2fid(dir)));
+		dput(parent);
+		RETURN(0);
+	}
+
+	if (sa_pattern_detect(dir, dentry, &first) == false) {
+		dput(parent);
+		RETURN(0);
+	}
+
 	sbi = ll_i2sbi(d_inode(parent));
 	if (unlikely(atomic_inc_return(&sbi->ll_sa_running) >
 				       sbi->ll_sa_running_max)) {
@@ -2508,6 +2538,14 @@ static int start_statahead_thread(struct inode *dir, struct dentry *dentry,
 
 	CDEBUG(D_READA, "start statahead thread: [pid %d] [parent %pd]\n",
 	       current->pid, parent);
+
+	/*
+	 * Hand the ctx reference this sai was charged to the thread, so it
+	 * drops that exact one at teardown (see ll_statahead_thread()).  @ctx
+	 * is always set here: the LIST and shared-fname branches above both
+	 * set it, and any other pattern has already gone to out:.
+	 */
+	sai->sai_sax = ctx;
 
 	task = kthread_create_on_node(ll_statahead_thread, sai, node,
 				      "ll_sa_%u", sai->sai_pid);
@@ -2781,6 +2819,11 @@ int ll_ioctl_ahead(struct file *file, struct llapi_lu_ladvise2 *ladvise)
 	}
 
 	__ll_sax_get(ctx);
+	/*
+	 * Hand this exact ctx reference to the thread; it drops it at
+	 * teardown.
+	 */
+	sai->sai_sax = ctx;
 	CDEBUG(D_READA,
 	       "start statahead thread: [pid %d] [parent %pd] sai %p ctx %p\n",
 	       current->pid, dentry, sai, ctx);

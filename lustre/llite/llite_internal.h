@@ -1850,6 +1850,14 @@ struct ll_statahead_info {
 	struct list_head	sai_item;
 	struct list_head	sai_sbi_item;	/* on ll_sa_list */
 	struct dentry		*sai_dentry;
+	/*
+	 * The statahead context this sai was started against, holding one
+	 * reference on it for the statahead thread, which drops that exact
+	 * reference at teardown rather than re-reading lli->lli_sax.
+	 * Invariant: ll_i2info(sai_sax->sax_inode)->lli_sax == sai_sax for
+	 * the whole life of this reference.
+	 */
+	struct ll_statahead_context *sai_sax;
 	atomic_t		sai_refcount;   /* On access, hold refcount */
 	atomic_t		sai_inuse_count;/* inuse entry count */
 	unsigned int		sai_max;        /* max ahead of lookup */
