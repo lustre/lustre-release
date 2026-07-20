@@ -20,6 +20,8 @@
 #define CFS_FAIL_DELAY_MSG_FORWARD	0xe002
 #define CFS_FAIL_TEST_PING_MD		0xe003
 #define CFS_FAIL_RTR_HEALTH_INC		0xe004
+#define CFS_FAIL_NET_ADD_ERR		0xe008
+#define CFS_FAIL_DELAY_NET_ADD		0xe009
 #define CFS_FAIL_SOCK_CONN		0xe020
 
 #include <linux/hash.h>
@@ -1012,6 +1014,7 @@ int lnet_peer_discovery_start(void);
 void lnet_peer_discovery_stop(void);
 void lnet_push_update_to_peers(int force);
 void lnet_peer_tables_cleanup(struct lnet_net *net);
+void lnet_peer_net_unbind(struct lnet_net *net);
 void lnet_peer_uninit(void);
 int lnet_peer_tables_create(void);
 void lnet_debug_peer(struct lnet_nid *nid);

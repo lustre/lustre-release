@@ -2614,7 +2614,7 @@ __must_hold(&the_lnet.ln_api_mutex)
 	lnet_net_unlock(LNET_LOCK_EX);
 }
 
-static void lnet_shutdown_lndnet(struct lnet_net *net)
+static void lnet_shutdown_lndnet(struct lnet_net *net, bool add_failed)
 __must_hold(&the_lnet.ln_api_mutex)
 {
 	struct lnet_ni *ni;
@@ -2633,8 +2633,14 @@ __must_hold(&the_lnet.ln_api_mutex)
 
 	lnet_net_unlock(LNET_LOCK_EX);
 
-	/* Do peer table cleanup for this net */
-	lnet_peer_tables_cleanup(net);
+	/*
+	 * A failed net add keeps the peers and routes that existed before
+	 * the add. Else do peer table cleanup for this net.
+	 */
+	if (add_failed)
+		lnet_peer_net_unbind(net);
+	else
+		lnet_peer_tables_cleanup(net);
 
 	lnet_net_free(net);
 }
@@ -3019,9 +3025,19 @@ __must_hold(&the_lnet.ln_api_mutex)
 		if (peerrtrcredits != -1)
 			net->net_tunables.lct_peer_rtr_credits = peerrtrcredits;
 
+		/*
+		 * Bind the peer_nis on this net in the same critical
+		 * section that publishes the net. Path selection takes a
+		 * peer_ni when its net ID is local. An unbound peer_ni on
+		 * a visible net has no net and no tx credits.
+		 */
 		lnet_net_lock(LNET_LOCK_EX);
 		list_add_tail(&net->net_list, &the_lnet.ln_nets);
+		lnet_peer_net_added(net);
 		lnet_net_unlock(LNET_LOCK_EX);
+
+		/* stall before the rest of the net add setup */
+		CFS_FAIL_TIMEOUT(CFS_FAIL_DELAY_NET_ADD, cfs_fail_val);
 	}
 
 	return ni_count;
@@ -4037,13 +4053,18 @@ __must_hold(&the_lnet.ln_api_mutex)
 	 * buffer. Since the ping info is a flattened list of all the NIs,
 	 * we should allocate enough slots to accomodate the number of NIs
 	 * which will be added.
+	 * fail_loc CFS_FAIL_NET_ADD_ERR fails the net add here, after the
+	 * peer_nis are bound to the net.
 	 */
-	rc = lnet_ping_target_setup(&pbuf, &ping_mdh,
-				    LNET_PING_INFO_HDR_SIZE +
-				    lnet_get_ni_bytes(),
-				    false);
+	if (CFS_FAIL_CHECK(CFS_FAIL_NET_ADD_ERR))
+		rc = -ENOMEM;
+	else
+		rc = lnet_ping_target_setup(&pbuf, &ping_mdh,
+					    LNET_PING_INFO_HDR_SIZE +
+					    lnet_get_ni_bytes(),
+					    false);
 	if (rc < 0) {
-		lnet_shutdown_lndnet(net);
+		lnet_shutdown_lndnet(net, true);
 		return rc;
 	}
 
@@ -4077,14 +4098,10 @@ __must_hold(&the_lnet.ln_api_mutex)
 		if (rc < 0) {
 			/* shutdown the net that we just started */
 			CERROR("Failed to start up acceptor thread\n");
-			lnet_shutdown_lndnet(net);
+			lnet_shutdown_lndnet(net, true);
 			goto failed;
 		}
 	}
-
-	lnet_net_lock(LNET_LOCK_EX);
-	lnet_peer_net_added(net);
-	lnet_net_unlock(LNET_LOCK_EX);
 
 	lnet_ping_target_update(pbuf, ping_mdh);
 
@@ -4278,7 +4295,7 @@ int lnet_dyn_del_ni(struct lnet_nid *nid, bool allow_net_del)
 		if (rc != 0)
 			goto unlock_api_mutex;
 
-		lnet_shutdown_lndnet(net);
+		lnet_shutdown_lndnet(net, false);
 
 		lnet_acceptor_stop();
 
@@ -4318,7 +4335,7 @@ int lnet_dyn_del_ni(struct lnet_nid *nid, bool allow_net_del)
 
 	/* check if the net is empty and remove it if it is */
 	if (net_empty)
-		lnet_shutdown_lndnet(net);
+		lnet_shutdown_lndnet(net, false);
 
 	goto unlock_api_mutex;
 
@@ -4435,7 +4452,7 @@ lnet_dyn_del_net(u32 net_id)
 	if (rc != 0)
 		goto out;
 
-	lnet_shutdown_lndnet(net);
+	lnet_shutdown_lndnet(net, false);
 
 	lnet_acceptor_stop();
 

@@ -47,6 +47,12 @@ static void lnet_peer_write_primary_nid(struct lnet_peer *lp,
 	lnet_prim_gen_bump();
 }
 
+/**
+ * lnet_peer_net_added() - Bind peer_nis to a newly configured local net.
+ * @net: The local net that has just been configured.
+ *
+ * Context: Caller must hold lnet_net_lock/EX.
+ */
 void
 lnet_peer_net_added(struct lnet_net *net)
 {
@@ -782,6 +788,38 @@ lnet_peer_tables_cleanup(struct lnet_net *net)
 
 	cfs_percpt_for_each(ptable, i, the_lnet.ln_peer_tables)
 		lnet_peer_ni_finalize_wait(ptable);
+}
+
+/**
+ * lnet_peer_net_unbind() - Undo lnet_peer_net_added() for a net.
+ * @net: The local net that failed to start.
+ *
+ * Move each peer_ni on @net back onto the remote peer_ni list. Do not
+ * delete peers or routes. A failed net add then keeps the peer and
+ * route configuration that existed before the add.
+ *
+ * Context: The NIs of @net must be shut down, so that no message holds
+ * peer_ni credits on @net.
+ */
+void
+lnet_peer_net_unbind(struct lnet_net *net)
+{
+	struct lnet_peer_table *ptable;
+	struct lnet_peer_ni *lpni;
+	int i;
+	int j;
+
+	lnet_net_lock(LNET_LOCK_EX);
+	cfs_percpt_for_each(ptable, i, the_lnet.ln_peer_tables) {
+		for (j = 0; j < LNET_PEER_HASH_SIZE; j++) {
+			list_for_each_entry(lpni, &ptable->pt_hash[j],
+					    lpni_hashlist) {
+				if (lpni->lpni_net == net)
+					lnet_peer_ni_clr_local_net_locked(lpni);
+			}
+		}
+	}
+	lnet_net_unlock(LNET_LOCK_EX);
 }
 
 static struct lnet_peer_ni *

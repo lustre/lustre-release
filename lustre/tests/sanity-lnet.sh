@@ -6964,6 +6964,101 @@ test_292() {
 }
 run_test 292 "bulk tcp connections use accept_port by default"
 
+test_293() {
+	reinit_dlc || return $?
+
+	add_net "${NETTYPE}" "${INTERFACES[0]}" || return $?
+
+	local nid=$($LCTL list_nids | head -1)
+	local net="${NETTYPE}99"
+	local peer=${nid}99
+
+	# ${net} is not a local net yet, so the peer_ni has no net and no
+	# tx credits
+	do_lnetctl peer add --prim_nid ${peer} ||
+		error "Failed to add peer ${peer} rc = $?"
+
+	# stall the net add after ${net} becomes visible to senders
+	#define CFS_FAIL_DELAY_NET_ADD 0xe009
+	$LCTL set_param fail_loc=0x8000e009 fail_val=5 ||
+		error "Failed to set fail_loc rc = $?"
+
+	do_lnetctl net add --net ${net} --if ${INTERFACES[0]} &
+	local addpid=$!
+
+	# send to the peer_ni while the net add stalls. If the peer_ni is
+	# not bound to ${net} yet, the message waits on its tx queue. The
+	# ping result does not matter.
+	sleep 1
+	do_lnetctl ping --timeout 5 ${peer}
+
+	wait ${addpid} || error "Failed to add net ${net} rc = $?"
+
+	$LCTL set_param fail_loc=0 fail_val=0 ||
+		error "Failed to clear fail_loc rc = $?"
+
+	# a message left on the tx queue with positive tx credits makes this
+	# send LBUG in lnet_post_send_locked()
+	do_lnetctl ping --timeout 5 ${peer}
+
+	do_lnetctl peer show --nid ${peer} ||
+		error "Failed to show peer ${peer} rc = $?"
+
+	cleanup_lnet || return $?
+}
+run_test 293 "add local net while a send is queued on an unbound peer_ni"
+
+test_294() {
+	[[ -n $ARR_IF0_IP ]] || skip "Need IPv4 NIDs"
+
+	reinit_dlc || return $?
+
+	add_net "${NETTYPE}" "${INTERFACES[0]}" || return $?
+
+	local nid=$($LCTL list_nids | head -1)
+	local net="${NETTYPE}99"
+	local rnet="${NETTYPE}98"
+	local peer=${nid}99
+	local gw_nid2=${GW_NID%@*}@${net}
+
+	# ${net} is not a local net yet. Add a peer with a NID on ${net}, and
+	# a gateway with NIDs on ${NETTYPE} and ${net}.
+	do_lnetctl peer add --prim_nid ${peer} ||
+		error "Failed to add peer ${peer} rc = $?"
+	do_lnetctl peer add --prim_nid ${GW_NID} --nid ${gw_nid2} ||
+		error "Failed to add peer ${GW_NID} rc = $?"
+	do_lnetctl route add --net ${rnet} --gateway ${GW_NID} ||
+		error "Failed to add route to ${rnet} rc = $?"
+
+	# fail the net add after the peer_nis are bound to ${net}
+	#define CFS_FAIL_NET_ADD_ERR 0xe008
+	$LCTL set_param fail_loc=0x8000e008 ||
+		error "Failed to set fail_loc rc = $?"
+
+	do_lnetctl net add --net ${net} --if ${INTERFACES[0]} &&
+		error "Net add ${net} did not fail"
+
+	$LCTL set_param fail_loc=0 ||
+		error "Failed to clear fail_loc rc = $?"
+
+	# the failed net add must keep the peers and the route
+	do_lnetctl peer show --nid ${peer} ||
+		error "Peer ${peer} is gone after the failed net add"
+	$LNETCTL peer show --nid ${GW_NID} | grep -q "${gw_nid2}" ||
+		error "Peer ${GW_NID} lost NID ${gw_nid2}"
+	$LNETCTL route show --net ${rnet} | grep -q "${GW_NID}" ||
+		error "Route to ${rnet} is gone after the failed net add"
+
+	# the peer_nis must bind to ${net} when a later net add succeeds
+	do_lnetctl net add --net ${net} --if ${INTERFACES[0]} ||
+		error "Failed to add net ${net} rc = $?"
+	do_lnetctl peer show --nid ${peer} ||
+		error "Failed to show peer ${peer} rc = $?"
+
+	cleanup_lnet || return $?
+}
+run_test 294 "failed local net add keeps peers and routes"
+
 test_300() {
 	# LU-13274
 	local header
