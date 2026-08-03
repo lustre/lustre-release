@@ -15,12 +15,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <string.h>
+#include <syslog.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -770,4 +772,45 @@ int llapi_name_verify(const char *name, const char *extra_chars,
 	}
 
 	return rc;
+}
+
+/* log "<fmt>, invoked with '<argv>'" so a change can be traced back */
+void llapi_log_command(int argc, char *const argv[], const char *fmt, ...)
+{
+	char *msg = NULL;
+	size_t len;
+	va_list ap;
+	FILE *fp;
+	int rc;
+	int i;
+
+	fp = open_memstream(&msg, &len);
+	if (!fp)
+		goto out;
+
+	va_start(ap, fmt);
+	rc = vfprintf(fp, fmt, ap);
+	va_end(ap);
+	if (rc < 0 || fputs(", invoked with '", fp) < 0)
+		goto out;
+
+	for (i = 0; i < argc; i++) {
+		if (fprintf(fp, "%s%s", i ? " " : "", argv[i]) < 0)
+			goto out;
+	}
+
+	if (fputs("'", fp) < 0 || fflush(fp))
+		goto out;
+
+	/* no openlog(), so the caller's syslog settings are kept */
+	syslog(LOG_USER | LOG_NOTICE, "%s", msg);
+	goto out_close;
+
+out:
+	llapi_error(LLAPI_MSG_ERROR, errno,
+		    "failed to record command to syslog");
+out_close:
+	if (fp)
+		fclose(fp);
+	free(msg);
 }

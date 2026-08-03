@@ -813,6 +813,8 @@ int main(int argc, char *const argv[])
 	struct mkfs_opts mop;
 #ifdef TUNEFS
 	struct mkfs_opts prev_mop;
+	/* set before each disk write, which may fail part way */
+	bool disk_change = false;
 #endif
 	struct lustre_disk_data *ldd = &mop.mo_ldd;
 	char *mountopts = NULL;
@@ -1124,6 +1126,7 @@ int main(int argc, char *const argv[])
 
 		opts.mo_ldd = *ldd;
 		opts.mo_source = mop.mo_device;
+		disk_change = true;
 		(void)osd_label_lustre(&opts);
 	}
 
@@ -1133,6 +1136,7 @@ int main(int argc, char *const argv[])
 
 		opts.mo_ldd = *ldd;
 		opts.mo_source = mop.mo_device;
+		disk_change = true;
 		(void)osd_label_lustre(&opts);
 	}
 
@@ -1142,18 +1146,20 @@ int main(int argc, char *const argv[])
 
 		opts.mo_ldd = *ldd;
 		opts.mo_source = mop.mo_device;
+		disk_change = true;
 		(void) osd_label_lustre(&opts);
 	}
 
 	/* Rename filesystem fsname */
 	if (mop.mo_flags & MO_RENAME) {
+		disk_change = true;
 		ret = osd_rename_fsname(&mop, old_fsname);
 		if (ret)
 			goto out;
 	}
 
 write:
-
+	disk_change = true;
 #endif /* !TUNEFS */
 
 	/* Write our config files */
@@ -1176,6 +1182,12 @@ write:
 	}
 #endif
 out:
+#ifdef TUNEFS
+	if (disk_change)
+		llapi_log_command(argc - 1, argv + 1,
+				  "%s: disk change: rc = %d",
+				  ldd->ldd_svname, ret);
+#endif
 	osd_fini();
 	ret2 = loop_cleanup(&mop);
 	if (ret == 0)

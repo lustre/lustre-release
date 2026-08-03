@@ -23,6 +23,13 @@ been warned.
 .P
 Changes made here will affect a filesystem only when the target is next
 mounted.
+.P
+Each command that changes the disk, even one that fails part way, is logged
+with its command line and result to syslog as
+.B user.notice
+under the
+.B tunefs.lustre
+identifier.
 .SH OPTIONS
 .TP
 .BI --comment= COMMENT

@@ -124,6 +124,8 @@ void llapi_error(enum llapi_message_level level, int err, const char *fmt, ...)
 	llapi_error((level) | LLAPI_MSG_NO_ERRNO, 0, fmt, ## a)
 void llapi_printf(enum llapi_message_level level, const char *fmt, ...)
 	__attribute__((__format__(__printf__, 2, 3)));
+void llapi_log_command(int argc, char *const argv[], const char *fmt, ...)
+	__attribute__((__format__(__printf__, 3, 4)));
 /** Check if a string contains valid alphanumeric plus extra characters
  *
  * @name        String to check for validity

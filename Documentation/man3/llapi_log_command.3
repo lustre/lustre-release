@@ -1,0 +1,74 @@
+.TH LLAPI_LOG_COMMAND 3 2026-11-18 "Lustre User API" "Lustre Library Functions"
+.SH NAME
+llapi_log_command() \- record a command line and its result to syslog
+.SH SYNOPSIS
+.nf
+.B #include <lustre/lustreapi.h>
+.PP
+.BI "void llapi_log_command(int " argc ", char *const " argv "[],"
+.BI "                       const char *" fmt ", ...);"
+.fi
+.SH DESCRIPTION
+.B llapi_log_command()
+writes one message to
+.BR syslog (3)
+so that a change made by a command can be traced back to it later.
+The message is the text formatted from
+.I fmt
+and the following arguments as by
+.BR printf (3),
+then the string
+.BR ", invoked with '" ,
+then the first
+.I argc
+entries of
+.I argv
+joined by spaces, then a closing
+.BR ' .
+.PP
+The message is logged at
+.B LOG_NOTICE
+priority to the
+.B LOG_USER
+facility.
+.BR openlog (3)
+is not called, so any identity and options set by the caller are kept;
+otherwise the program name is used as the identity.
+.SH RETURN VALUE
+.B llapi_log_command()
+returns no value.
+If the message cannot be built, an error is printed to stderr with
+.BR llapi_error ()
+and nothing is logged.
+.SH EXAMPLES
+Record that a target was changed, with the arguments after the
+program name:
+.PP
+.EX
+#include <lustre/lustreapi.h>
+int main(int argc, char *argv[])
+{
+        int rc = 0;
+        llapi_log_command(argc - 1, argv + 1, "%s: disk change: rc = %d",
+                          "testfs-OST0000", rc);
+        return rc;
+}
+.EE
+.PP
+This logs a message such as:
+.PP
+.EX
+tunefs.lustre[1234]: testfs-OST0000: disk change: rc = 0, invoked with \
+\&'--param=failover.node=192.168.1.2@tcp /dev/sdb'
+.EE
+.SH AVAILABILITY
+.B llapi_log_command()
+is part of the
+.BR lustre (7)
+user application interface library since release 2.18.0.
+.\" Added in commit v2_17_62-xx-gxxxxxxxxxx
+.SH SEE ALSO
+.BR openlog (3),
+.BR syslog (3),
+.BR lustreapi (7),
+.BR tunefs.lustre (8)

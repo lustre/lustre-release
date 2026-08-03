@@ -14671,6 +14671,48 @@ test_168() {
 }
 run_test 168 "preload the OSD module when mounting a target"
 
+test_169() {
+	(( $OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for tunefs.lustre syslog records"
+
+	local ostdev=$(ostdevname 1)
+	local comment=test_169_$$_$ONLY_REPEAT_ITER
+	local jctl="journalctl -t tunefs.lustre -t lt-tunefs.lustre"
+	local args
+
+	stopall
+
+	if [[ "$ost1_FSTYPE" == zfs ]]; then
+		import_zpool ost1
+		# tunefs.lustre skips empty props, so it cannot clear this
+		stack_trap "do_facet ost1 $ZFS inherit lustre:userdata $ostdev"
+	else
+		stack_trap "do_facet ost1 $TUNEFS --comment= $ostdev"
+	fi
+
+	# nothing is changed, so nothing is recorded
+	args="$ostdev"
+	do_facet ost1 "$TUNEFS $args" || error "$TUNEFS $args failed"
+	do_facet ost1 "$jctl --since '1 min ago'" |
+		grep "invoked with '$args'" &&
+		error "$TUNEFS $args should not be logged"
+
+	# --dryrun writes nothing either, so it must not be recorded
+	args="--dryrun --comment=$comment $ostdev"
+	do_facet ost1 "$TUNEFS $args" || error "$TUNEFS $args failed"
+	do_facet ost1 "$jctl --since '1 min ago'" |
+		grep "invoked with '$args'" &&
+		error "$TUNEFS $args should not be logged"
+
+	# a real change is recorded with its arguments
+	args="--comment=$comment $ostdev"
+	do_facet ost1 "$TUNEFS $args" || error "$TUNEFS $args failed"
+	do_facet ost1 "$jctl --since '1 min ago'" |
+		grep "invoked with '$args'" ||
+		error "$TUNEFS $args should be logged"
+}
+run_test 169 "tunefs.lustre records disk changes to syslog"
+
 cleanup_200() {
 	local modopts=$1
 	stopall
