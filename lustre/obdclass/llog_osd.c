@@ -1127,6 +1127,7 @@ static int llog_osd_next_block(const struct lu_env *env,
 	int last_idx = *cur_idx;
 	__u64 last_offset = *cur_offset;
 	bool force_mini_rec = !next_idx;
+	bool bad_first;
 
 	ENTRY;
 
@@ -1220,10 +1221,13 @@ static int llog_osd_next_block(const struct lu_env *env,
 
 		rec = buf;
 		if (LLOG_REC_HDR_NEEDS_SWABBING(rec))
-			lustre_swab_llog_rec(rec);
+			lustre_swab_llog_rec(rec, rc);
 
-		/* caller handles bad records if any */
-		if (llog_verify_record(loghandle, rec))
+		/* caller handles bad records if any, but a chunk that
+		 * starts with a hole may still end before next_idx
+		 */
+		bad_first = llog_verify_record(loghandle, rec);
+		if (bad_first && !next_idx)
 			GOTO(out, rc = 0);
 
 		tail = (struct llog_rec_tail *)((char *)buf + rc -
@@ -1235,12 +1239,16 @@ static int llog_osd_next_block(const struct lu_env *env,
 			/* searching real record, assume 4bytes align */
 			tail = (struct llog_rec_tail *)(((char *)tail) - 4);
 		};
+		if (bad_first && (void *)tail <= buf)
+			GOTO(out, rc = 0);
 
 		tail_len = tail->lrt_len;
 		/* base on tail_len do swab */
 		if (tail_len > chunk_size) {
 			__swab32s(&tail_len);
 			if (tail_len > chunk_size) {
+				if (bad_first)
+					GOTO(out, rc = 0);
 				CERROR("%s: invalid llog tail at log id "DFID":%x offset %llu tail idx %u lrt len %u read_size %d\n",
 					o->do_lu.lo_dev->ld_obd->obd_name,
 					PFID(&loghandle->lgh_id.lgl_oi.oi_fid),
@@ -1254,20 +1262,28 @@ static int llog_osd_next_block(const struct lu_env *env,
 		last_rec = (struct llog_rec_hdr *)((char *)tail - tail_len +
 				sizeof(struct llog_rec_tail));
 
+		/* tail_len is untrusted, so last_rec can land outside the
+		 * block on either side
+		 */
 		if ((char *)last_rec < (char *)buf ||
-		    (char *)last_rec + sizeof(*last_rec) >
-		    (char *)buf + rc) {
-			CERROR("%s: invalid llog tail at log id "DFID" offset %llu tail_len %u read_size %d\n",
+		    (char *)last_rec > (char *)buf + rc - LLOG_MIN_REC_SIZE) {
+			if (bad_first)
+				GOTO(out, rc = 0);
+			CERROR("%s: llog tail points outside block: log id "DFID" offset %llu tail idx %u lrt len %u read_size %d: rc = %d\n",
 			       o->do_lu.lo_dev->ld_obd->obd_name,
 			       PLOGID(&loghandle->lgh_id), *cur_offset,
-			       tail_len, rc);
+			       tail->lrt_index, tail_len, rc, -EINVAL);
 			GOTO(out, rc = -EINVAL);
 		}
 
 		if (LLOG_REC_HDR_NEEDS_SWABBING(last_rec))
-			lustre_swab_llog_rec(last_rec);
+			lustre_swab_llog_rec(last_rec,
+					     (char *)buf + rc -
+					     (char *)last_rec);
 
 		if (last_rec->lrh_index != tail->lrt_index) {
+			if (bad_first)
+				GOTO(out, rc = 0);
 			CERROR("%s: invalid llog tail at log id "DFID" offset %llu last_rec idx %u tail idx %u lrt len %u read_size %d\n",
 			       o->do_lu.lo_dev->ld_obd->obd_name,
 			       PLOGID(&loghandle->lgh_id), *cur_offset,
@@ -1296,6 +1312,8 @@ static int llog_osd_next_block(const struct lu_env *env,
 			last_offset = *cur_offset;
 			continue;
 		}
+		if (bad_first)
+			GOTO(out, rc = 0);
 
 		/* sanity check that the start of the new buffer is no farther
 		 * than the record that we wanted.  This shouldn't happen. */

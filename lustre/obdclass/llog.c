@@ -667,7 +667,8 @@ repeat:
 		     rec = llog_rec_hdr_next(rec)) {
 
 			if (LLOG_REC_HDR_NEEDS_SWABBING(rec))
-				lustre_swab_llog_rec(rec);
+				lustre_swab_llog_rec(rec, buf + chunk_size -
+							  (char *)rec);
 
 			CDEBUG(D_OTHER, "processing rec 0x%px type=%#x idx=%d\n",
 			       rec, rec->lrh_type, rec->lrh_index);
@@ -1035,6 +1036,7 @@ int llog_reverse_process(const struct lu_env *env,
 	struct llog_log_hdr *llh = loghandle->lgh_hdr;
 	struct llog_process_cat_data *cd = catdata;
 	void *buf;
+	char *end;
 	int rc = 0, first_index = 1, index, idx;
 	__u32 chunk_size = llh->llh_hdr.lrh_len;
 
@@ -1071,15 +1073,55 @@ int llog_reverse_process(const struct lu_env *env,
 			GOTO(out, rc);
 
 		rec = buf;
-		idx = rec->lrh_index;
-		CDEBUG(D_RPCTRACE, "index %u : idx %u\n", index, idx);
-		while (idx < index) {
-			rec = (void *)rec + rec->lrh_len;
+		end = (char *)buf + chunk_size - LLOG_MIN_REC_SIZE;
+		/* a failed write can leave a zero-filled hole, so find
+		 * each record with llog_skip_gap() instead of stepping
+		 * by lrh_len
+		 */
+		while (1) {
+			int gap = llog_skip_gap(rec, end);
+
+			if (gap < 0) {
+				CDEBUG(D_RPCTRACE,
+				       "%s: no record at or after index %u\n",
+				       loghandle2name(loghandle), index);
+				GOTO(out, rc = 0);
+			}
+			rec = (void *)rec + gap;
 			if (LLOG_REC_HDR_NEEDS_SWABBING(rec))
-				lustre_swab_llog_rec(rec);
-                        idx++;
+				lustre_swab_llog_rec(rec, (char *)buf +
+						     chunk_size - (char *)rec);
+			idx = rec->lrh_index;
+			CDEBUG(D_RPCTRACE, "index %u : idx %u\n", index, idx);
+			if (idx >= index)
+				break;
+			/* lrh_len is unverified, so rec can leave the buffer */
+			if (rec->lrh_len < LLOG_MIN_REC_SIZE ||
+			    (char *)rec + rec->lrh_len > end) {
+				rc = -EINVAL;
+				CERROR("%s: record at index %u leaves the chunk: rc = %d\n",
+				       loghandle2name(loghandle), idx, rc);
+				GOTO(out, rc);
+			}
+			rec = (void *)rec + rec->lrh_len;
 		}
-		LASSERT(idx == index);
+		if (idx > index) {
+			/* leave index alone: adopting a corrupt on-disk
+			 * idx here could send this walk, and the next
+			 * llog_prev_block(), over the same chunk forever
+			 */
+			LLOG_ERROR_REC(loghandle, rec,
+				       "gap in index, expected %u", index);
+		}
+		/* the tail lrh_len locates has to lie within the chunk */
+		if (rec->lrh_len < LLOG_MIN_REC_SIZE ||
+		    (char *)rec + rec->lrh_len > (char *)buf + chunk_size) {
+			rc = -EINVAL;
+			CERROR("%s: bad record len %u at index %u: rc = %d\n",
+			       loghandle2name(loghandle), rec->lrh_len, idx,
+			       rc);
+			GOTO(out, rc);
+		}
 		tail = (void *)rec + rec->lrh_len - sizeof(*tail);
 
 		/* process records in buffer, starting where we found one */
@@ -1087,8 +1129,28 @@ int llog_reverse_process(const struct lu_env *env,
 			if (tail->lrt_index == 0)
 				GOTO(out, rc = 0); /* no more records */
 
+			/* lrt_len is as unverified as lrh_len was, and is
+			 * what walks this loop backwards
+			 */
+			if (tail->lrt_len < LLOG_MIN_REC_SIZE ||
+			    tail->lrt_len > (char *)tail + sizeof(*tail) -
+					    (char *)buf) {
+				rc = -EINVAL;
+				CERROR("%s: bad tail len %u at index %u: rc = %d\n",
+				       loghandle2name(loghandle),
+				       tail->lrt_len, tail->lrt_index, rc);
+				GOTO(out, rc);
+			}
+
+			/* use the record's own index, if sane, for the
+			 * bitmap test
+			 */
+			idx = tail->lrt_index;
+			if (idx < first_index || idx > llog_max_idx(loghandle))
+				idx = index;
+
 			/* if needed, process the callback on this record */
-			if (!llog_is_index_skipable(index, llh, cd)) {
+			if (!llog_is_index_skipable(idx, llh, cd)) {
 				rec = (void *)tail - tail->lrt_len +
 				      sizeof(*tail);
 
@@ -1104,8 +1166,10 @@ int llog_reverse_process(const struct lu_env *env,
 					GOTO(out, rc);
 			}
 
-			/* previous record, still in buffer? */
-			--index;
+			/* previous record, still in buffer? Follow its own
+			 * index, or a gap would repeat the oldest records
+			 */
+			index = min(idx, index) - 1;
 			if (index < first_index)
 				GOTO(out, rc = 0);
 			tail = (void *)tail - tail->lrt_len;

@@ -38,11 +38,12 @@ void lustre_swab_ll_fid(struct ll_fid *fid);
 void lustre_swab_llogd_body(struct llogd_body *d);
 void lustre_swab_llog_hdr(struct llog_log_hdr *h, size_t hdr_size);
 void lustre_swab_llogd_conn_body(struct llogd_conn_body *d);
-void lustre_swab_llog_rec(struct llog_rec_hdr *rec);
+void lustre_swab_llog_rec(struct llog_rec_hdr *rec, size_t buf_len);
 void lustre_swab_llog_id(struct llog_logid *lid);
 void lustre_swab_lu_seq_range(struct lu_seq_range *range);
 #ifdef CONFIG_LUSTRE_FS_SERVER
-void lustre_swab_update_ops(struct update_ops *uops, unsigned int op_count);
+int lustre_swab_update_ops(struct update_ops *uops, unsigned int op_count,
+			   const void *end);
 #endif
 void lustre_swab_lustre_cfg(struct lustre_cfg *lcfg);
 void lustre_swab_cfg_marker(struct cfg_marker *marker,

@@ -4253,6 +4253,10 @@ test_163() {
 	(( "$MDS1_VERSION" >= $(version_code 2.16.54) )) ||
 		skip "Need MDS version at least 2.16.54 to skip llog holes"
 
+	local i
+	local cl_mask
+	local last_idx
+	local new_idx
 	local mdtidx
 	local mdtsvc
 
@@ -4276,10 +4280,29 @@ test_163() {
 		createmany -m $DIR/$tdir/$tfile_$i 40 &
 	done
 
+	wait
+	do_facet mds$mdtidx $LCTL set_param fail_loc=0
+
 	# Check changelog gap processing without a jump to a next chunk
 	changelog_dump | awk -F'[ .]' '{if(prev != "" && $2 - prev > 2) \
 			{print"Errot between "prev" and "$2; exit 1}prev=$2}' ||
 			error "Found a gap"
+
+	(( MDS1_VERSION >= $(version_code 2.17.62.164) )) || return 0
+
+	last_idx=$(changelog_users mds$mdtidx |
+		   awk '/current_index/ { print $NF }')
+	stop mds$mdtidx || error "stop mds$mdtidx failed"
+	start mds$mdtidx $(mdsdevname $mdtidx) $MDS_MOUNT_OPTS ||
+		error "start mds$mdtidx failed"
+	wait_recovery_complete mds$mdtidx || error "MDS recovery not done"
+
+	# the restart must recover the changelog index, not reuse it
+	touch $DIR/$tdir/$tfile.new || error "touch $tfile.new failed"
+	new_idx=$(changelog_users mds$mdtidx |
+		  awk '/current_index/ { print $NF }')
+	(( new_idx > last_idx )) ||
+		error "changelog index $new_idx after restart, was $last_idx"
 }
 run_test 163 "changelog check for fail write and processing records"
 

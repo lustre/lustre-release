@@ -846,7 +846,7 @@ static int osp_sync_new_setattr_job(struct osp_device *d,
 	body->oa.o_uid = rec->lsr_uid;
 	body->oa.o_gid = rec->lsr_gid;
 	body->oa.o_valid = OBD_MD_FLGROUP | OBD_MD_FLID;
-	if (h->lrh_len > sizeof(struct llog_setattr64_rec)) {
+	if (h->lrh_len >= sizeof(struct llog_setattr64_rec_v2)) {
 		struct llog_setattr64_rec_v2 *rec_v2 = (typeof(rec_v2))rec;
 
 		body->oa.o_projid = rec_v2->lsr_projid;

@@ -124,25 +124,70 @@ void lustre_swab_lu_seq_range(struct lu_seq_range *range)
 }
 EXPORT_SYMBOL(lustre_swab_lu_seq_range);
 
-SERVER_ONLY void lustre_swab_update_ops(struct update_ops *uops,
-					unsigned int op_count)
+/* @op_count and each op's uop_param_count come straight off disk or the wire,
+ * and update_op is variable-length, so every step has to be checked against
+ * @end, the first byte the ops may not touch, before it is written to.
+ * Returns 0, or -EOVERFLOW if the ops do not fit.
+ */
+SERVER_ONLY int lustre_swab_update_ops(struct update_ops *uops,
+				       unsigned int op_count, const void *end)
 {
+	struct update_op *op = &uops->uops_op[0];
 	unsigned int i;
 	unsigned int j;
 
 	for (i = 0; i < op_count; i++) {
-		lustre_swab_lu_fid(&uops->uops_op[i].uop_fid);
-		__swab16s(&uops->uops_op[i].uop_type);
-		__swab16s(&uops->uops_op[i].uop_param_count);
-		for (j = 0; j < uops->uops_op[i].uop_param_count; j++)
-			__swab16s(&uops->uops_op[i].uop_params_off[j]);
+		if ((void *)&op->uop_params_off[0] > end)
+			return -EOVERFLOW;
+
+		lustre_swab_lu_fid(&op->uop_fid);
+		__swab16s(&op->uop_type);
+		__swab16s(&op->uop_param_count);
+
+		if ((void *)&op->uop_params_off[op->uop_param_count] > end)
+			return -EOVERFLOW;
+
+		for (j = 0; j < op->uop_param_count; j++)
+			__swab16s(&op->uop_params_off[j]);
+
+		op = update_op_next_op(op);
 	}
+
+	return 0;
 }
 SERVER_ONLY_EXPORT_SYMBOL(lustre_swab_update_ops);
 
-void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
+/* The fields a case swabs have to lie inside the record and inside the buffer
+ * both: lrh_len is untrusted until the caller verifies it, and @buf_len can be
+ * smaller than the record: lod_update_log_stale() reads the head of a 32KB
+ * update log header into an 8KB buffer.
+ */
+static bool llog_rec_fits(const struct llog_rec_hdr *rec, size_t buf_len,
+			  size_t size)
+{
+	return rec->lrh_len >= size && buf_len >= size;
+}
+
+/* A record that locates its tail from lrh_len can only have it swabbed when
+ * that length is within the buffer.
+ */
+static struct llog_rec_tail *llog_rec_tail_at(struct llog_rec_hdr *rec,
+					      size_t buf_len)
+{
+	if (rec->lrh_len < LLOG_MIN_REC_SIZE || rec->lrh_len > buf_len)
+		return NULL;
+
+	return (struct llog_rec_tail *)((char *)rec + rec->lrh_len -
+					sizeof(struct llog_rec_tail));
+}
+
+/* @buf_len is how many bytes are readable at @rec */
+void lustre_swab_llog_rec(struct llog_rec_hdr *rec, size_t buf_len)
 {
 	struct llog_rec_tail *tail = NULL;
+
+	if (buf_len < sizeof(*rec))
+		return;
 
 	__swab32s(&rec->lrh_len);
 	__swab32s(&rec->lrh_index);
@@ -155,6 +200,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		struct llog_size_change_rec *lsc =
 			(struct llog_size_change_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lsc)))
+			break;
 		lustre_swab_ll_fid(&lsc->lsc_fid);
 		__swab32s(&lsc->lsc_ioepoch);
 		tail = &lsc->lsc_tail;
@@ -164,6 +211,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 	{
 		struct llog_unlink_rec *lur = (struct llog_unlink_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lur)))
+			break;
 		__swab64s(&lur->lur_oid);
 		__swab32s(&lur->lur_oseq);
 		__swab32s(&lur->lur_count);
@@ -175,6 +224,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		struct llog_unlink64_rec *lur =
 			(struct llog_unlink64_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lur)))
+			break;
 		lustre_swab_lu_fid(&lur->lur_fid);
 		__swab32s(&lur->lur_count);
 		tail = &lur->lur_tail;
@@ -185,6 +236,11 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		struct llog_changelog_rec *cr =
 			(struct llog_changelog_rec *)rec;
 
+		/* sizeof(*cr) counts cr_do_not_use, which is for_sizeof_only;
+		 * the fields swabbed below end where that tail begins
+		 */
+		if (!llog_rec_fits(rec, buf_len, sizeof(*cr) - sizeof(*tail)))
+			break;
 		__swab16s(&cr->cr.cr_namelen);
 		__swab16s(&cr->cr.cr_flags);
 		__swab32s(&cr->cr.cr_type);
@@ -193,19 +249,20 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		__swab64s(&cr->cr.cr_time);
 		lustre_swab_lu_fid(&cr->cr.cr_tfid);
 		lustre_swab_lu_fid(&cr->cr.cr_pfid);
-		if (cr->cr.cr_flags & CLF_RENAME) {
+		/* the tail follows a variable-length structure, so its
+		 * location is computed at runtime
+		 */
+		tail = llog_rec_tail_at(rec, buf_len);
+		if ((cr->cr.cr_flags & CLF_RENAME) && tail) {
 			struct changelog_ext_rename *rnm =
 				changelog_rec_rename(&cr->cr);
 
-			lustre_swab_lu_fid(&rnm->cr_sfid);
-			lustre_swab_lu_fid(&rnm->cr_spfid);
+			/* the extension must not run into the tail */
+			if ((char *)(rnm + 1) <= (char *)tail) {
+				lustre_swab_lu_fid(&rnm->cr_sfid);
+				lustre_swab_lu_fid(&rnm->cr_spfid);
+			}
 		}
-		/*
-		 * Because the tail follows a variable-length structure we need
-		 * to compute its location at runtime
-		 */
-		tail = (struct llog_rec_tail *)((char *)rec +
-						rec->lrh_len - sizeof(*tail));
 		break;
 	}
 
@@ -215,17 +272,21 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		struct llog_changelog_user_rec2 *cur =
 			(struct llog_changelog_user_rec2 *)rec;
 
+		BUILD_BUG_ON(offsetof(typeof(*cur), cur_padding1) == 0);
+		BUILD_BUG_ON(offsetof(typeof(*cur), cur_padding2) == 0);
+		BUILD_BUG_ON(offsetof(typeof(*cur), cur_padding3) == 0);
+
+		/* a v1 record is half the size of the v2 struct used here */
+		if (!llog_rec_fits(rec, buf_len,
+				   sizeof(struct llog_changelog_user_rec)))
+			break;
 		__swab32s(&cur->cur_id);
 		__swab64s(&cur->cur_endrec);
 		__swab32s(&cur->cur_time);
-		if (cur->cur_hdr.lrh_type == CHANGELOG_USER_REC2) {
+		if (cur->cur_hdr.lrh_type == CHANGELOG_USER_REC2 &&
+		    llog_rec_fits(rec, buf_len, sizeof(*cur)))
 			__swab32s(&cur->cur_mask);
-			BUILD_BUG_ON(offsetof(typeof(*cur), cur_padding1) == 0);
-			BUILD_BUG_ON(offsetof(typeof(*cur), cur_padding2) == 0);
-			BUILD_BUG_ON(offsetof(typeof(*cur), cur_padding3) == 0);
-		}
-		tail = (struct llog_rec_tail *)((char *)rec +
-						rec->lrh_len - sizeof(*tail));
+		tail = llog_rec_tail_at(rec, buf_len);
 		break;
 	}
 
@@ -233,6 +294,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		struct llog_agent_req_rec *arr =
 			(struct llog_agent_req_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*arr)))
+			break;
 		__swab32s(&arr->arr_hai.hai_len);
 		__swab32s(&arr->arr_hai.hai_action);
 		lustre_swab_lu_fid(&arr->arr_hai.hai_fid);
@@ -253,6 +316,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		struct llog_setattr64_rec *lsr =
 			(struct llog_setattr64_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lsr)))
+			break;
 		lustre_swab_ost_id(&lsr->lsr_oi);
 		__swab32s(&lsr->lsr_uid);
 		__swab32s(&lsr->lsr_uid_h);
@@ -260,7 +325,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 		__swab32s(&lsr->lsr_gid_h);
 		__swab64s(&lsr->lsr_valid);
 
-		if (rec->lrh_len > sizeof(struct llog_setattr64_rec)) {
+		if (llog_rec_fits(rec, buf_len,
+				  sizeof(struct llog_setattr64_rec_v2))) {
 			struct llog_setattr64_rec_v2 *lsr2 =
 				(struct llog_setattr64_rec_v2 *)rec;
 
@@ -279,6 +345,9 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 	{
 		struct llog_log_hdr *llh = (struct llog_log_hdr *)rec;
 
+		if (!llog_rec_fits(rec, buf_len,
+				   offsetof(struct llog_log_hdr, llh_tgtuuid)))
+			break;
 		__swab64s(&llh->llh_timestamp);
 		__swab32s(&llh->llh_count);
 		__swab32s(&llh->llh_bitmap_offset);
@@ -295,6 +364,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 	{
 		struct llog_logid_rec *lid = (struct llog_logid_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lid)))
+			break;
 		lustre_swab_llog_id(&lid->lid_id);
 		tail = &lid->lid_tail;
 		break;
@@ -303,6 +374,8 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 	{
 		struct llog_gen_rec *lgr = (struct llog_gen_rec *)rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lgr)))
+			break;
 		__swab64s(&lgr->lgr_gen.mnt_cnt);
 		__swab64s(&lgr->lgr_gen.conn_cnt);
 		tail = &lgr->lgr_tail;
@@ -316,17 +389,28 @@ void lustre_swab_llog_rec(struct llog_rec_hdr *rec)
 				(struct llog_update_record *)rec;
 		struct update_records *record = &lur->lur_update_rec;
 
+		if (!llog_rec_fits(rec, buf_len, sizeof(*lur) + sizeof(*tail)))
+			break;
 		__swab32s(&record->ur_flags);
 		__swab64s(&record->ur_batchid);
 		__swab64s(&record->ur_master_transno);
 		__swab32s(&record->ur_param_count);
 		__swab32s(&record->ur_update_count);
-		lustre_swab_update_ops(&record->ur_ops,
-				       record->ur_update_count);
 
-		/* Compute tail location. */
-		tail = (struct llog_rec_tail *)((char *)record +
-						update_records_size(record));
+		/* llog_update_record_size() lays the tail out at the very end
+		 * of the record, so lrh_len locates it without walking the
+		 * params with update_records_size()
+		 */
+		tail = llog_rec_tail_at(rec, buf_len);
+		if (!tail)
+			break;
+
+		/* the ops are variable-length and counted by untrusted
+		 * fields, so they are walked against the start of the tail
+		 */
+		if (lustre_swab_update_ops(&record->ur_ops,
+					   record->ur_update_count, tail))
+			tail = NULL;
 		break;
 	}
 	default:
@@ -381,7 +465,7 @@ void lustre_swab_llog_hdr(struct llog_log_hdr *h, size_t hdr_size)
 	if (h->llh_hdr.lrh_type != __swab32(LLOG_HDR_MAGIC))
 		RETURN_EXIT;
 
-	lustre_swab_llog_rec(&h->llh_hdr);
+	lustre_swab_llog_rec(&h->llh_hdr, hdr_size);
 
 	tail = llog_hdr_tail(h, hdr_size);
 	if (tail) {
