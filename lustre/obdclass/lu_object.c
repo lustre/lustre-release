@@ -248,8 +248,13 @@ still_active:
 	if (!lu_object_is_dying(top) &&
 	    (lu_object_exists(orig) || lu_object_is_cl(orig))) {
 		list_add_tail(&top->loh_lru, &bkt->lsb_lru);
-		spin_unlock(&bkt->lsb_waitq.lock);
+		/* under the bucket lock, as every other update of this
+		 * counter is: once the lock goes the object is reachable to
+		 * a purge, which can free it and let lu_site_fini() run
+		 * percpu_counter_destroy() before this thread got here
+		 */
 		percpu_counter_inc(&site->ls_lru_len_counter);
+		spin_unlock(&bkt->lsb_waitq.lock);
 		CDEBUG(D_INODE, "Add %p/%p to site lru. bkt: %p\n",
 		       orig, top, bkt);
 		return;
@@ -369,6 +374,7 @@ static struct lu_object *lu_object_alloc(const struct lu_env *env,
 		return ERR_PTR(-ENOMEM);
 	if (IS_ERR(top))
 		return top;
+	atomic_inc(&dev->ld_site->ls_obj_alive);
 	/* The only place where obj fid is assigned. It's constant after this */
 	top->lo_header->loh_fid = *f;
 	return top;
@@ -469,6 +475,12 @@ static void lu_object_free(const struct lu_env *env, struct lu_object *o)
 
 	if (waitqueue_active(wq))
 		wake_up(wq);
+
+	/* lu_site_fini() takes this reaching zero as leave to tear the site
+	 * down, and the wake_up() above is the last thing that uses it
+	 */
+	smp_mb__before_atomic();
+	atomic_dec(&site->ls_obj_alive);
 }
 
 /**
@@ -1284,12 +1296,96 @@ int lu_site_init(struct lu_site *s, struct lu_device *top)
 }
 EXPORT_SYMBOL(lu_site_init);
 
+#define LU_SITE_FINI_WAIT_SECS	30
+#define LU_SITE_FINI_WARN_SECS	5
+
+/*
+ * lu_object_free() keeps using the site after the object's last slice has
+ * handed its device reference back, to wake a bucket waitqueue -- a pointer
+ * into the site's own ls_bkts[].  Nothing else waits for that tail, and the
+ * caller here is about to free the memory the site sits in, so wait for the
+ * site to say it has no objects left before pulling it out from under one.
+ *
+ * The purge is what lets this converge: an object whose last reference goes
+ * away is usually parked on a bucket list rather than freed, and the site is
+ * already off lu_sites by now, so no shrinker or flush worker will ever come
+ * for it.  The purge drains both lists it can land on, lsb_lru and lsb_free.
+ *
+ * Giving up is not much worse than not waiting at all, which is what this
+ * did before, so a reference that is never coming back gets a warning rather
+ * than a teardown that hangs.  The sleep is uninterruptible and this is on
+ * the umount path, so say so on the console once the wait has gone on long
+ * enough to be noticed, rather than only when it expires.
+ */
+static void lu_site_wait_idle(struct lu_site *s)
+{
+	time64_t start = ktime_get_seconds();
+	struct lu_device *top = s->ls_top_dev;
+	const char *name = "lu_site";
+	bool warned = false;
+	struct lu_env env;
+	time64_t waited;
+	bool purge;
+	int rc;
+
+	if (!atomic_read(&s->ls_obj_alive))
+		return;
+
+	/* only obd_setup()'d devices have an ld_obd; a cl_type_setup() one,
+	 * such as vvp, has to make do with its type name
+	 */
+	if (top)
+		name = top->ld_obd ? top->ld_obd->obd_name :
+				     top->ld_type->ldt_name;
+
+	/* not lu_free_env: that one belongs to lu_objects_flush(), which runs
+	 * under lu_sites_guard, and this is past the point where we hold it
+	 */
+	rc = lu_env_init(&env, LCT_SHRINKER);
+	if (rc)
+		CWARN("%s: no env to purge the bucket lists with: rc = %d\n",
+		      name, rc);
+	purge = rc == 0;
+
+	while (atomic_read(&s->ls_obj_alive) != 0) {
+		if (purge)
+			lu_site_purge(&env, s, ~0);
+		if (!atomic_read(&s->ls_obj_alive))
+			break;
+		waited = ktime_get_seconds() - start;
+		if (waited >= LU_SITE_FINI_WAIT_SECS) {
+			CWARN("%s: giving up on %d object(s) after %llds\n",
+			      name, atomic_read(&s->ls_obj_alive), waited);
+			/* names an object that leaked a reference, which is
+			 * still hashed; one merely slow to free is already
+			 * out of the hash, so this says nothing about it
+			 */
+			if (purge)
+				lu_site_print(&env, s, &s->ls_obj_hash.nelems,
+					      D_ERROR, lu_cdebug_printer);
+			break;
+		}
+		if (!warned && waited >= LU_SITE_FINI_WARN_SECS) {
+			CWARN("%s: waiting up to %ds for %d object(s)\n",
+			      name, LU_SITE_FINI_WAIT_SECS,
+			      atomic_read(&s->ls_obj_alive));
+			warned = true;
+		}
+		schedule_timeout_uninterruptible(cfs_time_seconds(1) / 10);
+	}
+
+	if (purge)
+		lu_env_fini(&env);
+}
+
 /* Finalize \a s and release its resources. */
 void lu_site_fini(struct lu_site *s)
 {
 	down_write(&lu_sites_guard);
 	list_del_init(&s->ls_linkage);
 	up_write(&lu_sites_guard);
+
+	lu_site_wait_idle(s);
 
 	percpu_counter_destroy(&s->ls_lru_len_counter);
 

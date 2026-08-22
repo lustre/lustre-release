@@ -661,6 +661,10 @@ enum {
 struct lu_site {
 	/* objects hash table */
 	struct rhashtable	ls_obj_hash;
+	/* objects allocated on this site, dropped at the end of
+	 * lu_object_free(); lu_site_fini() waits for it
+	 */
+	atomic_t		ls_obj_alive;
 	/* buckets for summary data */
 	struct lu_site_bkt_data	*ls_bkts;
 	int			ls_bkt_cnt;
