@@ -57,6 +57,11 @@ static void lovsub_object_free(const struct lu_env *env, struct lu_object *obj)
 
 	ENTRY;
 
+	/* before clearing the slot below: that is what lov_subobject_kill()
+	 * waits on, and it has to mean this object is done with its device
+	 */
+	lu_object_fini(obj);
+
 	/*
 	 * We can't assume lov was assigned here, because of the shadow
 	 * object handling in lu_object_find.
@@ -73,7 +78,6 @@ static void lovsub_object_free(const struct lu_env *env, struct lu_object *obj)
 		spin_unlock(&r0->lo_sub_lock);
 	}
 
-	lu_object_fini(obj);
 	lu_object_header_fini(&los->lso_header.coh_lu);
 	OBD_FREE_PRE(los, sizeof(*los), "slab-freed");
 	call_rcu(&los->lso_header.coh_lu.loh_rcu, lovsub_object_free_rcu);

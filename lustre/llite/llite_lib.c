@@ -1305,6 +1305,75 @@ int ll_get_default_mdsize(struct ll_sb_info *sbi, int *lmmsize)
 	RETURN(rc);
 }
 
+#define LL_DRAIN_MIN_SECS	5
+#define LL_DRAIN_WARN_SECS	5
+#define LL_DRAIN_INTERVAL	(cfs_time_seconds(1) / 10)
+
+/*
+ * Reclaim the inodes the VFS teardown could not, and wait for the cl_objects
+ * of any that are still pinned to drop the device references cl_sb_fini()
+ * asserts on.  ls_obj_alive is the only count that tracks those precisely;
+ * see LU-12571 for why the obvious alternatives do not.
+ */
+static void ll_drain_cl_objects(struct super_block *sb)
+{
+	struct ll_sb_info *sbi = ll_s2sbi(sb);
+	struct lu_site *site = sbi->ll_site;
+	struct obd_device *obd;
+	time64_t start, secs, waited;
+	bool warned = false;
+	struct lu_env *env;
+	__u16 refcheck;
+	int busy = 0;
+
+	/* nothing on the site, so nothing for cl_sb_fini() to trip on: return
+	 * before paying for an env, a dcache shrink and a site purge, which
+	 * lu_stack_fini() is about to repeat anyway
+	 */
+	if (!site || !atomic_read(&site->ls_obj_alive))
+		return;
+
+	env = cl_env_get(&refcheck);
+	if (IS_ERR(env))
+		return;
+
+	/* the straggling reference is typically dropped by an eviction that
+	 * first flushes the inode's dirty pages, so bound the wait by the
+	 * timeout those RPCs use.  A forced umount is not waiting on RPCs
+	 * that are still coming, so keep it short there.
+	 */
+	obd = class_exp2obd(sbi->ll_md_exp);
+	if (obd && test_bit(OBDF_FORCE, obd->obd_flags))
+		secs = LL_DRAIN_MIN_SECS;
+	else
+		secs = max_t(time64_t, obd_timeout, LL_DRAIN_MIN_SECS);
+
+	start = ktime_get_seconds();
+	for (;;) {
+		shrink_dcache_sb(sb);
+		lu_site_purge(env, site, ~0);
+		busy = atomic_read(&site->ls_obj_alive);
+		waited = ktime_get_seconds() - start;
+		if (!busy || waited >= secs)
+			break;
+		/* the sleep is uninterruptible and secs is obd_timeout, so
+		 * say so while it is still happening rather than only once
+		 * the budget is gone and the umount is past saving
+		 */
+		if (!warned && waited >= LL_DRAIN_WARN_SECS) {
+			CWARN("%s: waiting up to %llds for %d cl object(s)\n",
+			      sbi->ll_fsname, secs, busy);
+			warned = true;
+		}
+		schedule_timeout_uninterruptible(LL_DRAIN_INTERVAL);
+	}
+	if (busy)
+		CWARN("%s: %d cl object(s) alive %llds into umount\n",
+		      sbi->ll_fsname, busy, waited);
+
+	cl_env_put(env, &refcheck);
+}
+
 /**
  * ll_set_default_mdsize() - Set the default_easize parameter to the given
  * value. see client_obd::cl_default_mds_easize
@@ -1337,6 +1406,8 @@ static void client_common_put_super(struct super_block *sb)
 	ENTRY;
 
 	ll_debugfs_unregister_super(sb);
+
+	ll_drain_cl_objects(sb);
 
 	cl_sb_fini(sb);
 
