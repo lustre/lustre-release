@@ -28268,6 +28268,42 @@ test_205m() {
 }
 run_test 205m "Test width parsing of job_stats"
 
+test_205n() {
+	(( CLIENT_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need client >= 2.17.62 for the jobid width fix"
+
+	[[ "$PARALLEL" != "yes" ]] || skip "skip parallel run"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	[[ "$($LCTL get_param -n mdc.*.connect_flags)" =~ jobstats ]] ||
+		skip "Server doesn't support jobstats"
+	[[ "$JOBID_VAR" != "disable" ]] || skip_env "jobstats is disabled"
+
+	local -a cli_params
+
+	cli_params=( $($LCTL get_param jobid_name jobid_var) )
+	stack_trap "$LCTL set_param ${cli_params[*]}" EXIT
+	stack_trap "do_facet mds1 $LCTL set_param mdt.*.job_stats=clear" EXIT
+	mkdir -p $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir" EXIT
+
+	# LONG_MAX overflows the width computation of a "%.N" field, which
+	# used to leave the expansion empty and step the cursor off the
+	# front of the buffer the caller supplied
+	$LCTL set_param jobid_var=nodelocal
+	$LCTL set_param jobid_name="%.9223372036854775807eX"
+
+	do_facet mds1 $LCTL set_param mdt.*.job_stats=clear
+	touch $DIR/$tdir/f || error "touch failed"
+
+	do_facet mds1 $LCTL get_param mdt.*.job_stats |
+		awk '/job_id:/ { gsub(/"/, "", $3); print $3 }' |
+		grep -qx touchX || {
+		do_facet mds1 $LCTL get_param mdt.*.job_stats
+		error "no touchX job_id for an out-of-range field width"
+	}
+}
+run_test 205n "jobid_name field width out of range"
+
 # LU-1480, LU-1773 and LU-1657
 test_206() {
 	mkdir -p $DIR/$tdir

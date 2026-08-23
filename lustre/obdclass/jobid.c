@@ -703,8 +703,10 @@ static int jobid_print_current_comm(char *jobid, ssize_t joblen)
  * @jobid is always set to a NUL-terminated string, empty if @jobfmt expands
  * to nothing.
  *
- * Return: -EOVERFLOW if the expanded string does not fit within @joblen
- *         0 for success
+ * Each field is truncated to the space left in @joblen, so expanding
+ * @jobfmt cannot fail.
+ *
+ * Return: 0
  */
 static int jobid_interpret_string(const char *jobfmt, char *jobid,
 				  ssize_t joblen)
@@ -736,7 +738,7 @@ static int jobid_interpret_string(const char *jobfmt, char *jobid,
 			if (sscanf(jobfmt, "%ld%n", &w, &size) == 1)
 				jobfmt += size;
 			if (w > 0)
-				width = min(w+1, joblen);
+				width = w < joblen ? w + 1 : joblen;
 		}
 
 		switch (*jobfmt++) {
@@ -799,7 +801,7 @@ static int jobid_interpret_string(const char *jobfmt, char *jobid,
 out:
 	jobid[joblen - 1] = '\0';
 
-	return joblen < 0 ? -EOVERFLOW : 0;
+	return 0;
 }
 
 /*
