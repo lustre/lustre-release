@@ -261,7 +261,28 @@ static int cfs_access_process_vm(struct task_struct *tsk,
 	return buf - old_buf;
 }
 
-/* Read the environment variable of current process specified by @key. */
+/*
+ * Read the environment variable of current process specified by @key.
+ *
+ * @value is NUL-terminated on success and on -EOVERFLOW, provided
+ * @val_len is at least 1, and is left untouched by every other error.
+ *
+ * @val_len is the size of the @value buffer on entry.  It is set to the
+ * length of the value both on success and on -EOVERFLOW, where it is at
+ * least the size of the buffer, so retrying needs @val_len + 1 bytes to
+ * leave room for the terminator.  A value too long for the page-sized
+ * scan buffer is not reachable that way.  Other errors leave it alone.
+ *
+ * Return: 0 on success
+ *         -EOVERFLOW if the value does not fit in @value
+ *         -ENOENT if @key was not found in the part of the environment
+ *                that was scanned: entries longer than one buffer are
+ *                skipped, and the scan stops at a short read
+ *         -ENOMEM if the scan buffer cannot be allocated
+ *         -EINVAL if current has no mm
+ *         -errno from cfs_access_process_vm(), e.g. -EDEADLK when the
+ *                mm cannot be locked
+ */
 static int cfs_get_environ(const char *key, char *value, int *val_len)
 {
 	struct mm_struct *mm;
@@ -340,18 +361,13 @@ static int cfs_get_environ(const char *key, char *value, int *val_len)
 				entry += key_len + 1;
 				entry_len -= key_len + 1;
 
-				/* The 'value' buffer passed in is too small.
-				 * Copy what fits, but return -EOVERFLOW.
+				/* Copy what fits, but report the whole length
+				 * so that -EOVERFLOW tells the caller how much
+				 * room the value needs.
 				 */
-				if (entry_len >= *val_len) {
-					memcpy(value, entry, *val_len);
-					value[*val_len - 1] = 0;
-					GOTO(out, rc = -EOVERFLOW);
-				}
-
-				memcpy(value, entry, entry_len);
+				rc = strscpy(value, entry, *val_len);
 				*val_len = entry_len;
-				GOTO(out, rc = 0);
+				GOTO(out, rc = rc < 0 ? -EOVERFLOW : 0);
 			}
 skip:
 			scan_len -= (env_end - env_start + 1);
@@ -374,11 +390,12 @@ out:
  * then an upcall could be issued here to get the jobid by utilizing
  * the userspace tools/API. Then, the jobid must be cached.
  */
-static int jobid_get_from_environ(char *jobid_var, char *jobid, int *jobid_len)
+static int jobid_get_from_environ(char *jobid_var, char *jobid, int joblen)
 {
+	int len = joblen;
 	int rc;
 
-	rc = cfs_get_environ(jobid_var, jobid, jobid_len);
+	rc = cfs_get_environ(jobid_var, jobid, &len);
 	if (!rc)
 		goto out;
 
@@ -389,15 +406,16 @@ static int jobid_get_from_environ(char *jobid_var, char *jobid, int *jobid_len)
 		 * instead of just returning an error.  That means a
 		 * larger temp buffer for cfs_get_environ(), then
 		 * truncating the string at some separator to fit into
-		 * the specified jobid_len.  Fix later if needed. */
+		 * the specified @joblen.  Fix later if needed.
+		 */
 		static ktime_t printed;
 
 		if (unlikely(ktime_to_ns(printed) == 0 ||
 			     ktime_after(ktime_get(),
 					 ktime_add_ns(printed,
 					     3600ULL * 24 * NSEC_PER_SEC)))) {
-			LCONSOLE_WARN("jobid: '%s' value too large (%d)\n",
-				      obd_jobid_var, *jobid_len);
+			LCONSOLE_WARN("jobid: '%s' value too large (%d > %d)\n",
+				      jobid_var, len, joblen - 1);
 			printed = ktime_get();
 		}
 
@@ -406,7 +424,7 @@ static int jobid_get_from_environ(char *jobid_var, char *jobid, int *jobid_len)
 		CDEBUG_LIMIT((rc == -ENOENT || rc == -EINVAL ||
 			      rc == -EDEADLK) ? D_INFO : D_ERROR,
 			     "jobid: get '%s' failed: rc = %d\n",
-			     obd_jobid_var, rc);
+			     jobid_var, rc);
 	}
 
 out:
@@ -598,12 +616,12 @@ static int jobid_get_from_cache(char *jobid, size_t joblen)
 	spin_lock(&pidmap->jp_lock);
 	if (pidmap->jp_time + RESCAN_INTERVAL <= now) {
 		char env_jobid[LUSTRE_JOBID_SIZE] = "";
-		int env_len = sizeof(env_jobid);
 
 		pidmap->jp_time = now;
 
 		spin_unlock(&pidmap->jp_lock);
-		rc = jobid_get_from_environ(obd_jobid_var, env_jobid, &env_len);
+		rc = jobid_get_from_environ(obd_jobid_var, env_jobid,
+					    sizeof(env_jobid));
 
 		CDEBUG(D_INFO, "jobid: PID mapping established: %d->%s\n",
 		       pidmap->jp_pid, env_jobid);
