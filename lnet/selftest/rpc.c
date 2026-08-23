@@ -1065,12 +1065,18 @@ static void srpc_handle_rpc(struct swi_workitem *wi)
 		} else {
 			reply->status = 0;
 			rc = (*sv->sv_handler)(rpc);
-			LASSERT(reply->status == 0 || !rpc->srpc_bulk);
 			if (rc != 0) {
 				srpc_server_rpc_done(rpc, rc);
 				return;
 			}
 		}
+
+		/* a refused request has nothing to transfer, even when the
+		 * service preallocated the bulk descriptor.  The client
+		 * unlinks its own bulk on a non zero reply status.
+		 */
+		if (reply->status != 0)
+			goto send_reply;
 
 		wi->swi_state = SWI_STATE_BULK_STARTED;
 
@@ -1099,6 +1105,7 @@ static void srpc_handle_rpc(struct swi_workitem *wi)
 			}
 		}
 
+send_reply:
 		wi->swi_state = SWI_STATE_REPLY_SUBMITTED;
 		rc = srpc_send_reply(rpc);
 		if (rc == 0)
