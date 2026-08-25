@@ -1513,11 +1513,13 @@ static void pcc_inode_put(struct pcc_inode *pcci)
 		struct inode *inode = &pcci->pcci_lli->lli_vfs_inode;
 
 		if (IS_ENCRYPTED(inode)) {
-			/* get rid of page cache pages for this Lustre
-			 * inode, as they might contain cipher text because
-			 * of the pcc file
+			/* Drop the clean pages of the Lustre page cache, in
+			 * case the attach copy left ciphertext in them.  A
+			 * write that detached the file may still hold the
+			 * last reference until close, so keep its dirty
+			 * pages (-EBUSY), as a truncate of them would LBUG.
 			 */
-			truncate_inode_pages_final(inode->i_mapping);
+			(void) invalidate_inode_pages2(inode->i_mapping);
 		}
 
 		pcc_inode_fini(pcci);

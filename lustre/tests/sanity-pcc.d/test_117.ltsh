@@ -1,0 +1,72 @@
+# ---
+# summary: write to an encrypted PCC-RO file keeps the data
+# jira: LU-18298
+# description: >
+#   A file handle that opened the PCC copy of an encrypted PCC-RO file
+#   keeps a reference on the PCC inode after a write detaches the file.
+#   The last put of that reference, at close, truncated the page cache
+#   of the Lustre file with the pages that the write had just dirtied,
+#   which would LBUG in osc_page_delete().
+# keywords: [llite, pcc, encryption]
+# requires:
+#   client_version: 2.17.90
+#   reason: keep dirty pages at the last PCC inode put
+# modifies: [mount, tunables, hsm]
+# observes: []
+# ...
+
+test_117() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"	# PCC backend for setup_pcc_mapping
+	local file=$DIR/$tdir/$tfile
+	local ref=$TMP/$tfile.ref
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	stack_trap cleanup_for_enc_tests
+	setup_for_enc_tests
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping
+
+	stack_trap "do_facet $SINGLEAGT rm -f $ref"
+	do_facet $SINGLEAGT "head -c 70000 /dev/urandom > $ref" ||
+		error "write $ref failed"
+
+	echo "append to an attached file"
+	do_facet $SINGLEAGT cp $ref $file.append
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.append || error "attach $file.append failed"
+	check_lpcc_state $file.append "readonly"
+	do_facet $SINGLEAGT "echo appended_data >> $file.append" ||
+		error "append to $file.append failed"
+	do_facet $SINGLEAGT "echo appended_data >> $ref"
+	check_lpcc_state $file.append "none"
+	do_facet $SINGLEAGT cmp $ref $file.append ||
+		error "$file.append differs after append"
+	do_facet $SINGLEAGT "sync; echo 3 > /proc/sys/vm/drop_caches"
+	do_facet $SINGLEAGT cmp $ref $file.append ||
+		error "$file.append differs after cache drop"
+
+	echo "read then overwrite on one file handle"
+	do_facet $SINGLEAGT cp $ref $file.rdwr
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.rdwr || error "attach $file.rdwr failed"
+	check_lpcc_state $file.rdwr "readonly"
+	# read through PCC, then overwrite the first 4096 bytes and close
+	do_facet $SINGLEAGT $MULTIOP $file.rdwr oO_RDWR:r4096z0w4096c ||
+		error "read and write of $file.rdwr failed"
+	do_facet $SINGLEAGT $MULTIOP $ref oO_RDWR:z0w4096c
+	check_lpcc_state $file.rdwr "none"
+	do_facet $SINGLEAGT cmp $ref $file.rdwr ||
+		error "$file.rdwr differs after overwrite"
+	do_facet $SINGLEAGT "sync; echo 3 > /proc/sys/vm/drop_caches"
+	do_facet $SINGLEAGT cmp $ref $file.rdwr ||
+		error "$file.rdwr differs after cache drop"
+}
