@@ -18961,9 +18961,8 @@ static int lfs_pcc_detach(int argc, char **argv)
 
 		rc2 = llapi_pcc_detach_file(fullpath, detach_flags);
 		if (rc2 < 0 && rc2 != -ENOENT) {
-			rc2 = -errno;
 			fprintf(stderr, "%s: cannot detach '%s' from PCC: %s\n",
-				argv[0], path, strerror(errno));
+				argv[0], path, strerror(-rc2));
 			if (rc == 0)
 				rc = rc2;
 		}
