@@ -248,8 +248,18 @@ struct pcc_file {
 	struct file		*pccf_file;
 	/* Whether readonly or readwrite PCC */
 	enum lu_pcc_type	 pccf_type;
-	/* I/O especially mmap() I/O must fallback to Lustre OSTs. */
-	__u32			 pccf_fallback:1;
+	/* mmap() I/O must fall back to Lustre OSTs. This descriptor holds a
+	 * lli_pcc_mapneg vote until it is closed. It stays set once a
+	 * degraded descriptor recovers its PCC copy, which only bars mmap:
+	 * its read, write and splice still use that copy.
+	 */
+	bool			 pccf_fallback;
+	/* This file has a VMA mapping Lustre pages, so it must keep using
+	 * Lustre for all I/O, even if it already holds a PCC-RW copy handle.
+	 * A PCC-RO handle stays in use, its copy holds the same data.
+	 * Only ever set, never cleared while the descriptor is in use.
+	 */
+	bool			 pccf_mmap_fallback;
 };
 
 struct pcc_vma {

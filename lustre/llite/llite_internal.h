@@ -278,9 +278,10 @@ struct ll_inode_info {
 			enum lu_pcc_state_flags	lli_pcc_state;
 			atomic_t		lli_pcc_mapcnt;
 			/*
-			 * I/O for a file previously opened before attach into
-			 * PCC or once opened while in ATTACHING state will
-			 * fallback to Lustre OSTs.
+			 * A file previously opened before attach into PCC or
+			 * once opened while in ATTACHING state falls back to
+			 * Lustre OSTs for mmap() I/O; read, write and splice
+			 * pick up the PCC copy once the inode is attached.
 			 * For a later mmap() on the file, the mmap I/O also
 			 * needs to fallback and cannot read from PCC directly
 			 * until all fallback file handles are closed as we

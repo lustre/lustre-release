@@ -6192,11 +6192,18 @@ int ll_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 		}
 
 		err = pcc_fsync(file, start, end, datasync, &cached);
-		if (!cached)
+		if (!cached) {
 			/* cl_sync_file_range() clears lli_need_sync_to_oss */
-			err = cl_sync_file_range(inode, start, end,
-						 CL_FSYNC_ALL, 0,
-						 IO_PRIO_NORMAL);
+			int err2 = cl_sync_file_range(inode, start, end,
+						      CL_FSYNC_ALL, 0,
+						      IO_PRIO_NORMAL);
+
+			/* pcc_fsync() may have flushed a PCC copy on the way
+			 * here, so do not drop its error for this one.
+			 */
+			if (err >= 0)
+				err = err2;
+		}
 		if (!rc && err < 0)
 			rc = err;
 		if (rc < 0)

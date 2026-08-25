@@ -723,6 +723,99 @@ test_1h() {
 }
 run_test 1h "PCC-RW and PCC-RO are refused unless enabled"
 
+test_1i() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tdir/$tfile
+	local lpcc_path
+
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	is_project_quota_supported || skip "project quota is not supported"
+	enable_project_quota
+
+	do_facet $SINGLEAGT rm -rf $hsm_root
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+
+	# The fail_loc below is armed on mds1 only, so the file must live on
+	# MDT0 for this test to mean anything under DNE.
+	do_facet $SINGLEAGT $LFS mkdir -i0 -c1 $DIR/$tdir ||
+		error "failed to mkdir $DIR/$tdir on MDT0"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ pccrw=1"
+	$LFS project -sp 100 $DIR2/$tdir ||
+		error "failed to set project ID on $DIR2/$tdir"
+
+	do_facet $SINGLEAGT "echo -n attach_origin > $file"
+	check_lpcc_state $file "readwrite"
+	check_hsm_flags $file "0x0000000d"
+	lpcc_path=$(lpcc_fid2path $hsm_root $file)
+	check_lpcc_data $SINGLEAGT $lpcc_path $file "attach_origin"
+
+	# Stop the MDT from handing a layout lock back with the open reply,
+	# then drop the one the client has cached, so that the write open
+	# cannot attach to PCC. Arm the fail_loc first: between the two an
+	# incidental access would fetch a new layout and re-attach.
+	#define OBD_FAIL_MDS_NO_LL_OPEN			0x171
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0"
+	do_facet mds1 $LCTL set_param fail_loc=0x171 ||
+		error "failed to set fail_loc on mds1"
+	do_facet $SINGLEAGT $LCTL set_param \
+		ldlm.namespaces.*mdc*.lru_size=clear ||
+		error "failed to clear the MDC lock LRU"
+
+	# Both preconditions have to hold or this test passes without testing
+	# anything. First, the cached layout lock is really gone: cancelling
+	# it detaches the PCC inode, so a surviving lock would still show
+	# "readwrite" here.
+	check_lpcc_state $file "none"
+	# Second, the MDT really withholds the layout lock at open. A layout
+	# lock granted with the open reply is applied by ll_prep_inode(),
+	# which runs before pcc_file_open() and sets a valid layout
+	# generation without any ll_layout_refresh() call, so open_attach
+	# would then find one, make the state "readwrite", and the write
+	# below would never degrade. This open does no I/O, so with the
+	# fail_loc working it cannot attach and the state stays "none".
+	do_facet $SINGLEAGT $OPENFILE -f O_WRONLY $file ||
+		error "open $file failed"
+	check_lpcc_state $file "none"
+
+	# NB: dd opens with O_TRUNC, and it is that truncate which re-attaches
+	# the PCC inode (pcc_inode_setattr() may refresh the layout, the write
+	# open may not). The write then finds an attached inode but a file
+	# handle left with no PCC copy, which is what this test is about, so
+	# do not drop the truncate here.
+	do_facet $SINGLEAGT dd if=/dev/zero of=$file bs=7654321 count=1 ||
+		error "dd write $file failed"
+
+	do_facet mds1 $LCTL set_param fail_loc=0
+
+	# A write that bypassed PCC would have restored the released file and
+	# left the PCC copy behind at the size the O_TRUNC gave it. Read that
+	# size through the PCC backend rather than through Lustre: a stat of
+	# $file here would auto attach the inode again and repair the state
+	# the checks below are about to read. The size tells the two ways of
+	# getting here apart, so say it in the error: the size the O_TRUNC
+	# left means only the write bypassed PCC, the size from before the
+	# truncate means the inode was never re-attached at all.
+	local lpcc_size=$(do_facet $SINGLEAGT stat -c %s $lpcc_path)
+	local hsm_flags=$(get_hsm_flags $file)
+
+	[[ "$hsm_flags" == "0x0000000d" ]] ||
+		error "hsm flags on $file are $hsm_flags != 0x0000000d," \
+			"PCC copy is $lpcc_size bytes"
+	check_lpcc_state $file "readwrite"
+	check_lpcc_sizes $SINGLEAGT $lpcc_path $file 7654321
+
+	# Deliberately no detach here. The checks above already establish
+	# that the write went to the PCC copy, and a detach would pull in
+	# the separate race that "LU-18298 utils: do not write open a file
+	# to detach it from PCC" fixes, which is not what this test is for.
+	# The mapping and the backend mount are torn down by the traps.
+}
+run_test 1i "PCC-RW write open that got no layout lock"
+
 #
 # When a process created a LPCC file and holding the open,
 # another process on the same client should be able to open the file.

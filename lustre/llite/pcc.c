@@ -1581,6 +1581,12 @@ void pcc_file_init(struct pcc_file *pccf)
 {
 	pccf->pccf_file = NULL;
 	pccf->pccf_type = LU_PCC_NONE;
+	/* Both flags bar this descriptor from PCC mmap, and a stale
+	 * pccf_fallback also unbalances lli_pcc_mapneg at close, so set them
+	 * explicitly rather than relying on the allocator zeroing them.
+	 */
+	pccf->pccf_fallback = false;
+	pccf->pccf_mmap_fallback = false;
 }
 
 static inline bool pcc_auto_attach_enabled(struct pcc_dataset *dataset,
@@ -2273,9 +2279,13 @@ static int pcc_try_auto_attach(struct inode *inode, bool *cached,
 		RETURN(0);
 
 	/*
-	 * The file layout lock was cancelled. And this open does not
-	 * obtain valid layout lock from MDT (i.e. the file is being
-	 * HSM restoring).
+	 * The client holds no valid layout: the lock was cancelled for any
+	 * reason (blocking AST, LRU), not just an HSM restore. At open time
+	 * this auto attach must not fetch it: an open reaching here can be
+	 * the HSM copytool's own open of the file it is restoring, and the
+	 * coordinator holds MDS_INODELOCK_LAYOUT EX for the whole restore.
+	 * Once the inode is attached again, a later I/O picks the copy up
+	 * for this file handle, see pcc_file_reopen().
 	 */
 	if (iot == PIT_OPEN) {
 		if (ll_layout_version_get(lli) == CL_LAYOUT_GEN_NONE)
@@ -2618,14 +2628,14 @@ static inline void
 pcc_file_fallback_set(struct ll_inode_info *lli, struct pcc_file *pccf)
 {
 	atomic_inc(&lli->lli_pcc_mapneg);
-	pccf->pccf_fallback = 1;
+	pccf->pccf_fallback = true;
 }
 
 static inline void
 pcc_file_fallback_reset(struct ll_inode_info *lli, struct pcc_file *pccf)
 {
 	if (pccf->pccf_fallback) {
-		pccf->pccf_fallback = 0;
+		pccf->pccf_fallback = false;
 		atomic_dec(&lli->lli_pcc_mapneg);
 	}
 }
@@ -2760,14 +2770,177 @@ static struct file *pcc_copy_open(struct inode *inode, struct file *file,
 	return dentry_open(path, flags, cred);
 }
 
+/* Open the PCC copy of @inode for @file. Called with the PCC inode lock held
+ * and @pcci attached with a valid layout.
+ */
+static int pcc_file_open_copy(struct inode *inode, struct file *file,
+			      struct pcc_inode *pcci)
+{
+	struct pcc_file *pccf = ll_file2pccf(file);
+	struct path *path = &pcci->pcci_path;
+	struct file *pcc_file;
+
+	pcc_inode_get(pcci);
+	WARN_ON(pccf->pccf_file);
+
+	CDEBUG(D_CACHE, "opening pcc file '%pd' - %pd\n",
+	       path->dentry, file->f_path.dentry);
+
+	pcc_file = pcc_copy_open(inode, file, path);
+	if (IS_ERR_OR_NULL(pcc_file)) {
+		pcc_inode_put(pcci);
+		return pcc_file == NULL ? -EINVAL : PTR_ERR(pcc_file);
+	}
+
+	pccf->pccf_type = pcci->pcci_type;
+	/* pcc_file_reopen() publishes this while other threads may already
+	 * be using @file, and pcc_fsync() reads the pair without the PCC
+	 * inode lock: it must not see the handle with a stale type.
+	 * Matches smp_load_acquire() in pcc_fsync() and pcc_file_reopen().
+	 */
+	smp_store_release(&pccf->pccf_file, pcc_file);
+	ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_PCC_HIT_BYTES,
+			   inode->i_size);
+
+	return 0;
+}
+
+/* A file opened while the inode was not cached in PCC has no PCC copy handle,
+ * and would otherwise bypass PCC for its whole lifetime: for a PCC-RW file
+ * that means the I/O restores the HSM released file and detaches the cache.
+ * Pick the copy up once the inode is attached again.
+ *
+ * This only ever uses an already attached PCC inode, so it takes no layout
+ * lock and issues no Lustre RPC: this path is reachable from the HSM
+ * copytool restoring this very file, and the MDT holds the layout lock EX
+ * until that restore completes.
+ *
+ * Returns the PCC copy @file may use from now on, or NULL.
+ */
+static struct file *pcc_file_reopen(struct inode *inode, struct file *file,
+				    enum pcc_io_type iot)
+{
+	struct ll_inode_info *lli = ll_i2info(inode);
+	struct pcc_file *pccf = ll_file2pccf(file);
+	struct file *pcc_file;
+	struct pcc_inode *pcci;
+	int rc;
+
+	ENTRY;
+
+	/* This runs on every I/O of a file that has no PCC copy handle, so
+	 * decide without the PCC inode lock whenever possible.
+	 * Matches smp_store_release() in pcc_file_open_copy().
+	 */
+	pcc_file = smp_load_acquire(&pccf->pccf_file);
+
+	/* Test pccf_mmap_fallback before returning the handle. A VMA of this
+	 * file maps Lustre pages, and reopening can install the handle
+	 * before that mmap() happens, so a descriptor can end up holding
+	 * both. Serving PCC-RW I/O from the copy while its own VMA faults on
+	 * Lustre would give it two page caches for one file. A PCC-RO copy
+	 * holds the same data as Lustre, and any write clears the PCC-RO
+	 * layout first, so a PCC-RO handle stays in use.
+	 * The bit never goes back to 0, so reading it set is conclusive.
+	 */
+	if (READ_ONCE(pccf->pccf_mmap_fallback) &&
+	    !(pcc_file && pccf->pccf_type == LU_PCC_READONLY))
+		RETURN(NULL);
+
+	if (pcc_file)
+		RETURN(pcc_file);
+
+	/* Never install the copy of an encrypted file for a descriptor that
+	 * did not get one at open, even though pcc_file_open() takes it for
+	 * PCC-RO with the key. Unlike pcc_file_read_iter(),
+	 * pcc_file_splice_read() hands the copy to the VFS without
+	 * decrypting it, so it returns whatever a previous read happened to
+	 * leave in the copy's page cache. A descriptor that got its handle
+	 * at open already has that exposure and keeps it, above: gating it
+	 * here as well would only disable PCC-RO for encrypted files. This
+	 * sits before the lock because encryption is a fixed property of the
+	 * inode and needs no serialising.
+	 */
+	if (IS_ENCRYPTED(inode))
+		RETURN(NULL);
+
+	/* lli_pcc_inode is not stable here: any other thread can attach a
+	 * copy to this inode. That only makes this a hint, and a stale NULL
+	 * costs at most one I/O that bypasses PCC, the next one re-reads it.
+	 * The race is inherent anyway, as the attach could just as well land
+	 * right after the lock is taken below.
+	 * pccf_fallback is not usable here: it is also set on descriptors
+	 * that already hold a handle and merely fell back for one I/O, and
+	 * it stays set after a degraded descriptor recovers, so it cannot
+	 * tell the two apart.
+	 */
+	if (!READ_ONCE(lli->lli_pcc_inode))
+		RETURN(NULL);
+
+	pcc_inode_lock(inode);
+	/* Another thread sharing this file may have won the race. */
+	pcc_file = pccf->pccf_file;
+	if (pcc_file)
+		GOTO(out_unlock, pcc_file);
+
+	/* A VMA of this file maps Lustre pages, so it must keep using Lustre
+	 * for all of its I/O.
+	 */
+	if (pccf->pccf_mmap_fallback)
+		GOTO(out_unlock, pcc_file = NULL);
+
+	if (lli->lli_pcc_state & PCC_STATE_FL_ATTACHING)
+		GOTO(out_unlock, pcc_file = NULL);
+
+	pcci = ll_i2pcci(inode);
+	if (!pcci || !pcc_inode_has_layout(pcci))
+		GOTO(out_unlock, pcc_file = NULL);
+
+	/* The copy may have been unlinked behind the client's back, and
+	 * pcci_unlinked only records the removals this client did. Opening
+	 * it here would keep a doomed backend inode alive until this
+	 * descriptor is closed, so leave such a file on the Lustre path.
+	 */
+	if (!pcci->pcci_path.dentry->d_inode ||
+	    pcci->pcci_path.dentry->d_inode->i_nlink == 0)
+		GOTO(out_unlock, pcc_file = NULL);
+
+	/* Never send a write to a PCC-RO copy. Returning NULL here keeps the
+	 * write on the Lustre path, which clears the PCC-RO layout through
+	 * LAYOUT_INTENT_PCCRO_CLEAR and so detaches the copy on every client.
+	 * Note this returns before pcc_io_init(), so unlike an fd that got
+	 * its handle at open, nothing detaches the inode here.
+	 */
+	if (pcci->pcci_type == LU_PCC_READONLY && iot == PIT_WRITE)
+		GOTO(out_unlock, pcc_file = NULL);
+
+	rc = pcc_file_open_copy(inode, file, pcci);
+	if (rc) {
+		CDEBUG(D_CACHE, DFID" failed to reopen PCC copy: rc = %d\n",
+		       PFID(ll_inode2fid(inode)), rc);
+		GOTO(out_unlock, pcc_file = NULL);
+	}
+
+	/* There is deliberately no pcc_file_fallback_reset() here: this
+	 * descriptor keeps until close any lli_pcc_mapneg vote it took at
+	 * open, as before. Returning it would let another descriptor PCC
+	 * mmap the inode, and pcc_mmap_mapping_set() only waits for PCC I/O,
+	 * so it could rehost the Lustre mapping under a Lustre I/O still in
+	 * flight on this very descriptor. A held vote bars the inode from
+	 * PCC mmap, exactly as in the unpatched code.
+	 */
+	pcc_file = pccf->pccf_file;
+out_unlock:
+	pcc_inode_unlock(inode);
+	RETURN(pcc_file);
+}
+
 int pcc_file_open(struct inode *inode, struct file *file)
 {
 	struct pcc_inode *pcci;
 	struct ll_inode_info *lli = ll_i2info(inode);
 	struct ll_file_data *fd = file->private_data;
 	struct pcc_file *pccf = &fd->fd_pcc_file;
-	struct file *pcc_file;
-	struct path *path;
 	bool cached = false;
 	int rc = 0;
 
@@ -2810,23 +2983,7 @@ int pcc_file_open(struct inode *inode, struct file *file)
 		pcci = ll_i2pcci(inode);
 	}
 
-	pcc_inode_get(pcci);
-	WARN_ON(pccf->pccf_file);
-
-	path = &pcci->pcci_path;
-	CDEBUG(D_CACHE, "opening pcc file '%pd' - %pd\n",
-	       path->dentry, file->f_path.dentry);
-
-	pcc_file = pcc_copy_open(inode, file, path);
-	if (IS_ERR_OR_NULL(pcc_file)) {
-		rc = pcc_file == NULL ? -EINVAL : PTR_ERR(pcc_file);
-		pcc_inode_put(pcci);
-	} else {
-		pccf->pccf_file = pcc_file;
-		pccf->pccf_type = pcci->pcci_type;
-		ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_PCC_HIT_BYTES,
-				   inode->i_size);
-	}
+	rc = pcc_file_open_copy(inode, file, pcci);
 
 out_unlock:
 	pcc_inode_unlock(inode);
@@ -3004,7 +3161,7 @@ ssize_t pcc_file_read_iter(struct kiocb *iocb,
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
-	struct pcc_file *pccf = ll_file2pccf(file);
+	struct file *pcc_file;
 	ssize_t result = 0;
 	size_t shorted;
 	loff_t isize;
@@ -3021,7 +3178,8 @@ ssize_t pcc_file_read_iter(struct kiocb *iocb,
 		RETURN(0);
 	}
 	file->f_ra.ra_pages = 0;
-	if (pccf->pccf_file == NULL) {
+	pcc_file = pcc_file_reopen(inode, file, PIT_READ);
+	if (!pcc_file) {
 		*cached = false;
 		RETURN(0);
 	}
@@ -3037,7 +3195,7 @@ ssize_t pcc_file_read_iter(struct kiocb *iocb,
 	if (CFS_FAIL_CHECK(OBD_FAIL_LLITE_PCC_FAKE_ERROR))
 		GOTO(out, rc = -EIO);
 
-	iocb->ki_filp = pccf->pccf_file;
+	iocb->ki_filp = pcc_file;
 	if (!IS_ENCRYPTED(inode)) {
 		/* generic_file_aio_read does not support ext4-dax,
 		 * __pcc_file_read_iter uses ->aio_read hook directly
@@ -3075,11 +3233,12 @@ ssize_t pcc_file_write_iter(struct kiocb *iocb,
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
-	struct pcc_file *pccf = ll_file2pccf(file);
+	struct file *pcc_file;
 	ssize_t result;
 
 	ENTRY;
-	if (pccf->pccf_file == NULL) {
+	pcc_file = pcc_file_reopen(inode, file, PIT_WRITE);
+	if (!pcc_file) {
 		*cached = false;
 		RETURN(0);
 	}
@@ -3091,7 +3250,7 @@ ssize_t pcc_file_write_iter(struct kiocb *iocb,
 	if (CFS_FAIL_CHECK(OBD_FAIL_LLITE_PCC_FAKE_ERROR))
 		GOTO(out, result = -ENOSPC);
 
-	iocb->ki_filp = pccf->pccf_file;
+	iocb->ki_filp = pcc_file;
 
 	/* Since __pcc_file_write_iter makes write calls via
 	 * the normal vfs interface to the local PCC file system,
@@ -3231,13 +3390,14 @@ ssize_t pcc_file_splice_read(struct file *in_file, loff_t *ppos,
 			     size_t count, unsigned int flags)
 {
 	struct inode *inode = file_inode(in_file);
-	struct file *pcc_file = ll_file2pccf(in_file)->pccf_file;
+	struct file *pcc_file;
 	ktime_t kstart = ktime_get();
 	bool cached = false;
 	ssize_t result;
 
 	ENTRY;
 	in_file->f_ra.ra_pages = 0;
+	pcc_file = pcc_file_reopen(inode, in_file, PIT_SPLICE_READ);
 	if (!pcc_file) {
 		result = do_sys_splice_read(in_file, ppos, pipe,
 					    count, flags);
@@ -3277,7 +3437,11 @@ int pcc_fsync(struct file *file, loff_t start, loff_t end,
 {
 	struct inode *inode = file_inode(file);
 	struct pcc_file *pccf = ll_file2pccf(file);
-	struct file *pcc_file = pccf->pccf_file;
+	/* Matches smp_store_release() in pcc_file_open_copy(): pccf_type
+	 * below must not be the stale value from before the handle was
+	 * installed.
+	 */
+	struct file *pcc_file = smp_load_acquire(&pccf->pccf_file);
 	int rc;
 
 	ENTRY;
@@ -3310,6 +3474,17 @@ int pcc_fsync(struct file *file, loff_t start, loff_t end,
 						start, end, datasync);
 
 	pcc_io_fini(inode, PIT_FSYNC, rc, cached);
+
+	/* This descriptor maps Lustre pages, so its I/O goes to Lustre while
+	 * the copy may still hold what it wrote before that mmap(). Both have
+	 * to reach disk, so flush the copy above and report not cached, which
+	 * makes ll_fsync() flush Lustre as well. Reading the bit without the
+	 * PCC inode lock is fine, this only writes @cached, and an fsync
+	 * racing an mmap() has no ordering against it either way.
+	 */
+	if (READ_ONCE(pccf->pccf_mmap_fallback))
+		*cached = false;
+
 	RETURN(rc);
 }
 
@@ -3517,8 +3692,17 @@ static int pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 		pcc_vma_file_reset(inode, vma);
 	}
 
-	if (!*cached && !pccf->pccf_fallback)
-		pcc_file_fallback_set(lli, pccf);
+	if (!*cached) {
+		/* pcc_vma_file_reset() above pointed this VMA back at the
+		 * Lustre file, so from here it faults on Lustre exactly as
+		 * one that fell back in pcc_file_mmap(). Record that on the
+		 * descriptor as well, or pcc_file_reopen() would keep handing
+		 * its I/O a PCC-RW copy and the two would diverge.
+		 */
+		WRITE_ONCE(pccf->pccf_mmap_fallback, true);
+		if (!pccf->pccf_fallback)
+			pcc_file_fallback_set(lli, pccf);
+	}
 
 	pcc_inode_unlock(inode);
 
@@ -3644,9 +3828,9 @@ int pcc_file_mmap(struct file *file, struct vm_area_struct *vma,
 		  bool *cached)
 {
 	struct pcc_file *pccf = ll_file2pccf(file);
-	struct file *pcc_file = pccf->pccf_file;
 	struct inode *inode = file_inode(file);
 	struct pcc_inode *pcci;
+	struct file *pcc_file;
 	int rc = 0;
 
 	ENTRY;
@@ -3660,10 +3844,28 @@ int pcc_file_mmap(struct file *file, struct vm_area_struct *vma,
 	file->f_ra.ra_pages = 0;
 
 	*cached = false;
-	if (!pcc_file || !can_mmap_file(pcc_file))
+	/* Once set, @pccf_mmap_fallback stays set and pcc_file_reopen() will
+	 * never install a handle for @file, so there is nothing left to do
+	 * and no need to serialise on the PCC inode lock here. Returning
+	 * without taking the lli_pcc_mapneg vote below is safe because it
+	 * was set together with @pccf_fallback under the lock, so the vote
+	 * is already held.
+	 */
+	if (READ_ONCE(pccf->pccf_mmap_fallback))
 		RETURN(0);
 
 	pcc_inode_lock(inode);
+	/* Re-check under the lock: another thread sharing @file may have set
+	 * it and gone on to map Lustre pages while this one waited here.
+	 */
+	if (pccf->pccf_mmap_fallback)
+		GOTO(out, rc = 0);
+
+	/* pcc_file_reopen() can install the handle from under us. */
+	pcc_file = pccf->pccf_file;
+	if (!pcc_file || !can_mmap_file(pcc_file))
+		GOTO(out, rc = 0);
+
 	pcci = ll_i2pcci(inode);
 	if (pcci && pcc_inode_has_layout(pcci)) {
 		struct ll_inode_info *lli = ll_i2info(inode);
@@ -3754,6 +3956,28 @@ int pcc_file_mmap(struct file *file, struct vm_area_struct *vma,
 		       vma->vm_flags);
 	}
 out:
+	/* The caller maps Lustre pages for this file, so it must not start
+	 * using its PCC copy later on. Take the lli_pcc_mapneg vote here as
+	 * well: the descriptor's VMA does Lustre I/O for the rest of its life,
+	 * and without the vote another descriptor could still PCC mmap this
+	 * inode and have pcc_mmap_mapping_set(), which waits only for PCC
+	 * I/O, rehost the mapping under an in-flight Lustre I/O of ours.
+	 * A descriptor that already fell back holds the vote from
+	 * pcc_file_open(), pcc_io_init(), pcc_mmap_io_init() or an earlier
+	 * pcc_file_mmap(), so only take it when pccf_fallback is clear.
+	 *
+	 * This runs before ll_file_mmap() has the VMA, so a mmap that fails
+	 * afterwards - ll_glimpse_size() is the reachable one - leaves the
+	 * descriptor barred from PCC with no Lustre VMA to show for it. That
+	 * is the safe direction and it is deliberate: the bit is read
+	 * without the lock on every I/O, which is only sound while it never
+	 * goes back to 0, so it cannot be undone on the error path.
+	 */
+	if (!*cached) {
+		WRITE_ONCE(pccf->pccf_mmap_fallback, true);
+		if (!pccf->pccf_fallback)
+			pcc_file_fallback_set(ll_i2info(inode), pccf);
+	}
 	pcc_inode_unlock(inode);
 
 	RETURN(rc);
