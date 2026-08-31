@@ -302,14 +302,16 @@ static bool qmt_clear_lgeg_arr_nu(struct lquota_entry *lqe, int stype, int idx)
 		if (lgd) {
 			int lge_idx = qmt_map_lge_idx(lgd, idx);
 
-			if (lge_idx < 0)
-				return false;
-			lgd->lqeg_arr[lge_idx].lge_qunit_nu = 0;
-			lgd->lqeg_arr[lge_idx].lge_edquot_nu = 0;
-			/* We shouldn't call revoke for DOM case, it will be
-			 * updated at qmt_id_lock_glimpse.
-			 */
-			revoke = lgd->lqeg_arr[lge_idx].lge_qunit == least;
+			if (lge_idx >= 0) {
+				lgd->lqeg_arr[lge_idx].lge_qunit_nu = 0;
+				lgd->lqeg_arr[lge_idx].lge_edquot_nu = 0;
+				/* We shouldn't call revoke for DOM case,
+				 * it will be updated at
+				 * qmt_id_lock_glimpse.
+				 */
+				revoke = lgd->lqeg_arr[lge_idx].lge_qunit ==
+					 least;
+			}
 		}
 		mutex_unlock(&lqe->lqe_glbl_data_lock);
 	}
