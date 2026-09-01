@@ -306,9 +306,9 @@ static int yaml_parse_key_list(struct yaml_netlink_input *data,
 
 			cnt = nla_get_u16(tbl_info[LN_SCALAR_ATTR_LIST_SIZE]) + 1;
 			if (!node) {
-				size_t len = sizeof(struct nl_list_head) * 2;
+				size_t len = sizeof(*node);
 
-				len += sizeof(struct ln_key_props) * cnt;
+				len += sizeof(node->keys.lkl_list[0]) * cnt;
 				node = calloc(1, len);
 				if (!node)
 					return NL_STOP;
@@ -553,7 +553,7 @@ static void yaml_parse_value_list(struct yaml_netlink_input *data, int *size,
 			struct yaml_nl_node *next = get_next_child(node,
 								   child_idx++);
 			int num = next ? next->keys.lkl_maxattr : 0;
-			struct nla_policy nest_policy[num];
+			struct nla_policy nest_policy[num + 1];
 			struct yaml_nl_node *old;
 			struct nlattr *cnt_attr;
 			unsigned int indent = 0;
@@ -563,7 +563,7 @@ static void yaml_parse_value_list(struct yaml_netlink_input *data, int *size,
 			if (!attr || !next)
 				continue;
 
-			memset(nest_policy, 0, sizeof(struct nla_policy) * num);
+			memset(nest_policy, 0, sizeof(nest_policy));
 			for (j = 1; j < num; j++)
 				nest_policy[j].type = next->keys.lkl_list[j].lkp_data_type;
 
@@ -584,7 +584,7 @@ static void yaml_parse_value_list(struct yaml_netlink_input *data, int *size,
 			old = data->cur;
 			data->cur = next;
 			nla_for_each_nested(cnt_attr, attr, rem) {
-				struct nlattr *nest_info[num];
+				struct nlattr *nest_info[num + 1];
 
 				if (nla_parse_nested(nest_info, num, cnt_attr,
 						     nest_policy))
@@ -844,10 +844,10 @@ static int yaml_netlink_msg_parse(struct nl_msg *msg, void *arg)
 		uint16_t maxtype = data->cur->keys.lkl_maxattr;
 		/* unpacked Netlink message is much larger in YAML buffer */
 		int msg_len = genlmsg_len(ghdr), size, i;
-		struct nla_policy policy[maxtype];
-		struct nlattr *attrs[maxtype];
+		struct nla_policy policy[maxtype + 1];
+		struct nlattr *attrs[maxtype + 1];
 
-		memset(policy, 0, sizeof(struct nla_policy) * maxtype);
+		memset(policy, 0, sizeof(policy));
 		for (i = 1; i < maxtype; i++)
 			policy[i].type = data->cur->keys.lkl_list[i].lkp_data_type;
 
@@ -912,11 +912,20 @@ static int yaml_netlink_parse_msg_error(struct nlmsgerr *errmsg,
 		 */
 		if ((nlh->nlmsg_flags & NLM_F_ACK_TLVS) &&
 		    !(nlh->nlmsg_flags & NLM_F_CAPPED)) {
-			struct nlattr *head = ((void *)&errmsg->msg);
-			struct nlattr *tb[NLMSGERR_ATTR_MAX];
+			/* The extended ACK TLVs follow the embedded copy of
+			 * the original request (its header and payload) that
+			 * the kernel appends after struct nlmsgerr. Skip over
+			 * that copy before parsing the TLV attributes.
+			 */
+			size_t hdrlen = NLMSG_ALIGN(errmsg->msg.nlmsg_len);
+			struct nlattr *head = (void *)&errmsg->msg + hdrlen;
+			struct nlattr *tb[NLMSGERR_ATTR_MAX + 1];
+			int len = nlmsg_attrlen(nlh, 0) -
+				  ((void *)head - (void *)errmsg);
 
-			if (nla_parse(tb, NLMSGERR_ATTR_MAX, head,
-				      nlmsg_attrlen(nlh, 0), NULL) == 0) {
+			if (len > 0 &&
+			    nla_parse(tb, NLMSGERR_ATTR_MAX, head,
+				      len, NULL) == 0) {
 				if (tb[NLMSGERR_ATTR_MSG])
 					errstr = nla_strdup(tb[NLMSGERR_ATTR_MSG]);
 			}

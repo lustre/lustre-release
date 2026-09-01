@@ -2292,19 +2292,6 @@ test_112() {
 }
 run_test 112 "multiple net configurations"
 
-do_import_test() {
-	reinit_dlc || return $?
-
-	cat ${1:-"$TMP/sanity-lnet-$testnum-expected.yaml"}
-
-	do_lnetctl import ${1:-"$TMP/sanity-lnet-$testnum-expected.yaml"} ||
-		error "Import failed with rc = $?"
-
-	$LNETCTL export --backup > $TMP/sanity-lnet-$testnum-actual.yaml
-
-	compare_yaml_files || return $?
-}
-
 test_113() {
 	[[ ${NETTYPE} == tcp* ]] || skip "Need tcp NETTYPE"
 
@@ -2345,6 +2332,39 @@ test_113() {
 	cleanup_lnet
 }
 run_test 113 "Test large skb Netlink dump with many LNet nets (LU-20221)"
+
+test_115() {
+	[[ $NETTYPE =~ (tcp|o2ib) ]] || skip "Need tcp or o2ib NETTYPE"
+
+	reinit_dlc || return $?
+
+	add_net ${NETTYPE} ${INTERFACES[0]} || return $?
+
+	do_lnetctl net add --net ${NETTYPE} --if ${INTERFACES[0]} &&
+		error "Adding an existing NI should fail"
+
+	local count=$($LNETCTL net show --net ${NETTYPE} 2>/dev/null |
+		      grep -c "nid:")
+
+	(( count == 1 )) ||
+		error "Expect 1 NI on ${NETTYPE} but found $count"
+
+	cleanup_lnet
+}
+run_test 115 "Adding an existing NI should fail (LU-20675)"
+
+do_import_test() {
+	reinit_dlc || return $?
+
+	cat ${1:-"$TMP/sanity-lnet-$testnum-expected.yaml"}
+
+	do_lnetctl import ${1:-"$TMP/sanity-lnet-$testnum-expected.yaml"} ||
+		error "Import failed with rc = $?"
+
+	$LNETCTL export --backup > $TMP/sanity-lnet-$testnum-actual.yaml
+
+	compare_yaml_files || return $?
+}
 
 test_150() {
 	reinit_dlc || return $?
