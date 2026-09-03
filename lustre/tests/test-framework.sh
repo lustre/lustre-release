@@ -13875,19 +13875,28 @@ force_new_seq_ost() {
 	do_facet $mfacet $LCTL set_param \
 		osp.$mdtosc_proc.prealloc_force_new_seq=0
 
-	# wait upto lod.*.qos_maxage to precreate to happen
-	# so OST is ready for new creations
-	local delay=$(do_facet $mfacet $LCTL get_param -n lod.*$FSNAME*.qos_maxage |
-		      awk '{ print $1 + 5; exit; }')
+	# wait for precreation on the new sequence to happen, so the OST is
+	# ready for new creations again.  each iteration costs a pair of
+	# remote lctl calls on top of the sleep, so a full wait takes well
+	# more than qos_maxage seconds
+	local delay=$(do_facet $mfacet $LCTL get_param -n \
+		      lod.*$FSNAME*.qos_maxage | awk '{ print $1 + 5; exit; }')
 	local i
+
 	for ((i = 0; i < delay; i++)); do
 		local last=$(do_facet $mfacet $LCTL \
 			get_param -n osp.$mdtosc_proc.prealloc_last_id)
 		local next=$(do_facet $mfacet $LCTL \
 			get_param -n osp.$mdtosc_proc.prealloc_next_id)
+		# free objects in the current sequence is last - next + 1,
+		# so this waits for a new precreate batch with objects to
+		# spare, not just a single free object
 		(( last - next > 2 )) && break
 		sleep 1
 	done
+	(( i < delay )) ||
+		echo "$mfacet: $OST precreation not ready after $i tries," \
+			"last_id $last next_id $next"
 }
 
 force_new_seq() {
