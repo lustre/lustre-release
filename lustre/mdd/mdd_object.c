@@ -2185,19 +2185,22 @@ retry:
 		if (rc)
 			GOTO(stop, rc);
 	} else {
+		/* Declare the split first: it bumps the layout generation,
+		 * and lod_save_layout_gen_intrans() rejects a second LOV
+		 * declaration on obj once the generation changed.
+		 */
+		rc = mdd_declare_xattr_set(env, mdd, obj, buf,
+					   XATTR_NAME_LOV, LU_XATTR_SPLIT,
+					   handle);
+		if (rc)
+			GOTO(stop, rc);
+
 		/**
 		 * declare delete mirror objects in @buf_vic, will change obj's
 		 * in-memory layout
 		 */
 		rc = mdd_declare_xattr_set(env, mdd, obj, buf_vic,
 					   XATTR_NAME_LOV, LU_XATTR_PURGE,
-					   handle);
-		if (rc)
-			GOTO(stop, rc);
-
-		/* declare obj set remaining layout in @buf */
-		rc = mdd_declare_xattr_set(env, mdd, obj, buf,
-					   XATTR_NAME_LOV, LU_XATTR_SPLIT,
 					   handle);
 		if (rc)
 			GOTO(stop, rc);

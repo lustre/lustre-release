@@ -1,0 +1,35 @@
+# ---
+# summary: lfs mirror split -d deletes the mirror in place without error
+# description: >
+#   "lfs mirror split -d" first asks the MDS to delete the mirror in place,
+#   and only falls back to splitting it into a volatile file if the MDS
+#   refuses.  The MDS refused every in-place delete with -EINVAL, so lfs
+#   printed "cannot get UNLOCK lease" and the client logged a failed close,
+#   although the split itself still succeeded through the fallback.
+# keywords: [flr, mirror, split, lease]
+# duration: 5
+# requires:
+#   mds1_version: 2.17.62
+#   reason: in-place mirror delete
+# modifies: []
+# observes: []
+# ...
+
+test_44n() {
+	local tf=$DIR/$tfile
+	local errs
+
+	stack_trap "rm -f $tf"
+
+	$LFS mirror create -N -c 1 -N -c 1 -N -c 1 $tf ||
+		error "mirror create $tf failed"
+	dd if=/dev/zero of=$tf bs=1M count=2 conv=fsync status=none ||
+		error "write $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+
+	errs=$($LFS mirror split --mirror-id 1 -d $tf 2>&1) ||
+		error "split mirror 1 of $tf failed: $errs"
+	[[ -z "$errs" ]] || error "split mirror 1 of $tf printed: $errs"
+	verify_mirror_count $tf 2
+	$LFS mirror verify $tf || error "verify $tf failed"
+}
