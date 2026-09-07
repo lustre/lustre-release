@@ -470,6 +470,65 @@ static void mirror_resync(int argc, char *argv[])
 	close(fd);
 }
 
+/*
+ * Split mirror @id of FILE into VICTIM with a raw LL_LEASE_LAYOUT_SPLIT,
+ * without the checks lfs makes, so tests can see what the MDS allows.
+ * Exits with the errno of the split, 0 if it succeeded.
+ */
+static void mirror_split(int argc, char *argv[])
+{
+	struct ll_ioc_lease *ioc;
+	const char *victim = NULL;
+	unsigned int id = 0;
+	int fdv;
+	int fd;
+	int rc;
+	int c;
+
+	while ((c = getopt(argc, argv, "i:v:")) != -1) {
+		switch (c) {
+		case 'i':
+			id = strtol(optarg, NULL, 0);
+			break;
+		case 'v':
+			victim = optarg;
+			break;
+		default:
+			errx(1, "unknown option: '%s'", argv[optind - 1]);
+		}
+	}
+
+	if (argc <= optind || !id || !victim)
+		errx(1, "split: <-i id> <-v victim> FILE");
+
+	fd = open_file(argv[optind]);
+	check_id(fd, id);
+
+	fdv = open(victim, O_RDWR | O_CREAT | O_EXCL | O_LOV_DELAY_CREATE,
+		   0600);
+	syserr(fdv < 0, "create %s", victim);
+
+	rc = llapi_lease_acquire(fd, LL_LEASE_WRLCK);
+	syserr(rc < 0, "lease acquire");
+
+	ioc = calloc(1, sizeof(*ioc) + sizeof(__u32) * 2);
+	syserr(!ioc, "no memory");
+
+	ioc->lil_mode = LL_LEASE_UNLCK;
+	ioc->lil_flags = LL_LEASE_LAYOUT_SPLIT;
+	ioc->lil_count = 2;
+	ioc->lil_ids[0] = fdv;
+	ioc->lil_ids[1] = id;
+	rc = llapi_lease_set(fd, ioc);
+	if (rc == 0)
+		rc = -EBUSY;
+
+	free(ioc);
+	close(fdv);
+	close(fd);
+	exit(rc < 0 ? -rc : 0);
+}
+
 static void usage_wrapper(int argc, char *argv[])
 {
 	usage();
@@ -485,6 +544,7 @@ const struct subcommand {
 	{ "data_version", mirror_ost_lv, "ost layout version: <-i id> FILE" },
 	{ "resync", mirror_resync,
 	  "resync mirrors: [-e error] [-d delay] FILE" },
+	{ "split", mirror_split, "split mirror: <-i id> <-v victim> FILE" },
 	{ "help", usage_wrapper, "print helper message" },
 };
 

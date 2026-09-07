@@ -1919,6 +1919,8 @@ static bool mdd_ec_pair_linked(const struct lov_comp_md_v1 *comp_v1,
  * buffer we allocated in this function [out]
  * @buf_vic: store the extracted layout, caller free the buffer we allocated in
  * this function [out]
+ * @has_victim: the extracted layout is handed to a victim file rather than
+ * being destroyed
  *
  * A data mirror joined to an EC parity mirror is extracted together with it,
  * so @buf_vic can hold two mirrors.  Splitting a parity mirror directly never
@@ -1929,12 +1931,14 @@ static bool mdd_ec_pair_linked(const struct lov_comp_md_v1 *comp_v1,
  *
  * Return:
  * * %0 on success
- * * %-EINVAL if the split would leave no mirror, or no data mirror, behind
+ * * %-EINVAL if the split would leave no mirror, or no data mirror, behind,
+ * or would move a parity mirror on its own into a victim file
  * * %-ENOMEM if a layout buffer could not be allocated
  */
 static int mdd_split_ea(struct mdd_object *obj,
 			struct lov_comp_md_v1 *comp_v1, __u16 mirror_id,
-			struct lu_buf *buf, struct lu_buf *buf_vic)
+			struct lu_buf *buf, struct lu_buf *buf_vic,
+			bool has_victim)
 {
 	struct lov_comp_md_v1 *comp_rem;
 	struct lov_comp_md_v1 *comp_vic;
@@ -2027,6 +2031,20 @@ static int mdd_split_ea(struct mdd_object *obj,
 	if (!data_remains) {
 		rc = -EINVAL;
 		CERROR("%s: cannot split the only data mirror %u of "DFID": rc = %d\n",
+		       mdd_obj_dev_name(obj), mirror_id,
+		       PFID(mdd_object_fid(obj)), rc);
+		return rc;
+	}
+
+	/* A file holding only a parity mirror cannot be read, so refuse to
+	 * hand one to a victim file even if the client did not.  Destroying
+	 * it is still allowed, except from a client old enough to route
+	 * 'lfs mirror delete' through a volatile victim.
+	 */
+	if (has_victim && target_is_parity) {
+		rc = -EINVAL;
+		CDEBUG(D_LAYOUT,
+		       "%s: cannot split parity mirror %u of "DFID" into a file of its own: rc = %d\n",
 		       mdd_obj_dev_name(obj), mirror_id,
 		       PFID(mdd_object_fid(obj)), rc);
 		return rc;
@@ -2198,7 +2216,8 @@ retry:
 	 */
 	memset(buf, 0, sizeof(*buf));
 	memset(buf_vic, 0, sizeof(*buf_vic));
-	rc = mdd_split_ea(obj, lcm, mrd->mrd_mirror_id, buf, buf_vic);
+	rc = mdd_split_ea(obj, lcm, mrd->mrd_mirror_id, buf, buf_vic,
+			  vic != NULL);
 	if (rc < 0)
 		GOTO(stop, rc);
 	/**

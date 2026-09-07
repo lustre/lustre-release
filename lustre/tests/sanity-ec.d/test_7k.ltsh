@@ -1,0 +1,45 @@
+# ---
+# summary: the MDS refuses to split a parity mirror into a file of its own
+# description: >
+#   A file holding only an EC parity mirror cannot be read.  lfs refuses to
+#   split a parity mirror into a victim file (test_7b), but the MDS also
+#   has to refuse it for callers that send the layout split directly.
+#   Deleting the parity mirror in place is still allowed.
+# keywords: [ec, flr, mirror, split]
+# duration: 5
+# requires:
+#   mds1_version: 2.17.62
+#   reason: MDS refuses a parity split to a victim
+# modifies: []
+# observes: []
+# ...
+
+test_7k() {
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local victim=$DIR/$tfile.victim
+	local rc
+
+	stack_trap "rm -f $tf $victim"
+
+	$LFS setstripe -E -1 -c $EC_DSTRIPE $EC_ARG $tf ||
+		error "setstripe $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=2 conv=fsync status=none ||
+		error "write $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	identify_ec_mirrors $tf
+	[[ -n $ec_data_id && -n $ec_parity_id ]] ||
+		error "failed to identify data/parity mirrors"
+
+	# bypass the lfs check to send the split to the MDS directly
+	mirror_io split -i $ec_parity_id -v $victim $tf
+	rc=$?
+	(( rc == 22 )) || error "split of parity mirror to victim: rc=$rc != 22"
+	verify_mirror_count $tf 2
+	$LFS mirror verify $tf || error "verify $tf failed"
+
+	$LFS mirror split --mirror-id $ec_parity_id -d $tf ||
+		error "delete of parity mirror $ec_parity_id failed"
+	verify_mirror_count $tf 1
+}

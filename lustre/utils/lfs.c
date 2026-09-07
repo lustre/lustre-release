@@ -3972,8 +3972,13 @@ again:
 	data->lil_ids[1] = mirror_id;
 	rc = llapi_lease_set(fd, data);
 	if (rc <= 0) {
-		if ((rc == -EINVAL || rc == -EBUSY) && purge) {
-			/* could be old MDS which prohibit fd==fdv */
+		/* Could be an old MDS which prohibits fd==fdv.  Never retry a
+		 * parity mirror that way: an MDS that knows what a parity
+		 * mirror is supports fd==fdv, and the volatile victim the
+		 * retry builds is a file of its own, which the MDS refuses.
+		 */
+		if ((rc == -EINVAL || rc == -EBUSY) && purge &&
+		    llapi_layout_is_parity_mirror(layout, mirror_id) <= 0) {
 			purge = false;
 			free(data);
 			goto again;
