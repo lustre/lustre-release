@@ -5476,6 +5476,45 @@ static int pcc_hsm_remove(struct inode *inode)
 	RETURN(rc);
 }
 
+/**
+ * pcc_detach_lapsed_attach() - attach a lapsed PCC copy for its detach
+ * @inode: Lustre inode that has no PCC inode with a valid layout attached
+ *
+ * An earlier detach that kept the cache leaves a valid copy on the backend
+ * with nothing attached here.  Pick it up rather than report a detach that
+ * removed nothing, instead of relying on the caller having opened the file
+ * for pcc_file_open() to do it.  This is the same PIT_OPEN attach, so no
+ * layout is refreshed: a lapse that cancelled the layout leaves
+ * CL_LAYOUT_GEN_NONE and is still not recovered.
+ *
+ * PCC of an encrypted file needs the key, as at open.
+ *
+ * Called with the PCC inode lock held.
+ *
+ * Return: the attached PCC inode with a valid layout, or NULL.
+ */
+static struct pcc_inode *pcc_detach_lapsed_attach(struct inode *inode)
+{
+	struct pcc_inode *pcci;
+	bool cached = false;
+
+	if (IS_ENCRYPTED(inode) && !llcrypt_has_encryption_key(inode))
+		return NULL;
+
+	if (!pcc_may_auto_attach(inode, PIT_OPEN))
+		return NULL;
+
+	(void) pcc_try_auto_attach(inode, &cached, PIT_OPEN);
+	if (!cached)
+		return NULL;
+
+	pcci = ll_i2pcci(inode);
+	if (!pcci || !pcc_inode_has_layout(pcci))
+		return NULL;
+
+	return pcci;
+}
+
 int pcc_ioctl_detach(struct inode *inode, __u32 *flags)
 {
 	struct pcc_super *super = ll_i2pccs(inode);
@@ -5506,6 +5545,8 @@ again:
 	}
 
 	if (!pcci || !pcc_inode_has_layout(pcci))
+		pcci = pcc_detach_lapsed_attach(inode);
+	if (!pcci)
 		GOTO(out_unlock, rc = 0);
 
 	if (pcc_inode_detach_wait(inode, pcci))
