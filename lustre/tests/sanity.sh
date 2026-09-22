@@ -5531,6 +5531,7 @@ sub_33h() {
 
 	test_mkdir -c $MDSCOUNT -H $hash_type $DIR/$tdir ||
 		error "lfs mkdir -H $hash_type $tdir failed"
+	stack_trap "rm -rf $DIR/$tdir"
 	touch $DIR/$tdir/$tfile || error "touch $tfile failed"
 
 	local index=$($LFS getstripe -m $DIR/$tdir/$tfile)
@@ -5672,7 +5673,9 @@ test_33i()
 	local FNAME=$(str_repeat 'f' 250)
 
 	test_mkdir -i 0 -c $MDSCOUNT $DIR/$tdir || error "mkdir $tdir failed"
+	stack_trap "rm -rf $DIR/$tdir"
 	createmany -o $DIR/$tdir/$FNAME 1000 || error "createmany failed"
+	stack_trap "unlinkmany $DIR/$tdir/$FNAME 1000"
 
 	local count
 	local total
@@ -6229,7 +6232,7 @@ test_39j() {
 	start_full_debug_logging
 	touch $DIR1/$tfile
 	sleep 1
-	stack_trap "rm -f $DIR1/$tfile"
+	stack_trap "rm -f $DIR1/$tfile $DIR1/$tfile-1"
 
 	#define OBD_FAIL_OSC_DELAY_SETTIME	 0x412
 	lctl set_param fail_loc=0x80000412
@@ -11084,9 +11087,11 @@ test_56Aa() { # was test_56aa, LU-5937
 	local dir=$DIR/$tdir
 
 	mkdir $dir
+	stack_trap "rm -rf $dir"
 	$LFS setdirstripe -c$MDSCOUNT $dir/striped_dir
 
 	createmany -o $dir/striped_dir/${tfile}- 1024
+	stack_trap "unlinkmany $dir/striped_dir/${tfile}- 1024"
 	local dirs=$($LFS find --size +7k $dir/)
 
 	[ -n "$dirs" ] || error "lfs find --size wrong under striped dir"
@@ -17914,6 +17919,8 @@ test_119k()
 			llite.*.hybrid_io_write_threshold_bytes | head -n1)
 	local rthresh=$($LCTL get_param -n \
 			llite.*.hybrid_io_read_threshold_bytes | head -n1)
+
+	stack_trap "rm -f $DIR/$tfile"
 
 	# Enable hybrid IO
 	local hybrid=$($LCTL get_param -n llite.*.hybrid_io)
@@ -25429,6 +25436,7 @@ test_160w() {
 	local logs
 
 	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	stack_trap "rm -rf $DIR/$tdir"
 
 	# Register two users with different masks
 	changelog_register --user $u1 -m creat+unlnk ||
@@ -25499,7 +25507,6 @@ test_160w() {
 	(( $count == 0 )) ||
 		error "$u1 should see 0 RMDIR record, but got $count"
 
-	rm -rf $DIR/$tdir
 	changelog_deregister $u1 || error "cannot deregister $u1"
 	changelog_deregister $u2 || error "cannot deregister $u2"
 }
@@ -25509,11 +25516,15 @@ test_160x() {
 	(( $MDS1_VERSION >= $(version_code 2.17.54) )) ||
 		skip "Need MGS version at least 2.17.54"
 
+	test_mkdir -i0 -c1 $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+
 	changelog_chmask "ALL"
 	changelog_register || error "changelog_register failed"
 	changelog_register || error "changelog_register failed"
 	changelog_register || error "changelog_register failed"
-	createmany -o $DIR/f- 1000 || error "can't create"
+	createmany -o $DIR/$tdir/f- 1000 || error "can't create"
+	stack_trap "unlinkmany $DIR/$tdir/f- 1000"
 	before=$(changelog_users $SINGLEMDS|grep ^cl|wc -l)
 	__changelog_clear $SINGLEMDS cl1 200
 	__changelog_clear $SINGLEMDS cl1 100
@@ -26096,6 +26107,8 @@ test_165b() {
 	(( $OST1_VERSION >= $(version_code 2.13.54) )) ||
 		skip "OFD access log unsupported"
 
+	stack_trap "rm -f $trace $file"
+
 	setup_165
 	do_facet ost1 ofd_access_log_reader --debug=- --trace=- > "${trace}" &
 	local pid=$!
@@ -26253,6 +26266,7 @@ test_165d() {
 	(( $OST1_VERSION >= $(version_code 2.13.54) )) ||
 		skip "OFD access log unsupported"
 
+	stack_trap "rm -rf $DIR/$tdir"
 	test_mkdir "${DIR}/${tdir}"
 
 	setup_165
@@ -39135,6 +39149,7 @@ test_430b() {
 	local offset
 	local file=$DIR/$tdir/$tfile
 
+	stack_trap "rm -f $file"
 	mkdir -p $DIR/$tdir
 	# Empty layout lseek should fail
 	$MCREATE $file
@@ -40549,6 +40564,8 @@ verify_som_sync_utility() {
 			error "User $cl_user not found in changelog_users"
 	fi
 
+	stack_trap "rm -rf $DIR/$tdir $DIR/$tfile"
+
 	rm -rf $DIR/$tdir || error "rm $tdir failed"
 	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
 	touch $DIR/$tdir/trunc || error "touch $tdir/trunc failed"
@@ -40595,7 +40612,6 @@ verify_som_sync_utility() {
 	check_lsom_data $DIR/$tdir/single_dd "(1)"
 	check_lsom_data $DIR/$tfile "(2)"
 
-	rm -rf $DIR/$tdir
 	# Deregistration step
 	! $use_llsom_sync || changelog_deregister ||
 		error "changelog_deregister failed"
@@ -41261,6 +41277,7 @@ run_test 833 "Mixed buffered/direct read and write should not return -EIO"
 
 test_834() {
 	local file=$DIR/$tfile
+	stack_trap "rm -f $DIR/$tfile"
 
 	dd if=/dev/zero of=$file bs=1M count=100 ||
 		error "failed to write $file"
@@ -41402,6 +41419,7 @@ test_853() {
 	local file=$DIR/$tfile
 	local size=$((PAGE_SIZE * 2))
 
+	stack_trap "rm -f $file"
 	dd if=/dev/zero of=$file bs=1M count=100 ||
 		error "failed to write $file"
 	cancel_lru_locks $OSC
