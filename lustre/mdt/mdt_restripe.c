@@ -242,6 +242,23 @@ int mdt_restripe_internal(struct mdt_thread_info *info,
 	RETURN(rc);
 }
 
+/*
+ * Number of MDTs LOD knows about (including the local one), i.e. how many
+ * stripes it can allocate for a directory split.  LOD answers KEY_TGT_COUNT
+ * with it, and MDD forwards that query here.
+ *
+ * Return: 0 on success, negative errno if LOD cannot answer.
+ */
+static int mdt_lod_mdt_count_get(struct mdt_thread_info *info, u32 *count)
+{
+	struct mdt_device *mdt = info->mti_mdt;
+	u32 vallen = sizeof(*count);
+
+	return obd_get_info(info->mti_env, mdt->mdt_child_exp,
+			    sizeof(KEY_TGT_COUNT), KEY_TGT_COUNT,
+			    &vallen, count);
+}
+
 static int mdt_auto_split(struct mdt_thread_info *info)
 {
 	const struct lu_env *env = info->mti_env;
@@ -259,6 +276,7 @@ static int mdt_auto_split(struct mdt_thread_info *info)
 	struct mdt_lock_handle *lhc;
 	u32 lmv_stripe_count = 0;
 	u32 lum_stripe_count = 0;
+	u32 lod_mdt_count = 0;
 	int rc;
 
 	ENTRY;
@@ -341,6 +359,26 @@ static int mdt_auto_split(struct mdt_thread_info *info)
 	if (lmv_stripe_count >= lum_stripe_count)
 		GOTO(restriping_clear, rc = -EALREADY);
 
+	/*
+	 * LOD allocates the new stripes, and can only use the MDTs it knows
+	 * about, which can be fewer than the MDTs connected to this one for a
+	 * while when an MDT is added: the new MDT's OSP connects before LOD
+	 * processes the config record that adds it.  LOD answers
+	 * KEY_TGT_COUNT with the number of MDTs it has, so ask before taking
+	 * any lock and split as far as LOD can right away, instead of failing
+	 * with -E2BIG under the parent PW and stripe EX locks and trying the
+	 * same thing again on the next getattr.
+	 */
+	if (mdt_lod_mdt_count_get(info, &lod_mdt_count) == 0 &&
+	    lum_stripe_count > lod_mdt_count)
+		lum_stripe_count = lod_mdt_count;
+
+	/* a plain directory counts as one stripe here, as it does in
+	 * mdt_getattr_internal(), so it cannot grow when LOD has one MDT
+	 */
+	if (max(lmv_stripe_count, 1U) >= lum_stripe_count)
+		GOTO(restriping_clear, rc = -EALREADY);
+
 	/* get dir name and parent FID */
 	rc = mdt_attr_get_pfid_name(info, child, fid, lname);
 	if (rc)
@@ -352,9 +390,10 @@ static int mdt_auto_split(struct mdt_thread_info *info)
 	memcpy(info->mti_filename, lname->ln_name, lname->ln_namelen);
 	info->mti_filename[lname->ln_namelen] = '\0';
 	lname->ln_name = info->mti_filename;
-	CDEBUG(D_INFO, "split "DFID"/"DNAME" to count %u (MDT count %d)\n",
+	CDEBUG(D_INFO,
+	       "split "DFID"/"DNAME" to count %u (MDT count %d, LOD MDT count %u)\n",
 	       PFID(fid), encode_fn_luname(lname), lum_stripe_count,
-	       atomic_read(&mdt->mdt_mds_mds_conns) + 1);
+	       atomic_read(&mdt->mdt_mds_mds_conns) + 1, lod_mdt_count);
 
 	parent = mdt_object_find(env, mdt, fid);
 	if (IS_ERR(parent))

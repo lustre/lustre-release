@@ -2421,16 +2421,18 @@ static struct lu_device_type lod_device_type = {
  * @exp: export of the caller
  * @keylen: len of the key
  * @key: the key
- * @vallen: not used
- * @val: not used
+ * @vallen: size of the buffer in @val; for KEY_TGT_COUNT it must be at least
+ *          sizeof(unsigned int)
+ * @val: for KEY_TGT_COUNT, the number of MDTs LOD knows about is stored here
  *
- * Currently, there is only one supported key: KEY_OSP_CONNECTED , to provide
- * the caller binary status whether LOD has seen connection to any OST target.
- * It will also check if the MDT update log context being initialized (if
- * needed).
+ * Supported keys are KEY_OSP_CONNECTED, to provide the caller binary status
+ * whether LOD has seen connection to any OST target (it will also check if the
+ * MDT update log context being initialized, if needed), and KEY_TGT_COUNT, to
+ * provide the number of MDTs LOD knows about, which is the number of stripes
+ * it can allocate for a directory split.
  *
  * Return:
- * * %0 if a connection was seen
+ * * %0 if a connection was seen, or the target count was asked for
  * * %-EAGAIN if LOD isn't running yet or no connection has been seen yet
  * * %-EINVAL if not supported key is requested
  **/
@@ -2438,6 +2440,24 @@ static int lod_obd_get_info(const struct lu_env *env, struct obd_export *exp,
 			    u32 keylen, void *key, u32 *vallen, void *val)
 {
 	int rc = -EINVAL;
+
+	if (KEY_IS(KEY_TGT_COUNT)) {
+		struct obd_device *obd = exp->exp_obd;
+		struct lod_device *lod = lu2lod_dev(obd->obd_lu_dev);
+		unsigned int tgt_count;
+
+		if (IS_ERR_OR_NULL(lod) || !vallen ||
+		    *vallen < sizeof(tgt_count))
+			RETURN(-EINVAL);
+
+		/* LOD is the MD-side device on a server, so it answers with
+		 * the number of MDTs it knows about, including the local one
+		 */
+		tgt_count = lod->lod_remote_mdt_count + 1;
+		memcpy(val, &tgt_count, sizeof(tgt_count));
+
+		RETURN(0);
+	}
 
 	if (KEY_IS(KEY_OSP_CONNECTED)) {
 		struct obd_device *obd = exp->exp_obd;

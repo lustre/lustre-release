@@ -363,8 +363,6 @@ struct mdt_object {
 				mot_cache_attr:1,   /* enable remote object
 						     * attribute cache */
 				mot_restriping:1,   /* dir restriping */
-				/* dir auto-split disabled */
-				mot_auto_split_disabled:1,
 				mot_lsom_inited:1, /* lsom was inited */
 				mot_discard_done:1; /* discard lock was sent */
 	int			mot_write_count;
