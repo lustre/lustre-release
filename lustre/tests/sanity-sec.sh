@@ -4046,6 +4046,73 @@ test_27f() {
 }
 run_test 27f "test nodemap_fileset_modify"
 
+mgs_many_credits() {
+	do_facet mgs "$LCTL get_param -n osd-ldiskfs.*.stats" |
+		awk '/^many_credits/ { sum += $2 } END { print sum + 0 }'
+}
+
+test_27g() {
+	local nm="c27g"
+	local fileset
+	local expected
+	local actual
+	local excess
+	local before
+	local after
+	local fset
+	local type
+
+	(( MGS_VERSION >= $(version_code 2.17.61) )) ||
+		skip "Need MGS >= 2.17.61 for chunked nodemap IAM batches"
+	[[ $(facet_fstype mgs) == ldiskfs ]] || skip "ldiskfs only test"
+
+	# 3600 characters, i.e. 129 records in the nodemap IAM.
+	fileset="\$(printf '/dir%03d_0123456789' \$(seq 200))"
+
+	before=$(mgs_many_credits)
+
+	do_facet mgs $LCTL nodemap_add $nm || error "cannot add nodemap $nm"
+	stack_trap "do_facet mgs $LCTL nodemap_del $nm 2>/dev/null || true" EXIT
+
+	do_facet mgs $LCTL nodemap_fileset_add --name $nm \
+		--fileset "$fileset" || error "cannot add prim fileset"
+	do_facet mgs $LCTL nodemap_fileset_add --alt --name $nm \
+		--fileset "${fileset}_alt" || error "cannot add alt fileset"
+	do_facet mgs $LCTL nodemap_fileset_del --name $nm \
+		--fileset "${fileset}_alt" || error "cannot del alt fileset"
+	do_facet mgs $LCTL nodemap_fileset_del --name $nm \
+		--fileset "$fileset" || error "cannot del prim fileset"
+
+	do_facet mgs $LCTL nodemap_fileset_add --name $nm \
+		--fileset "$fileset" || error "cannot re-add prim fileset"
+	do_facet mgs $LCTL nodemap_fileset_add --alt --name $nm \
+		--fileset "${fileset}_alt" || error "cannot re-add alt fileset"
+
+	after=$(mgs_many_credits)
+	excess=$((after - before))
+
+	stack_trap nodemap_exercise_fileset_cleanup
+	restart_mgs
+	for type in primary alternate; do
+		fset=$fileset
+		[[ $type == alternate ]] && fset="${fileset}_alt"
+		# compare checksums to avoid passing long filesets over ssh
+		expected=$(do_facet mgs "echo $fset | md5sum")
+		actual=$(do_facet mgs "$LCTL get_param -n nodemap.$nm.fileset |
+			 sed -n 's/^ { $type: *\([^ ,]*\).*/\1/p' | md5sum")
+		[[ "$actual" == "$expected" ]] ||
+			error "$type fileset not loaded intact from IAM"
+	done
+
+	before=$(mgs_many_credits)
+	do_facet mgs $LCTL nodemap_del $nm || error "cannot del nodemap $nm"
+	after=$(mgs_many_credits)
+	excess=$((excess + after - before))
+	(( excess == 0 )) ||
+		error "$excess transactions exceeded journal size"
+}
+run_test 27g "nodemap IAM fileset updates fit in journal transactions"
+
 test_28() {
 	if ! $SHARED_KEY; then
 		skip "need shared key feature for this test" && return

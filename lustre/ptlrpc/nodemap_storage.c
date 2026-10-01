@@ -359,20 +359,23 @@ out:
 	return nm_obj;
 }
 
+/* limit number of records per transaction to avoid journal credits overflow */
+#define NODEMAP_IDX_INSERT_PER_TRANS	16
+#define NODEMAP_IDX_DELETE_PER_TRANS	64
+
 /**
- * nodemap_idx_insert_batch() - Batch inserts a number of keys and records into
- * the nodemap IAM.
+ * nodemap_idx_insert_trans() - Inserts a number of keys and records into the
+ * nodemap IAM, in a single transaction.
  * @env: execution environment
  * @idx: index object to insert into
  * @nks: array of keys to insert
  * @nrs: array of records to insert
  * @count: number of keys and records to insert
- * @inserted_out: pointer to the number of records inserted. Maybe set to NULL
- * if not needed.
+ * @inserted_out: pointer to the number of records inserted
  *
  * Returns %negative errno if the insertion fails
  */
-static int nodemap_idx_insert_batch(const struct lu_env *env,
+static int nodemap_idx_insert_trans(const struct lu_env *env,
 				    struct dt_object *idx,
 				    const struct nodemap_key *nks,
 				    const union nodemap_rec *nrs, int count,
@@ -384,6 +387,9 @@ static int nodemap_idx_insert_batch(const struct lu_env *env,
 	int rc, i;
 
 	BUILD_BUG_ON(sizeof(union nodemap_rec) != 32);
+
+	if (IS_ERR(dev))
+		RETURN(PTR_ERR(dev));
 
 	th = dt_trans_create(env, dev);
 	if (IS_ERR(th))
@@ -418,6 +424,48 @@ static int nodemap_idx_insert_batch(const struct lu_env *env,
 	dt_write_unlock(env, idx);
 out:
 	dt_trans_stop(env, dev, th);
+
+	*inserted_out = inserted;
+
+	return rc;
+}
+
+/**
+ * nodemap_idx_insert_batch() - Batch inserts a number of keys and records into
+ * the nodemap IAM.
+ * @env: execution environment
+ * @idx: index object to insert into
+ * @nks: array of keys to insert
+ * @nrs: array of records to insert
+ * @count: number of keys and records to insert
+ * @inserted_out: pointer to the number of records inserted. May be set to NULL
+ * if not needed.
+ *
+ * The records are inserted in order, in transactions of at most
+ * NODEMAP_IDX_INSERT_PER_TRANS records, so the batch is not atomic.
+ *
+ * Returns %negative errno if the insertion fails
+ */
+static int nodemap_idx_insert_batch(const struct lu_env *env,
+				    struct dt_object *idx,
+				    const struct nodemap_key *nks,
+				    const union nodemap_rec *nrs, int count,
+				    int *inserted_out)
+{
+	int inserted = 0;
+	int rc = 0;
+	int i;
+
+	for (i = 0; i < count; i += NODEMAP_IDX_INSERT_PER_TRANS) {
+		int chunk = min(count - i, NODEMAP_IDX_INSERT_PER_TRANS);
+		int done = 0;
+
+		rc = nodemap_idx_insert_trans(env, idx, &nks[i], &nrs[i], chunk,
+					      &done);
+		inserted += done;
+		if (rc != 0)
+			break;
+	}
 
 	if (inserted_out != NULL)
 		*inserted_out = inserted;
@@ -484,21 +532,20 @@ out:
 }
 
 /**
- * nodemap_idx_delete_batch() - Batch deletes a number of keys and records from
- * the nodemap IAM.
+ * nodemap_idx_delete_trans() - Deletes a number of keys and records from the
+ * nodemap IAM, in a single transaction.
  * @env: execution environment
  * @idx: index object to delete
  * @nks: array of keys to delete
  * @count: number of keys to delete
- * @deleted_out: pointer to the number of records deleted. May be set to NULL if
- * not needed.
+ * @deleted_out: pointer to the number of records deleted
  *
  * Return:
  * * %0 on success
- * * %negative errno if the insertion fails.
- * * %-ENOENT if the key does not exist is ignored.
+ * * %negative errno if the deletion fails.
+ * * %-ENOENT if the last key does not exist.
  */
-static int nodemap_idx_delete_batch(const struct lu_env *env,
+static int nodemap_idx_delete_trans(const struct lu_env *env,
 				    struct dt_object *idx,
 				    const struct nodemap_key *nks, int count,
 				    int *deleted_out)
@@ -507,6 +554,9 @@ static int nodemap_idx_delete_batch(const struct lu_env *env,
 	struct dt_device *dev = lu2dt_dev(idx->do_lu.lo_dev);
 	int deleted = 0;
 	int rc, i;
+
+	if (IS_ERR(dev))
+		RETURN(PTR_ERR(dev));
 
 	th = dt_trans_create(env, dev);
 	if (IS_ERR(th))
@@ -543,6 +593,48 @@ static int nodemap_idx_delete_batch(const struct lu_env *env,
 	dt_write_unlock(env, idx);
 out:
 	dt_trans_stop(env, dev, th);
+
+	*deleted_out = deleted;
+
+	return rc;
+}
+
+/**
+ * nodemap_idx_delete_batch() - Batch deletes a number of keys and records from
+ * the nodemap IAM.
+ * @env: execution environment
+ * @idx: index object to delete
+ * @nks: array of keys to delete
+ * @count: number of keys to delete
+ * @deleted_out: pointer to the number of records deleted. May be set to NULL if
+ * not needed.
+ *
+ * The records are deleted in order, in transactions of at most
+ * NODEMAP_IDX_DELETE_PER_TRANS records, so the batch is not atomic.
+ *
+ * Return:
+ * * %0 on success
+ * * %negative errno if the deletion fails.
+ * * %-ENOENT if the last key does not exist.
+ */
+static int nodemap_idx_delete_batch(const struct lu_env *env,
+				    struct dt_object *idx,
+				    const struct nodemap_key *nks, int count,
+				    int *deleted_out)
+{
+	int deleted = 0;
+	int rc = 0;
+	int i;
+
+	for (i = 0; i < count; i += NODEMAP_IDX_DELETE_PER_TRANS) {
+		int chunk = min(count - i, NODEMAP_IDX_DELETE_PER_TRANS);
+		int done = 0;
+
+		rc = nodemap_idx_delete_trans(env, idx, &nks[i], chunk, &done);
+		deleted += done;
+		if (rc != 0 && rc != -ENOENT)
+			break;
+	}
 
 	if (deleted_out != NULL)
 		*deleted_out = deleted;
