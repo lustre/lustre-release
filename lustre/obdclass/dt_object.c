@@ -193,14 +193,19 @@ int dt_try_as_dir(const struct lu_env *env, struct dt_object *obj, bool check)
 
 		if (unlikely(!S_ISDIR(lu_object_attr(&obj->do_lu))))
 			return 0;
-
-		if (obj->do_index_ops)
-			return 1;
 	}
 
-	obj->do_ops->do_index_try(env, obj, &dt_directory_features);
+	if (!check || !obj->do_index_ops)
+		obj->do_ops->do_index_try(env, obj, &dt_directory_features);
 
-	return obj->do_index_ops != NULL;
+	if (!obj->do_index_ops)
+		return 0;
+
+	/* order later loads: layer below's ops, striping;
+	 * pairs with lod_index_try()'s smp_wmb()
+	 */
+	smp_rmb();
+	return 1;
 }
 EXPORT_SYMBOL(dt_try_as_dir);
 

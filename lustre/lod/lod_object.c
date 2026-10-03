@@ -1016,8 +1016,10 @@ static int lod_index_try(const struct lu_env *env, struct dt_object *dt,
 			if (rc != 0)
 				RETURN(rc);
 		}
+		smp_wmb();	/* pairs with dt_try_as_dir() */
 		dt->do_index_ops = &lod_striped_index_ops;
 	} else {
+		smp_wmb();	/* as above */
 		dt->do_index_ops = &lod_index_ops;
 	}
 
