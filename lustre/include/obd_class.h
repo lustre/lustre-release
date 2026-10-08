@@ -828,26 +828,6 @@ static inline int obd_add_conn(struct obd_import *imp, struct obd_uuid *uuid,
 	RETURN(rc);
 }
 
-static inline int obd_del_conn(struct obd_import *imp, struct obd_uuid *uuid)
-{
-	struct obd_device *obd = imp->imp_obd;
-	int rc;
-
-	ENTRY;
-
-	rc = obd_check_dev(obd);
-	if (rc)
-		RETURN(rc);
-
-	if (!obd->obd_type || !obd->obd_type->typ_dt_ops->o_del_conn) {
-		CERROR("%s: no %s operation\n", obd->obd_name, __func__);
-		RETURN(-EOPNOTSUPP);
-	}
-
-	rc = obd->obd_type->typ_dt_ops->o_del_conn(imp, uuid);
-	RETURN(rc);
-}
-
 static inline struct obd_uuid *obd_get_uuid(struct obd_export *exp)
 {
 	struct obd_uuid *uuid;

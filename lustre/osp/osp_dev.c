@@ -1907,7 +1907,6 @@ static struct lu_device_type osp_device_type = {
 static const struct obd_ops osp_obd_device_ops = {
 	.o_owner	= THIS_MODULE,
 	.o_add_conn	= client_import_add_conn,
-	.o_del_conn	= client_import_del_conn,
 	.o_reconnect	= osp_reconnect,
 	.o_connect	= osp_obd_connect,
 	.o_disconnect	= osp_obd_disconnect,

@@ -3161,7 +3161,6 @@ static int mdc_init_ea_size(struct obd_export *exp, __u32 easize,
 static const struct obd_ops mdc_obd_ops = {
 	.o_owner	    = THIS_MODULE,
 	.o_add_conn	    = client_import_add_conn,
-	.o_del_conn	    = client_import_del_conn,
 	.o_connect	    = client_connect_import,
 	.o_reconnect	    = osc_reconnect,
 	.o_disconnect	    = osc_disconnect,

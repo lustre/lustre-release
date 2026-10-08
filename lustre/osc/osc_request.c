@@ -4438,7 +4438,6 @@ EXPORT_SYMBOL(osc_cleanup_common);
 static const struct obd_ops osc_obd_ops = {
 	.o_owner                = THIS_MODULE,
 	.o_add_conn             = client_import_add_conn,
-	.o_del_conn             = client_import_del_conn,
 	.o_connect              = client_connect_import,
 	.o_reconnect            = osc_reconnect,
 	.o_disconnect           = osc_disconnect,

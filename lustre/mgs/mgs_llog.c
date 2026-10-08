@@ -2815,7 +2815,6 @@ static int mgs_copy_mdt_llog_handler(const struct lu_env *env,
 	case LCFG_ATTACH:
 	case LCFG_DETACH:
 	case LCFG_ADD_CONN:
-	case LCFG_DEL_CONN:
 	case LCFG_SETUP:
 	case LCFG_CLEANUP:
 	case LCFG_ADD_MDC:
@@ -3071,7 +3070,6 @@ static int mgs_steal_client_llog_handler(const struct lu_env *env,
 		fallthrough;
 	case LCFG_DETACH:
 	case LCFG_ADD_CONN:
-	case LCFG_DEL_CONN:
 	case LCFG_SETUP:
 	case LCFG_CLEANUP:
 		s[0] = msd->msd_ospname;

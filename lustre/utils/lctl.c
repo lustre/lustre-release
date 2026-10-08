@@ -828,10 +828,6 @@ command_t cmdlist[] = {
 	 "usage: add_peer <nid> <host> <port>"},
 	{"del_peer", jt_ptl_del_peer, 0, "remove an peer entry\n"
 	 "usage: del_peer [<nid>] [<ipaddr|pid>]"},
-	{"add_conn ", jt_lcfg_add_conn, 0,
-	 "usage: add_conn <conn_uuid> [priority]\n"},
-	{"del_conn ", jt_lcfg_del_conn, 0,
-	 "usage: del_conn <conn_uuid>"},
 	{"disconnect", jt_ptl_disconnect, 0, "disconnect from a remote NID\n"
 	 "usage: disconnect [<nid>]"},
 	{"push", jt_ptl_push_connection, 0, "flush connection to a remote NID\n"

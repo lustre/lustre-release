@@ -2179,7 +2179,6 @@ static struct lu_device_type mgc_device_type = {
 static const struct obd_ops mgc_obd_ops = {
 	.o_owner        = THIS_MODULE,
 	.o_add_conn     = client_import_add_conn,
-	.o_del_conn     = client_import_del_conn,
 	.o_connect      = client_connect_import,
 	.o_disconnect   = client_disconnect_export,
 	.o_set_info_async = mgc_set_info_async,

@@ -67,7 +67,7 @@ enum lcfg_command_type {
 	LCFG_ADD_CONN		  = 0x00cf00b, /**< add a failover niduuid to
 						 *  an obd
 						 */
-	LCFG_DEL_CONN		  = 0x00cf00c, /**< remove a failover niduuid */
+	LCFG_DEL_CONN		  = 0x00cf00c, /**< unused */
 	LCFG_LOV_ADD_OBD	  = 0x00cf00d, /**< add an osc to a lov */
 	LCFG_LOV_DEL_OBD	  = 0x00cf00e, /**< remove an osc from a lov */
 	LCFG_PARAM		  = 0x00cf00f, /**< set a proc parameter */
