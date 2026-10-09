@@ -505,6 +505,32 @@ AS_IF([test $ENABLEO2IB != "no"], [
 	]) # LN_O2IB_RDMA_CONNECT_LOCKED
 
 	#
+	# LN_O2IB_IB_CLIENT_ADD_INT
+	#
+	# ib_client add() returns int since Linux 5.8,
+	# commit 11a0ae4c4bff9b2a471b54dbe910fc0f60e58e62
+	AC_DEFUN([LN_SRC_O2IB_IB_CLIENT_ADD_INT], [
+		LB2_OFED_TEST_SRC([ib_client_add_int], [
+			#include <rdma/ib_verbs.h>
+
+			static int add(struct ib_device *dev)
+			{
+				return 0;
+			}
+		],[
+			struct ib_client client = { .add = add };
+
+			(void)client;
+		],[-Werror],[$EXTRA_OFED_CONFIG $EXTRA_OFED_INCLUDE])
+	])
+	AC_DEFUN([LN_O2IB_IB_CLIENT_ADD_INT], [
+		LB2_OFED_TEST_RESULTS(
+			['ib_client' add() returns int],
+			[ib_client_add_int],
+			[HAVE_OFED_IB_CLIENT_ADD_INT])
+	]) # LN_O2IB_IB_CLIENT_ADD_INT
+
+	#
 	# LN_O2IB_IBK_SG_GAPS_REG
 	#
 	# IB_DEVICE_SG_GAPS_REG was renamed to IBK_SG_GAPS_REG
@@ -550,6 +576,7 @@ AS_IF([test $ENABLEO2IB != "no"], [
 		LN_SRC_O2IB_RDMA_REJECT
 		LN_SRC_O2IB_IB_FMR
 		LN_SRC_O2IB_RDMA_CONNECT_LOCKED
+		LN_SRC_O2IB_IB_CLIENT_ADD_INT
 		LN_SRC_O2IB_IBK_SG_GAPS_REG
 		LN_SRC_O2IB_IB_DMA_PCI_P2P_DMA_SUPPORTED
 	])
@@ -560,6 +587,7 @@ AS_IF([test $ENABLEO2IB != "no"], [
 		LN_O2IB_RDMA_REJECT
 		LN_O2IB_IB_FMR
 		LN_O2IB_RDMA_CONNECT_LOCKED
+		LN_O2IB_IB_CLIENT_ADD_INT
 		LN_O2IB_IBK_SG_GAPS_REG
 		LN_O2IB_IB_DMA_PCI_P2P_DMA_SUPPORTED
 	])

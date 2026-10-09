@@ -215,9 +215,15 @@ struct kib_hca_dev {
 #define IBLND_DEV_PORT_DOWN     0
 #define IBLND_DEV_PORT_ACTIVE   1
 #define IBLND_DEV_FATAL         2
+	/* the RDMA core removes the device */
+	unsigned int		ibh_removed:1;
 	struct kib_dev           *ibh_dev;           /* owner */
 	atomic_t             ibh_ref;           /* refcount */
 	struct kib_bounce_pool *ibh_bounce_pool;/* NIC-local bounce pool */
+	struct list_head	ibh_list;	/* on kib_hdevs */
+	struct list_head	ibh_conns;	/* conns on this hdev */
+	/* on the list of kiblnd_hca_remove() */
+	struct list_head	ibh_rm_list;
 };
 
 /** # of seconds to keep pool alive */
@@ -479,6 +485,9 @@ struct kib_data {
 	struct list_head	kib_failed_devs;
 	/* schedulers sleep here */
 	wait_queue_head_t	kib_failover_waitq;
+	/* published hdevs, also after they leave their dev */
+	struct list_head	kib_hdevs;
+	spinlock_t		kib_hdevs_lock;
 	atomic_t		kib_nthreads;	/* # live threads */
 	/* stabilize net/dev/peer_ni/conn ops */
 	rwlock_t		kib_global_lock;
@@ -502,6 +511,8 @@ struct kib_data {
 	/* connection daemon sleeps here */
 	wait_queue_head_t	kib_connd_waitq;
 	spinlock_t		kib_connd_lock;	/* serialise */
+	/* kiblnd_connect_peer() holds it for read in rdma_resolve_addr() */
+	struct rw_semaphore	kib_connect_sem;
 	struct ib_qp_attr	kib_error_qpa;	/* QP->ERROR */
 	/* percpt data for schedulers */
 	struct kib_sched_info	**kib_scheds;
@@ -660,6 +671,7 @@ struct kib_conn {
 	ktime_t			ibc_last_send;
 	/** link chain for kiblnd_check_conns only */
 	struct list_head	ibc_connd_list;
+	struct list_head	ibc_hdev_list;	/* on ibh_conns */
 	/** rxs completed before ESTABLISHED */
 	struct list_head	ibc_early_rxs;
 	/** IBLND_MSG_NOOPs for IBLND_MSG_VERSION_1 */
@@ -796,11 +808,31 @@ kiblnd_hdev_decref(struct kib_hca_dev *hdev)
 		kiblnd_hdev_destroy(hdev);
 }
 
+static inline bool
+kiblnd_dev_hca_gone_locked(struct kib_dev *dev)
+{
+	return dev->ibd_hdev == NULL || dev->ibd_hdev->ibh_removed;
+}
+
+/* Only the current HCA of its dev can change the NI health. The caller
+ * holds kib_global_lock. Test ibh_removed first, because the dev of a
+ * removed hdev can go.
+ */
+static inline bool
+kiblnd_hdev_current_locked(struct kib_hca_dev *hdev)
+{
+	return !hdev->ibh_removed && hdev->ibh_dev->ibd_hdev == hdev;
+}
+
 static inline int
 kiblnd_dev_can_failover(struct kib_dev *dev)
 {
 	if (!list_empty(&dev->ibd_fail_list)) /* already scheduled */
 		return 0;
+
+	/* the RDMA core removed the HCA. Rebuild it for any dev_failover */
+	if (kiblnd_dev_hca_gone_locked(dev))
+		return 1;
 
 	if (*kiblnd_tunables.kib_dev_failover == 0) /* disabled */
 		return 0;
@@ -1266,6 +1298,8 @@ kiblnd_kiov_skip(const struct bio_vec **kiov, int *niov, int *offset)
 }
 
 int kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event);
+int kiblnd_listen_cm_callback(struct rdma_cm_id *cmid,
+			      struct rdma_cm_event *event);
 int kiblnd_translate_mtu(int value);
 
 int kiblnd_dev_failover(struct kib_dev *dev);
@@ -1286,6 +1320,7 @@ struct kib_conn *kiblnd_create_conn(struct kib_peer_ni *peer_ni,
 void kiblnd_destroy_conn(struct kib_conn *conn);
 void kiblnd_close_conn(struct kib_conn *conn, int error);
 void kiblnd_close_conn_locked(struct kib_conn *conn, int error);
+void kiblnd_close_hca_conns(struct ib_device *ibdev);
 
 void kiblnd_launch_tx(struct lnet_ni *ni, struct kib_tx *tx,
 		      struct lnet_nid *nid);

@@ -789,6 +789,7 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 
 	INIT_LIST_HEAD(&conn->ibc_list);
 	INIT_LIST_HEAD(&conn->ibc_connd_list);
+	INIT_LIST_HEAD(&conn->ibc_hdev_list);
 	INIT_LIST_HEAD(&conn->ibc_early_rxs);
 	INIT_LIST_HEAD(&conn->ibc_tx_noops);
 	INIT_LIST_HEAD(&conn->ibc_tx_queue);
@@ -812,6 +813,13 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 		goto failed_2;
 	}
 
+	if (kiblnd_dev_hca_gone_locked(dev)) {
+		write_unlock_irqrestore(glock, flags);
+		CNETERR("%s: RDMA device was removed: rc = %d\n",
+			dev->ibd_ifname, -ENODEV);
+		goto failed_2;
+	}
+
 	if (dev->ibd_hdev->ibh_ibdev != cmid->device) {
 		/* wakeup failover thread and teardown connection */
 		if (kiblnd_dev_can_failover(dev)) {
@@ -828,6 +836,7 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 
 	kiblnd_hdev_addref_locked(dev->ibd_hdev);
 	conn->ibc_hdev = dev->ibd_hdev;
+	list_add(&conn->ibc_hdev_list, &conn->ibc_hdev->ibh_conns);
 
 	kiblnd_setup_mtu_locked(cmid);
 
@@ -978,6 +987,7 @@ kiblnd_destroy_conn(struct kib_conn *conn)
 {
 	struct rdma_cm_id *cmid = conn->ibc_cmid;
 	struct kib_peer_ni *peer_ni = conn->ibc_peer;
+	unsigned long flags;
 
 	LASSERT(!in_interrupt());
 	LASSERT(atomic_read(&conn->ibc_refcount) == 0);
@@ -1022,8 +1032,12 @@ kiblnd_destroy_conn(struct kib_conn *conn)
 
 	LIBCFS_FREE(conn->ibc_connvars, sizeof(*conn->ibc_connvars));
 
-	if (conn->ibc_hdev != NULL)
+	if (conn->ibc_hdev != NULL) {
+		write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+		list_del(&conn->ibc_hdev_list);
+		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 		kiblnd_hdev_decref(conn->ibc_hdev);
+	}
 
 	/* See CAVEAT EMPTOR above in kiblnd_create_conn */
 	if (conn->ibc_state != IBLND_CONN_INIT) {
@@ -1559,8 +1573,11 @@ kiblnd_current_hdev(struct kib_dev *dev)
 		read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 	}
 
-	kiblnd_hdev_addref_locked(dev->ibd_hdev);
 	hdev = dev->ibd_hdev;
+	if (hdev != NULL && !hdev->ibh_removed)
+		kiblnd_hdev_addref_locked(hdev);
+	else
+		hdev = NULL;	/* the RDMA core removed the HCA */
 
 	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 
@@ -1578,6 +1595,24 @@ kiblnd_dev_hdev_gen(struct kib_dev *dev)
 	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 
 	return gen;
+}
+
+/* kiblnd_hca_remove() sets the NI fatal under kib_global_lock, so a
+ * netdev event cannot clear it after the HCA goes
+ */
+static u32
+kiblnd_set_link_fatal_state(struct kib_dev *dev, struct lnet_ni *ni,
+			    bool link_down)
+{
+	unsigned long flags;
+	u32 before;
+
+	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+	before = lnet_set_link_fatal_state(ni, link_down ||
+					   kiblnd_dev_hca_gone_locked(dev));
+	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	return before;
 }
 
 static void
@@ -1808,6 +1843,10 @@ static int kiblnd_create_fmr_pool(struct kib_fmr_poolset *fps,
 	memset(fpo, 0, sizeof(*fpo));
 
 	fpo->fpo_hdev = kiblnd_current_hdev(dev);
+	if (!fpo->fpo_hdev) {
+		LIBCFS_FREE(fpo, sizeof(*fpo));
+		return -ENETDOWN;
+	}
 
 #ifdef HAVE_OFED_FMR_POOL_API
 	if (dev->ibd_dev_caps & IBLND_DEV_CAPS_FMR_ENABLED)
@@ -2453,8 +2492,9 @@ again:
 		list_add_tail(&pool->po_list, &ps->ps_pool_list);
 	} else {
 		ps->ps_next_retry = ktime_get_seconds() + IBLND_POOL_RETRY;
-		CERROR("Can't allocate new %s pool because out of memory\n",
-		       ps->ps_name);
+		CDEBUG_LIMIT(rc == -ENETDOWN ? D_NET : D_ERROR,
+			     "%s: can't allocate new %s pool: rc = %d\n",
+			     dev->ibd_ifname, ps->ps_name, rc);
 	}
 	spin_unlock(&ps->ps_lock);
 	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
@@ -2530,6 +2570,8 @@ kiblnd_create_tx_pool(struct kib_poolset *ps, int size, struct kib_pool **pp_po)
 	struct kib_hca_dev *hdev;
 
 	hdev = kiblnd_current_hdev(ps->ps_net->ibn_dev);
+	if (hdev == NULL)	/* the RDMA core removed the HCA */
+		return -ENETDOWN;
 
 	LIBCFS_CPT_ALLOC(tpo, lnet_cpt_table(), ps->ps_cpt, sizeof(*tpo));
 	if (tpo == NULL) {
@@ -2768,8 +2810,9 @@ kiblnd_port_get_attr(struct kib_hca_dev *hdev)
 	return 0;
 }
 
-static inline void
-kiblnd_set_ni_fatal_on(struct kib_hca_dev *hdev, int val)
+/* Return true if the ping buffer must change. */
+static bool
+kiblnd_set_ni_fatal_state(struct kib_hca_dev *hdev, int val)
 {
 	struct kib_net  *net;
 	__u32 ni_state_before;
@@ -2791,7 +2834,13 @@ kiblnd_set_ni_fatal_on(struct kib_hca_dev *hdev, int val)
 			update_ping_buf = true;
 	}
 
-	if (update_ping_buf)
+	return update_ping_buf;
+}
+
+static inline void
+kiblnd_set_ni_fatal_on(struct kib_hca_dev *hdev, int val)
+{
+	if (kiblnd_set_ni_fatal_state(hdev, val))
 		lnet_mark_ping_buffer_for_update();
 }
 
@@ -2801,29 +2850,43 @@ kiblnd_event_handler(struct ib_event_handler *handler, struct ib_event *event)
 	rwlock_t *g_lock = &kiblnd_data.kib_global_lock;
 	struct kib_hca_dev  *hdev;
 	unsigned long flags;
+	bool is_current;
 
 	hdev = container_of(handler, struct kib_hca_dev, ibh_event_handler);
 
 	write_lock_irqsave(g_lock, flags);
 
+	/* ibh_dev of a removed HCA can be gone */
+	if (hdev->ibh_removed) {
+		write_unlock_irqrestore(g_lock, flags);
+		return;
+	}
+	/* a new HCA gets events before kiblnd_dev_failover() publishes it.
+	 * Keep its state, but only the current HCA changes the NIs.
+	 */
+	is_current = kiblnd_hdev_current_locked(hdev);
+
 	switch (event->event) {
 	case IB_EVENT_DEVICE_FATAL:
 		CDEBUG(D_NET, "IB device fatal\n");
 		hdev->ibh_state = IBLND_DEV_FATAL;
-		kiblnd_set_ni_fatal_on(hdev, 1);
+		if (is_current)
+			kiblnd_set_ni_fatal_on(hdev, 1);
 		break;
 	case IB_EVENT_PORT_ACTIVE:
 		CDEBUG(D_NET, "IB port active\n");
 		if (event->element.port_num == hdev->ibh_port) {
 			hdev->ibh_state = IBLND_DEV_PORT_ACTIVE;
-			kiblnd_set_ni_fatal_on(hdev, 0);
+			if (is_current)
+				kiblnd_set_ni_fatal_on(hdev, 0);
 		}
 		break;
 	case IB_EVENT_PORT_ERR:
 		CDEBUG(D_NET, "IB port err\n");
 		if (event->element.port_num == hdev->ibh_port) {
 			hdev->ibh_state = IBLND_DEV_PORT_DOWN;
-			kiblnd_set_ni_fatal_on(hdev, 1);
+			if (is_current)
+				kiblnd_set_ni_fatal_on(hdev, 1);
 		}
 		break;
 	default:
@@ -2901,6 +2964,8 @@ kiblnd_hdev_get_attr(struct kib_hca_dev *hdev)
 void
 kiblnd_hdev_destroy(struct kib_hca_dev *hdev)
 {
+	unsigned long flags;
+
 	if (hdev->ibh_event_handler.device != NULL)
 		ib_unregister_event_handler(&hdev->ibh_event_handler);
 
@@ -2911,6 +2976,11 @@ kiblnd_hdev_destroy(struct kib_hca_dev *hdev)
 
 	if (hdev->ibh_cmid != NULL)
 		rdma_destroy_id(hdev->ibh_cmid);
+
+	/* kiblnd_hca_remove() waits until @hdev leaves kib_hdevs */
+	spin_lock_irqsave(&kiblnd_data.kib_hdevs_lock, flags);
+	list_del_init(&hdev->ibh_list);
+	spin_unlock_irqrestore(&kiblnd_data.kib_hdevs_lock, flags);
 
 	LIBCFS_FREE(hdev, sizeof(*hdev));
 }
@@ -3016,6 +3086,221 @@ kiblnd_dev_put_dma(struct device *dma)
 	put_device(dma);
 }
 
+static struct ib_client kiblnd_ib_client;
+
+/* kiblnd_dev_failover() uses only a device with client data */
+static bool
+kiblnd_ibdev_usable(struct ib_device *ibdev)
+{
+	return ib_get_client_data(ibdev, &kiblnd_ib_client) != NULL;
+}
+
+static void
+kiblnd_dev_queue_failover_locked(struct kib_dev *dev)
+{
+	if (list_empty(&dev->ibd_fail_list))
+		list_add_tail(&dev->ibd_fail_list,
+			      &kiblnd_data.kib_failed_devs);
+	dev->ibd_next_failover = 0;
+	wake_up(&kiblnd_data.kib_failover_waitq);
+}
+
+static bool
+kiblnd_hca_busy(struct ib_device *ibdev)
+{
+	struct kib_hca_dev *hdev;
+	unsigned long flags;
+	bool busy = false;
+
+	spin_lock_irqsave(&kiblnd_data.kib_hdevs_lock, flags);
+	list_for_each_entry(hdev, &kiblnd_data.kib_hdevs, ibh_list) {
+		if (hdev->ibh_ibdev != ibdev)
+			continue;
+		/* only the ref of kiblnd_hca_remove() can stay */
+		if (list_empty(&hdev->ibh_rm_list) ||
+		    atomic_read(&hdev->ibh_ref) > 1) {
+			busy = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&kiblnd_data.kib_hdevs_lock, flags);
+
+	return busy;
+}
+
+/* The RDMA core calls kiblnd_hca_remove() before rdma_cm sends
+ * DEVICE_REMOVAL, because ko2iblnd registers its client after rdma_cm.
+ * Release each hdev on @ibdev, and destroy it after its last conn and pool
+ * are gone. So the device unregister cannot finish while LNet has resources
+ * on @ibdev.
+ */
+static void
+kiblnd_hca_remove(struct ib_device *ibdev)
+{
+	struct kib_hca_dev *hdev;
+	struct kib_hca_dev *tmp;
+	struct kib_dev *dev;
+	unsigned long flags;
+	LIST_HEAD(held);
+	bool update_ping_buf = false;
+	int i;
+
+	/* kiblnd_dev_failover() cannot publish an hdev on @ibdev now */
+	ib_set_client_data(ibdev, &kiblnd_ib_client, NULL);
+
+	write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+	spin_lock(&kiblnd_data.kib_hdevs_lock);
+	list_for_each_entry(hdev, &kiblnd_data.kib_hdevs, ibh_list) {
+		if (hdev->ibh_ibdev != ibdev)
+			continue;
+		hdev->ibh_removed = 1;
+		if (atomic_inc_not_zero(&hdev->ibh_ref))
+			list_add(&hdev->ibh_rm_list, &held);
+	}
+	spin_unlock(&kiblnd_data.kib_hdevs_lock);
+
+	/* the failover thread drops the hdev of each dev */
+	list_for_each_entry(dev, &kiblnd_data.kib_devs, ibd_list) {
+		if (dev->ibd_hdev == NULL || dev->ibd_hdev->ibh_ibdev != ibdev)
+			continue;
+		if (kiblnd_set_ni_fatal_state(dev->ibd_hdev, 1))
+			update_ping_buf = true;
+		kiblnd_dev_queue_failover_locked(dev);
+	}
+	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	if (!list_empty(&held))
+		LCONSOLE_WARN("%s: RDMA device removed, LNet will use the device again when it returns\n",
+			      ibdev->name);
+
+	for (i = 0; ; i++) {
+		/* each 1 s, close a conn that a race added late */
+		if (i % 10 == 0) {
+			kiblnd_close_hca_conns(ibdev);
+			/* A new ping buffer starts a push to each peer. Mark
+			 * it only after this loop closes the conns on @ibdev.
+			 * A push on such a conn can lose its ACK, because
+			 * kiblnd_rx_complete() drops an rx on a closing conn.
+			 * The peer then stays in discovery for
+			 * lnet_transaction_timeout. With no conn, the push
+			 * fails at once.
+			 */
+			if (update_ping_buf) {
+				lnet_mark_ping_buffer_for_update();
+				update_ping_buf = false;
+			}
+		}
+		if (!kiblnd_hca_busy(ibdev))
+			break;
+		if (i % 100 == 99)
+			CWARN("%s: LNet still holds the RDMA device: rc = %d\n",
+			      ibdev->name, -EBUSY);
+		schedule_timeout_uninterruptible(cfs_time_seconds(1) / 10);
+	}
+
+	list_for_each_entry_safe(hdev, tmp, &held, ibh_rm_list) {
+		list_del_init(&hdev->ibh_rm_list);
+		kiblnd_hdev_decref(hdev);	/* destroys @hdev */
+	}
+}
+
+#ifdef HAVE_OFED_IB_CLIENT_ADD_INT
+static int
+#else
+static void
+#endif
+kiblnd_ib_add(struct ib_device *ibdev)
+{
+	struct kib_dev *dev;
+	unsigned long flags;
+
+	ib_set_client_data(ibdev, &kiblnd_ib_client, ibdev);
+
+	/* a removed HCA can come back on @ibdev. Retry each queued dev now,
+	 * also a dev in a failover pass
+	 */
+	write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+	list_for_each_entry(dev, &kiblnd_data.kib_devs, ibd_list) {
+		if (dev->ibd_failover || !list_empty(&dev->ibd_fail_list))
+			dev->ibd_next_failover = 0;
+	}
+	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+	wake_up(&kiblnd_data.kib_failover_waitq);
+#ifdef HAVE_OFED_IB_CLIENT_ADD_INT
+	return 0;
+#endif
+}
+
+static void
+kiblnd_ib_remove(struct ib_device *ibdev, void *client_data)
+{
+	kiblnd_hca_remove(ibdev);
+}
+
+static struct ib_client kiblnd_ib_client = {
+	.name	= "ko2iblnd",
+	.add	= kiblnd_ib_add,
+	.remove	= kiblnd_ib_remove,
+};
+
+/* The listener of @hdev has the dev as its context, so it must go with the
+ * dev. The hdev can stay longer, because kiblnd_hca_remove() holds it. The
+ * caller holds kib_global_lock for write, and destroys the result after the
+ * unlock.
+ */
+static struct rdma_cm_id *
+kiblnd_hdev_take_listener_locked(struct kib_hca_dev *hdev)
+{
+	struct rdma_cm_id *cmid = hdev->ibh_cmid;
+
+	hdev->ibh_cmid = NULL;
+	return cmid;
+}
+
+/* Release the HCA of @dev after kiblnd_hca_remove() marked it removed.
+ * kiblnd_hca_remove() destroys the hdev after its last conn and pool.
+ */
+static int
+kiblnd_dev_drop_hdev(struct kib_dev *dev)
+{
+	LIST_HEAD(zombie_tpo);
+	LIST_HEAD(zombie_fpo);
+	struct kib_hca_dev *hdev;
+	struct rdma_cm_id *cmid;
+	struct kib_net *net;
+	struct device *dma;
+	unsigned long flags;
+
+	write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+
+	hdev = dev->ibd_hdev;
+	kiblnd_set_ni_fatal_on(hdev, 1);
+	cmid = kiblnd_hdev_take_listener_locked(hdev);
+	dev->ibd_hdev = NULL;	/* take over the refcount */
+	dev->ibd_hdev_gen++;
+	dma = kiblnd_dev_set_dma(dev, NULL);
+
+	list_for_each_entry(net, &dev->ibd_nets, ibn_list)
+		kiblnd_fail_net_pools(net, &zombie_tpo, &zombie_fpo);
+
+	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	if (cmid != NULL)
+		rdma_destroy_id(cmid);
+	kiblnd_dev_put_dma(dma);
+	if (!list_empty(&zombie_tpo))
+		kiblnd_destroy_pool_list(&zombie_tpo);
+	if (!list_empty(&zombie_fpo))
+		kiblnd_destroy_fmr_pool_list(&zombie_fpo);
+
+	CDEBUG(D_NET, "%s: released removed HCA %s\n",
+	       dev->ibd_ifname, hdev->ibh_ibdev->name);
+	kiblnd_hdev_decref(hdev);
+
+	/* not an error: the thread retries until the device returns */
+	return -ENODEV;
+}
+
 int
 kiblnd_dev_failover(struct kib_dev *dev)
 {
@@ -3035,9 +3320,15 @@ kiblnd_dev_failover(struct kib_dev *dev)
 	int rc = 0;
 	bool set_fatal = true;
 
-	LASSERT(*kiblnd_tunables.kib_dev_failover > 1 ||
-		dev->ibd_can_failover ||
-		dev->ibd_hdev == NULL);
+	if (dev->ibd_hdev != NULL && dev->ibd_hdev->ibh_removed)
+		return kiblnd_dev_drop_hdev(dev);
+
+	/* a removal can queue @dev again after the rebuild */
+	if (dev->ibd_hdev != NULL &&
+	    (*kiblnd_tunables.kib_dev_failover == 0 ||
+	     (*kiblnd_tunables.kib_dev_failover == 1 &&
+	      !dev->ibd_can_failover)))
+		return 0;
 
 	rc = kiblnd_dev_need_failover(dev, ns);
 	if (rc <= 0)
@@ -3052,17 +3343,16 @@ kiblnd_dev_failover(struct kib_dev *dev)
 		 */
 		write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 
-		cmid = dev->ibd_hdev->ibh_cmid;
 		/* make next schedule of kiblnd_dev_need_failover()
 		 * return 1 for me
 		 */
-		dev->ibd_hdev->ibh_cmid  = NULL;
+		cmid = kiblnd_hdev_take_listener_locked(dev->ibd_hdev);
 		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 
 		rdma_destroy_id(cmid);
 	}
 
-	cmid = rdma_create_id(ns, kiblnd_cm_callback, dev, RDMA_PS_TCP,
+	cmid = rdma_create_id(ns, kiblnd_listen_cm_callback, dev, RDMA_PS_TCP,
 			      IB_QPT_RC);
 	if (IS_ERR(cmid)) {
 		rc = PTR_ERR(cmid);
@@ -3097,12 +3387,22 @@ kiblnd_dev_failover(struct kib_dev *dev)
 	/* Bind to failover device or port */
 	rc = rdma_bind_addr(cmid, (struct sockaddr *)&addr);
 	if (rc != 0 || cmid->device == NULL) {
-		CERROR("Failed to bind %s:%pISc to device(%p): %d\n",
-		       dev->ibd_ifname, &dev->ibd_addr,
-		       cmid->device, rc);
+		/* quiet while a removed HCA is gone */
+		CDEBUG_LIMIT(dev->ibd_hdev || !dev->ibd_hdev_gen ?
+			     D_ERROR : D_NET,
+			     "Failed to bind %s:%pISc to device(%p): %d\n",
+			     dev->ibd_ifname, &dev->ibd_addr,
+			     cmid->device, rc);
 		if (!rc && !cmid->device)
 			set_fatal = false;
 		rdma_destroy_id(cmid);
+		goto out;
+	}
+
+	if (!kiblnd_ibdev_usable(cmid->device)) {
+		/* kiblnd_hca_remove() runs for the device */
+		rdma_destroy_id(cmid);
+		rc = -ENODEV;
 		goto out;
 	}
 
@@ -3115,6 +3415,9 @@ kiblnd_dev_failover(struct kib_dev *dev)
 	}
 
 	atomic_set(&hdev->ibh_ref, 1);
+	INIT_LIST_HEAD(&hdev->ibh_list);
+	INIT_LIST_HEAD(&hdev->ibh_rm_list);
+	INIT_LIST_HEAD(&hdev->ibh_conns);
 	hdev->ibh_dev   = dev;
 	hdev->ibh_cmid  = cmid;
 	hdev->ibh_ibdev = cmid->device;
@@ -3151,6 +3454,16 @@ kiblnd_dev_failover(struct kib_dev *dev)
 	ib_register_event_handler(&hdev->ibh_event_handler);
 
 	write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+	if (!kiblnd_ibdev_usable(hdev->ibh_ibdev)) {
+		/* kiblnd_hca_remove() started after the bind */
+		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+		rc = -ENODEV;
+		goto out;
+	}
+
+	spin_lock(&kiblnd_data.kib_hdevs_lock);
+	list_add_tail(&hdev->ibh_list, &kiblnd_data.kib_hdevs);
+	spin_unlock(&kiblnd_data.kib_hdevs_lock);
 
 	old = dev->ibd_hdev;
 	dev->ibd_hdev = hdev;	/* take over the refcount */
@@ -3191,10 +3504,14 @@ kiblnd_dev_failover(struct kib_dev *dev)
 			netdev = __dev_get_by_name(ns, dev->ibd_ifname);
 			if (netdev) {
 				netdev_lock_ops(netdev);
-				if (lnet_get_link_status_locked(netdev) == 1) {
+				/* -1: no get_link, as in kiblnd_startup() */
+				if (lnet_get_link_status_locked(netdev) != 0) {
 					write_lock_irqsave(g_lock, flags);
-					kiblnd_set_ni_fatal_on(dev->ibd_hdev,
-							       0);
+					if (!kiblnd_dev_hca_gone_locked(dev) &&
+					    dev->ibd_hdev->ibh_state ==
+					    IBLND_DEV_PORT_ACTIVE)
+						kiblnd_set_ni_fatal_on(
+							dev->ibd_hdev, 0);
 					write_unlock_irqrestore(g_lock, flags);
 				}
 				netdev_unlock_ops(netdev);
@@ -3231,6 +3548,7 @@ void
 kiblnd_destroy_dev(struct kib_dev *dev)
 {
 	rwlock_t *glock = &kiblnd_data.kib_global_lock;
+	struct rdma_cm_id *cmid = NULL;
 	struct device *dma;
 	unsigned long flags;
 
@@ -3242,8 +3560,12 @@ kiblnd_destroy_dev(struct kib_dev *dev)
 	list_del(&dev->ibd_fail_list);
 	list_del(&dev->ibd_list);
 	dma = kiblnd_dev_set_dma(dev, NULL);
+	if (dev->ibd_hdev != NULL)
+		cmid = kiblnd_hdev_take_listener_locked(dev->ibd_hdev);
 	write_unlock_irqrestore(glock, flags);
 
+	if (cmid != NULL)
+		rdma_destroy_id(cmid);
 	kiblnd_dev_put_dma(dma);
 
 	if (dev->ibd_hdev != NULL)
@@ -3362,9 +3684,9 @@ kiblnd_handle_link_state_change(struct net_device *dev,
 		if (link_down) {
 			ni_state_before = lnet_set_link_fatal_state(ni, 1);
 		} else {
-			state = (lnet_get_link_status_locked(dev) == 0);
-			ni_state_before = lnet_set_link_fatal_state(ni,
-								    state);
+			state = lnet_get_link_status_locked(dev) == 0;
+			ni_state_before = kiblnd_set_link_fatal_state(
+						event_kibdev, ni, state);
 		}
 ni_done:
 		if (!update_ping_buf &&
@@ -3402,11 +3724,12 @@ kiblnd_handle_inetaddr_change(struct net_device *dev, unsigned long event, int f
 		if (nid_is_nid4(&ni->ni_nid) ^ (family == AF_INET))
 			continue;
 
-		link_down = (event == NETDEV_DOWN);
-		ni_state_before = lnet_set_link_fatal_state(ni, link_down);
+		link_down = event == NETDEV_DOWN;
+		ni_state_before = kiblnd_set_link_fatal_state(event_kibdev, ni,
+							      link_down);
 		if (!update_ping_buf &&
 		    (ni->ni_state == LNET_NI_STATE_ACTIVE) &&
-		    ((event == NETDEV_DOWN) != ni_state_before) &&
+		    (atomic_read(&ni->ni_fatal_error_on) != ni_state_before) &&
 		    (net->ibn_init == IBLND_INIT_ALL))
 			update_ping_buf = true;
 	}
@@ -3513,6 +3836,7 @@ kiblnd_base_shutdown(void)
 	       libcfs_kmem_read());
 
 	if (kiblnd_data.kib_init == IBLND_INIT_ALL) {
+		ib_unregister_client(&kiblnd_ib_client);
 		unregister_netdevice_notifier(&kiblnd_dev_notifier_block);
 		unregister_inetaddr_notifier(&kiblnd_inetaddr_notifier_block);
 #if IS_ENABLED(CONFIG_IPV6)
@@ -3668,6 +3992,7 @@ kiblnd_base_startup(void)
 	hash_init(kiblnd_data.kib_peers);
 
 	spin_lock_init(&kiblnd_data.kib_connd_lock);
+	init_rwsem(&kiblnd_data.kib_connect_sem);
 	INIT_LIST_HEAD(&kiblnd_data.kib_connd_conns);
 	INIT_LIST_HEAD(&kiblnd_data.kib_connd_zombies);
 	INIT_LIST_HEAD(&kiblnd_data.kib_reconn_list);
@@ -3675,6 +4000,8 @@ kiblnd_base_startup(void)
 
 	init_waitqueue_head(&kiblnd_data.kib_connd_waitq);
 	init_waitqueue_head(&kiblnd_data.kib_failover_waitq);
+	INIT_LIST_HEAD(&kiblnd_data.kib_hdevs);
+	spin_lock_init(&kiblnd_data.kib_hdevs_lock);
 
 	kiblnd_data.kib_scheds = cfs_percpt_alloc(lnet_cpt_table(),
 						  sizeof(*sched));
@@ -3714,12 +4041,18 @@ kiblnd_base_startup(void)
 		goto failed;
 	}
 
-	if (*kiblnd_tunables.kib_dev_failover != 0)
-		rc = kiblnd_thread_start(kiblnd_failover_thread, NULL,
-					 "kiblnd_failover");
-
+	/* the thread also rebuilds an HCA after a device removal */
+	rc = kiblnd_thread_start(kiblnd_failover_thread, NULL,
+				 "kiblnd_failover");
 	if (rc != 0) {
 		CERROR("Can't spawn o2iblnd failover thread: %d\n", rc);
+		goto failed;
+	}
+
+	rc = ib_register_client(&kiblnd_ib_client);
+	if (rc != 0) {
+		CERROR("%s: can't register IB client: rc = %d\n",
+		       kiblnd_ib_client.name, rc);
 		goto failed;
 	}
 
@@ -3938,6 +4271,9 @@ kiblnd_startup(struct lnet_ni *ni)
 
 		write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 		list_add_tail(&ibdev->ibd_list, &kiblnd_data.kib_devs);
+		/* kiblnd_hca_remove() can run before the add */
+		if (ibdev->ibd_hdev->ibh_removed)
+			kiblnd_dev_queue_failover_locked(ibdev);
 		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 	}
 
@@ -3977,9 +4313,12 @@ kiblnd_startup(struct lnet_ni *ni)
 	list_add_tail(&net->ibn_list, &ibdev->ibd_nets);
 	if (gen != ibdev->ibd_hdev_gen)	/* the HCA changed */
 		kiblnd_fail_net_pools(net, &zombie_tpo, &zombie_fpo);
-	/* for health check */
-	if (ibdev->ibd_hdev->ibh_state == IBLND_DEV_PORT_DOWN)
+	if (ibdev->ibd_hdev == NULL) {
+		lnet_set_link_fatal_state(ni, 1);
+	} else if (ibdev->ibd_hdev->ibh_state == IBLND_DEV_PORT_DOWN) {
+		/* for health check */
 		kiblnd_set_ni_fatal_on(ibdev->ibd_hdev, 1);
+	}
 	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 
 	if (!list_empty(&zombie_tpo))
@@ -4001,7 +4340,8 @@ kiblnd_startup(struct lnet_ni *ni)
 		    (netdev->operstate != IF_OPER_UP) ||
 		    (lnet_get_link_status_locked(netdev) == 0)) {
 			write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
-			kiblnd_set_ni_fatal_on(ibdev->ibd_hdev, 1);
+			if (ibdev->ibd_hdev != NULL)
+				kiblnd_set_ni_fatal_on(ibdev->ibd_hdev, 1);
 			write_unlock_irqrestore(&kiblnd_data.kib_global_lock,
 						flags);
 		}

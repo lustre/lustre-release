@@ -1577,6 +1577,8 @@ kiblnd_connect_peer(struct kib_peer_ni *peer_ni)
 
 	kiblnd_peer_addref(peer_ni);               /* cmid's ref */
 
+	/* kiblnd_cm_device_removal() waits for this section */
+	down_read(&kiblnd_data.kib_connect_sem);
 	if (*kiblnd_tunables.kib_use_priv_port) {
 		rc = kiblnd_resolve_addr(cmid, (struct sockaddr *)&srcaddr,
 					 (struct sockaddr *)&dstaddr,
@@ -1586,6 +1588,9 @@ kiblnd_connect_peer(struct kib_peer_ni *peer_ni)
 				       (struct sockaddr *)&dstaddr,
 				       RDMA_RESOLVE_TIMEOUT);
 	}
+	if (rc != 0)
+		cmid->context = NULL;	/* failed2 destroys the cm_id */
+	up_read(&kiblnd_data.kib_connect_sem);
 	if (rc != 0) {
 		/* Can't initiate address resolution:  */
 		CERROR("Can't resolve addr for %s: rc = %d\n",
@@ -2590,9 +2595,12 @@ kiblnd_connreq_done(struct kib_conn *conn, int status)
 	conn->ibc_connvars = NULL;
 
 	if (status != 0) {
+		/* kiblnd_close_hca_conns() can drop the CM ref meanwhile */
+		kiblnd_conn_addref(conn);
 		/* failed to establish connection */
 		kiblnd_peer_connect_failed(peer_ni, active, status);
 		kiblnd_finalise_conn(conn);
+		kiblnd_conn_decref(conn);
 		return;
 	}
 
@@ -2701,6 +2709,71 @@ kiblnd_abort_connreq(struct kib_conn *conn)
 
 	kiblnd_connreq_done(conn, -ENETDOWN);
 	kiblnd_cm_conn_put(conn->ibc_cmid, conn);
+}
+
+/* Close each conn on @hdev, and drop its CM ref. Claim one connreq, as
+ * kiblnd_deregister_connreq() does, and return it.
+ */
+static struct kib_conn *
+kiblnd_close_hdev_conns_locked(struct kib_hca_dev *hdev)
+{
+	struct kib_conn *connreq = NULL;
+	struct kib_conn *conn;
+	struct kib_conn *cnxt;
+
+	list_for_each_entry_safe(conn, cnxt, &hdev->ibh_conns, ibc_hdev_list) {
+		switch (conn->ibc_state) {
+		case IBLND_CONN_INIT:
+			break;
+		case IBLND_CONN_ACTIVE_CONNECT:
+		case IBLND_CONN_PASSIVE_WAIT:
+			if (connreq != NULL || list_empty(&conn->ibc_list))
+				break;
+			list_del_init(&conn->ibc_list);
+			kiblnd_conn_addref(conn);
+			connreq = conn;
+			break;
+		default:
+			kiblnd_close_conn_locked(conn, -ENODEV);
+			kiblnd_cm_conn_put(conn->ibc_cmid, conn);
+			break;
+		}
+	}
+
+	return connreq;
+}
+
+/* Close each conn on @ibdev, and drop its CM ref. On a dead device, the
+ * DREQ or the connect can fail with no CM event. Then the CM ref stays.
+ * kiblnd_cm_conn_put() ignores a later event.
+ */
+void
+kiblnd_close_hca_conns(struct ib_device *ibdev)
+{
+	struct kib_hca_dev *hdev;
+	struct kib_conn *connreq;
+	unsigned long flags;
+
+	do {
+		connreq = NULL;
+		write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+		spin_lock(&kiblnd_data.kib_hdevs_lock);
+		list_for_each_entry(hdev, &kiblnd_data.kib_hdevs, ibh_list) {
+			if (hdev->ibh_ibdev != ibdev)
+				continue;
+			connreq = kiblnd_close_hdev_conns_locked(hdev);
+			if (connreq != NULL)
+				break;
+		}
+		spin_unlock(&kiblnd_data.kib_hdevs_lock);
+		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+		if (connreq != NULL) {
+			kiblnd_connreq_done(connreq, -ENODEV);
+			kiblnd_cm_conn_put(connreq->ibc_cmid, connreq);
+			kiblnd_conn_decref(connreq);
+		}
+	} while (connreq != NULL);
 }
 
 static void
@@ -3540,6 +3613,82 @@ kiblnd_set_tos(struct rdma_cm_id *cmid)
 }
 
 int
+kiblnd_listen_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
+{
+	/* o2iblnd destroys a listener with its hdev or its dev, and the
+	 * device unregister waits for that
+	 */
+	if (event->event == RDMA_CM_EVENT_DEVICE_REMOVAL)
+		return 0;
+
+	/* rdma_cm gives this handler to the new cm_id of a CONNECT_REQUEST.
+	 * Give that cm_id the conn handler.
+	 */
+	if (event->event == RDMA_CM_EVENT_CONNECT_REQUEST)
+		cmid->event_handler = kiblnd_cm_callback;
+
+	return kiblnd_cm_callback(cmid, event);
+}
+
+/* The RDMA core removes the device of @cmid. rdma_cm sends no other event
+ * to @cmid after this one. The device unregister waits until o2iblnd
+ * destroys every cm_id on the device. So release each cm_id here, or make
+ * sure that connd destroys it.
+ */
+static int
+kiblnd_cm_device_removal(struct rdma_cm_id *cmid)
+{
+	struct kib_peer_ni *peer_ni;
+	struct kib_conn *conn;
+	struct ib_qp *qp;
+	void *context;
+
+	/* wait until kiblnd_connect_peer() stops its use of @cmid */
+	down_write(&kiblnd_data.kib_connect_sem);
+	up_write(&kiblnd_data.kib_connect_sem);
+
+	qp = READ_ONCE(cmid->qp);
+	/* the CM ref drop clears the context before connd can destroy
+	 * the qp
+	 */
+	smp_rmb();
+	context = READ_ONCE(cmid->context);
+	if (context == NULL)	/* the CM ref is gone */
+		return 0;
+
+	if (qp == NULL) {
+		/* address or route resolution */
+		peer_ni = context;
+		CNETERR("%s: device removal cm_id %p: rc = %d\n",
+			libcfs_nidstr(&peer_ni->ibp_nid), cmid, -ENODEV);
+		kiblnd_peer_connect_failed(peer_ni, 1, -ENODEV);
+		kiblnd_peer_decref(peer_ni);
+		return -ENODEV;			/* rc != 0 destroys cmid */
+	}
+
+	conn = context;
+	CNETERR("%s: device removal cm_id %p conn %p ibc_state %d: rc = %d\n",
+		libcfs_nidstr(&conn->ibc_peer->ibp_nid), cmid, conn,
+		conn->ibc_state, -ENODEV);
+
+	if (conn->ibc_state < IBLND_CONN_ESTABLISHED) {
+		/* ignore, if aborted by the lnd */
+		if (kiblnd_deregister_connreq(conn) == -EALREADY)
+			return 0;
+
+		kiblnd_connreq_done(conn, -ENODEV);
+	} else {
+		kiblnd_close_conn(conn, -ENODEV);
+	}
+
+	/* No DISCONNECTED follows, so drop the CM ref here. connd
+	 * destroys the cm_id with the conn.
+	 */
+	kiblnd_cm_conn_put(cmid, conn);
+	return 0;
+}
+
+int
 kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 {
 	struct kib_peer_ni *peer_ni;
@@ -3770,11 +3919,7 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		return 0;
 
 	case RDMA_CM_EVENT_DEVICE_REMOVAL:
-		LCONSOLE_ERROR("Received notification of device removal - Please shutdown LNET to allow this to proceed\n");
-		/* Can't remove network from underneath LNET for now, so I have
-		 * to ignore this
-		 */
-		return 0;
+		return kiblnd_cm_device_removal(cmid);
 
 	case RDMA_CM_EVENT_ADDR_CHANGE:
 		LCONSOLE_INFO("Physical link changed (eg hca/port)\n");
@@ -4132,6 +4277,19 @@ kiblnd_connd(void *arg)
 	return 0;
 }
 
+/* kib_global_lock orders this against kiblnd_hca_remove() and failover */
+static void
+kiblnd_qp_set_fatal(struct kib_conn *conn, int fatal)
+{
+	struct lnet_ni *ni = conn->ibc_peer->ibp_ni;
+	unsigned long flags;
+
+	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+	if (kiblnd_hdev_current_locked(conn->ibc_hdev))
+		atomic_set(&ni->ni_fatal_error_on, fatal);
+	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+}
+
 void
 kiblnd_qp_event(struct ib_event *event, void *arg)
 {
@@ -4152,13 +4310,13 @@ kiblnd_qp_event(struct ib_event *event, void *arg)
 	case IB_EVENT_DEVICE_FATAL:
 		CERROR("Fatal device error for NI %s\n",
 		       libcfs_nidstr(&conn->ibc_peer->ibp_ni->ni_nid));
-		atomic_set(&conn->ibc_peer->ibp_ni->ni_fatal_error_on, 1);
+		kiblnd_qp_set_fatal(conn, 1);
 		return;
 
 	case IB_EVENT_PORT_ACTIVE:
 		CERROR("Port reactivated for NI %s\n",
 		       libcfs_nidstr(&conn->ibc_peer->ibp_ni->ni_nid));
-		atomic_set(&conn->ibc_peer->ibp_ni->ni_fatal_error_on, 0);
+		kiblnd_qp_set_fatal(conn, 0);
 		return;
 
 	default:
@@ -4389,8 +4547,6 @@ kiblnd_failover_thread(void *arg)
 	unsigned long flags;
 	int rc;
 
-	LASSERT(*kiblnd_tunables.kib_dev_failover != 0);
-
 	init_wait(&wait);
 	write_lock_irqsave(glock, flags);
 
@@ -4409,6 +4565,8 @@ kiblnd_failover_thread(void *arg)
 		if (do_failover) {
 			list_del_init(&dev->ibd_fail_list);
 			dev->ibd_failover = 1;
+			/* a kick during the pass sets 0 to retry at once */
+			dev->ibd_next_failover = 1;
 			write_unlock_irqrestore(glock, flags);
 
 			rc = kiblnd_dev_failover(dev);
@@ -4418,13 +4576,16 @@ kiblnd_failover_thread(void *arg)
 			LASSERT(dev->ibd_failover);
 			dev->ibd_failover = 0;
 			if (rc >= 0) { /* Device is OK or failover succeed */
-				dev->ibd_next_failover = ktime_get_seconds() + 3;
+				if (dev->ibd_next_failover != 0)
+					dev->ibd_next_failover =
+						ktime_get_seconds() + 3;
 				continue;
 			}
 
 			/* failed to failover, retry later */
-			dev->ibd_next_failover = ktime_get_seconds() +
-				min(dev->ibd_failed_failover, 10);
+			if (dev->ibd_next_failover != 0)
+				dev->ibd_next_failover = ktime_get_seconds() +
+					min(dev->ibd_failed_failover, 10);
 			if (kiblnd_dev_can_failover(dev)) {
 				list_add_tail(&dev->ibd_fail_list,
 					      &kiblnd_data.kib_failed_devs);

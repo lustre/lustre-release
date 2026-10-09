@@ -191,7 +191,7 @@ MODULE_PARM_DESC(fmr_cache, "non-zero to enable FMR caching");
  */
 static int dev_failover;
 module_param(dev_failover, int, 0444);
-MODULE_PARM_DESC(dev_failover, "HCA failover for bonding (0 off, 1 on, other values reserved)");
+MODULE_PARM_DESC(dev_failover, "HCA failover for bonding (0 off, 1 on, other values reserved). LNet always rebuilds a removed HCA");
 
 static int require_privileged_port;
 module_param(require_privileged_port, int, 0644);
