@@ -1567,22 +1567,29 @@ kiblnd_current_hdev(struct kib_dev *dev)
 	return hdev;
 }
 
+static unsigned int
+kiblnd_dev_hdev_gen(struct kib_dev *dev)
+{
+	unsigned long flags;
+	unsigned int gen;
+
+	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+	gen = dev->ibd_hdev_gen;
+	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	return gen;
+}
+
 static void
-kiblnd_map_tx_pool(struct kib_tx_pool *tpo)
+kiblnd_map_tx_pool(struct kib_tx_pool *tpo, struct kib_hca_dev *hdev)
 {
 	struct kib_pages *txpgs = tpo->tpo_tx_pages;
 	struct kib_pool *pool = &tpo->tpo_pool;
-	struct kib_net      *net   = pool->po_owner->ps_net;
-	struct kib_dev *dev;
 	struct page *page;
 	struct kib_tx *tx;
 	int             page_offset;
 	int             ipage;
 	int             i;
-
-	LASSERT(net != NULL);
-
-	dev = net->ibn_dev;
 
 	/* pre-mapped messages are not bigger than 1 page */
 	BUILD_BUG_ON(IBLND_MSG_SIZE > PAGE_SIZE);
@@ -1590,7 +1597,7 @@ kiblnd_map_tx_pool(struct kib_tx_pool *tpo)
 	/* No fancy arithmetic when we do the buffer calculations */
 	BUILD_BUG_ON(PAGE_SIZE % IBLND_MSG_SIZE != 0);
 
-	tpo->tpo_hdev = kiblnd_current_hdev(dev);
+	tpo->tpo_hdev = hdev;	/* take over the caller's ref */
 
 	for (ipage = page_offset = i = 0; i < pool->po_size; i++) {
 		page = txpgs->ibp_pages[ipage];
@@ -2007,6 +2014,12 @@ kiblnd_fmr_pool_unmap(struct kib_fmr *fmr, int status)
 	spin_lock(&fps->fps_lock);
 	fpo->fpo_map_count--;	/* decref the pool */
 
+	/* A failed pool holds a ref on the hdev of an old HCA. Nothing
+	 * maps from it again, so destroy it when the last map goes.
+	 */
+	if (fpo->fpo_failed && fpo->fpo_map_count == 0)
+		list_move(&fpo->fpo_list, &zombies);
+
 	list_for_each_entry_safe(fpo, tmp, &fps->fps_pool_list, fpo_list) {
 		/* the first pool is persistent */
 		if (fps->fps_pool_list.next == &fpo->fpo_list)
@@ -2027,7 +2040,11 @@ int kiblnd_fmr_pool_map(struct kib_fmr_poolset *fps, struct kib_tx *tx,
 			struct kib_rdma_desc *rd, u32 nob, u64 iov,
 			struct kib_fmr *fmr)
 {
+	struct kib_dev *dev = fps->fps_net->ibn_dev;
+	LIST_HEAD(zombies);
 	struct kib_fmr_pool *fpo;
+	unsigned long flags;
+	unsigned int gen;
 	__u64 version;
 	bool is_rx = (rd != tx->tx_rd);
 #ifdef HAVE_OFED_FMR_POOL_API
@@ -2119,16 +2136,14 @@ no_fmr:
 				 * the map count we took above; otherwise this
 				 * frd and the pool reference leak on every
 				 * short-map, the pool never goes idle, and the
-				 * FMR pool grows without bound (the fmr_frd /
-				 * fmr_pool fields are left NULL so the caller's
-				 * kiblnd_fmr_pool_unmap() is a no-op).
+				 * FMR pool grows without bound (the unmap
+				 * leaves the fmr_frd / fmr_pool fields NULL,
+				 * so the caller's kiblnd_fmr_pool_unmap() is a
+				 * no-op).
 				 */
-				spin_lock(&fps->fps_lock);
-				frd->frd_posted = false;
-				list_add_tail(&frd->frd_list,
-					      &fpo->fast_reg.fpo_pool_list);
-				fpo->fpo_map_count--;
-				spin_unlock(&fps->fps_lock);
+				fmr->fmr_frd = frd;
+				fmr->fmr_pool = fpo;
+				kiblnd_fmr_pool_unmap(fmr, rc);
 				return rc;
 			}
 
@@ -2179,17 +2194,26 @@ no_fmr:
 	spin_unlock(&fps->fps_lock);
 
 	CDEBUG(D_NET, "Allocate new FMR pool\n");
+	gen = kiblnd_dev_hdev_gen(dev);
 	rc = kiblnd_create_fmr_pool(fps, &fpo);
+	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 	spin_lock(&fps->fps_lock);
 	fps->fps_increasing = 0;
 	wake_up_var(fps);
-	if (rc == 0) {
+	if (rc == 0 && gen != dev->ibd_hdev_gen) {
+		/* the HCA changed during the creation */
+		list_add(&fpo->fpo_list, &zombies);
+	} else if (rc == 0) {
 		fps->fps_version++;
 		list_add_tail(&fpo->fpo_list, &fps->fps_pool_list);
 	} else {
 		fps->fps_next_retry = ktime_get_seconds() + IBLND_POOL_RETRY;
 	}
 	spin_unlock(&fps->fps_lock);
+	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	if (!list_empty(&zombies))
+		kiblnd_destroy_fmr_pool_list(&zombies);
 
 	goto again;
 }
@@ -2333,6 +2357,12 @@ kiblnd_pool_free_node(struct kib_pool *pool, struct list_head *node)
 	list_add(node, &pool->po_free_list);
 	pool->po_allocated--;
 
+	/* A failed pool holds a ref on the hdev of an old HCA. Nothing
+	 * allocates from it again, so destroy it when the last node goes.
+	 */
+	if (pool->po_failed && pool->po_allocated == 0)
+		list_move(&pool->po_list, &zombies);
+
 	list_for_each_entry_safe(pool, tmp, &ps->ps_pool_list, po_list) {
 		/* the first pool is persistent */
 		if (ps->ps_pool_list.next == &pool->po_list)
@@ -2350,8 +2380,12 @@ kiblnd_pool_free_node(struct kib_pool *pool, struct list_head *node)
 struct list_head *
 kiblnd_pool_alloc_node(struct kib_poolset *ps)
 {
+	struct kib_dev		*dev = ps->ps_net->ibn_dev;
+	LIST_HEAD(zombies);
 	struct list_head	*node;
 	struct kib_pool	*pool;
+	unsigned long		flags;
+	unsigned int		gen;
 	int			rc;
 	unsigned int		interval = 1;
 	ktime_t time_before;
@@ -2404,13 +2438,18 @@ again:
 
 	CDEBUG(D_NET, "%s pool exhausted, allocate new pool\n", ps->ps_name);
 	time_before = ktime_get();
+	gen = kiblnd_dev_hdev_gen(dev);
 	rc = ps->ps_pool_create(ps, ps->ps_pool_size, &pool);
 	CDEBUG(D_NET, "ps_pool_create took %lld ms to complete\n",
 	       ktime_ms_delta(ktime_get(), time_before));
 
+	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 	spin_lock(&ps->ps_lock);
 	ps->ps_increasing = 0;
-	if (rc == 0) {
+	if (rc == 0 && gen != dev->ibd_hdev_gen) {
+		/* the HCA changed during the creation */
+		list_add(&pool->po_list, &zombies);
+	} else if (rc == 0) {
 		list_add_tail(&pool->po_list, &ps->ps_pool_list);
 	} else {
 		ps->ps_next_retry = ktime_get_seconds() + IBLND_POOL_RETRY;
@@ -2418,6 +2457,10 @@ again:
 		       ps->ps_name);
 	}
 	spin_unlock(&ps->ps_lock);
+	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	if (!list_empty(&zombies))
+		kiblnd_destroy_pool_list(&zombies);
 
 	goto again;
 }
@@ -2484,11 +2527,14 @@ kiblnd_create_tx_pool(struct kib_poolset *ps, int size, struct kib_pool **pp_po)
 	int            npg;
 	struct kib_pool *pool;
 	struct kib_tx_pool *tpo;
+	struct kib_hca_dev *hdev;
+
+	hdev = kiblnd_current_hdev(ps->ps_net->ibn_dev);
 
 	LIBCFS_CPT_ALLOC(tpo, lnet_cpt_table(), ps->ps_cpt, sizeof(*tpo));
 	if (tpo == NULL) {
 		CERROR("Failed to allocate TX pool\n");
-		return -ENOMEM;
+		goto out_hdev;
 	}
 
 	pool = &tpo->tpo_pool;
@@ -2500,15 +2546,14 @@ kiblnd_create_tx_pool(struct kib_poolset *ps, int size, struct kib_pool **pp_po)
 	if (kiblnd_alloc_pages(&tpo->tpo_tx_pages, ps->ps_cpt, npg) != 0) {
 		CERROR("Can't allocate tx pages: %d\n", npg);
 		CFS_FREE_PTR(tpo);
-		return -ENOMEM;
+		goto out_hdev;
 	}
 
 	LIBCFS_CPT_ALLOC(tpo->tpo_tx_descs, lnet_cpt_table(), ps->ps_cpt,
 			 size * sizeof(struct kib_tx));
 	if (tpo->tpo_tx_descs == NULL) {
 		CERROR("Can't allocate %d tx descriptors\n", size);
-		ps->ps_pool_destroy(pool);
-		return -ENOMEM;
+		goto out_pool;
 	}
 
 	memset(tpo->tpo_tx_descs, 0, size * sizeof(struct kib_tx));
@@ -2556,12 +2601,15 @@ kiblnd_create_tx_pool(struct kib_poolset *ps, int size, struct kib_pool **pp_po)
 	}
 
 	if (i == size) {
-		kiblnd_map_tx_pool(tpo);
+		kiblnd_map_tx_pool(tpo, hdev);
 		*pp_po = pool;
 		return 0;
 	}
 
+out_pool:
 	ps->ps_pool_destroy(pool);
+out_hdev:
+	kiblnd_hdev_decref(hdev);
 	return -ENOMEM;
 }
 
@@ -2924,6 +2972,25 @@ kiblnd_dev_need_failover(struct kib_dev *dev, struct net *ns)
 	return rc;
 }
 
+/* Fail the pools of @net. The caller holds kib_global_lock for write,
+ * and destroys the zombies after the unlock.
+ */
+static void
+kiblnd_fail_net_pools(struct kib_net *net, struct list_head *zombie_tpo,
+		      struct list_head *zombie_fpo)
+{
+	int i;
+
+	cfs_cpt_for_each(i, lnet_cpt_table()) {
+		kiblnd_fail_poolset(&net->ibn_tx_ps[i]->tps_poolset,
+				    zombie_tpo);
+
+		if (net->ibn_fmr_ps != NULL)
+			kiblnd_fail_fmr_poolset(net->ibn_fmr_ps[i],
+						zombie_fpo);
+	}
+}
+
 int
 kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 {
@@ -2939,7 +3006,6 @@ kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 	struct net_device *netdev;
 	unsigned long flags;
 	int rc = 0;
-	int i;
 	bool set_fatal = true;
 
 	LASSERT(*kiblnd_tunables.kib_dev_failover > 1 ||
@@ -3061,18 +3127,11 @@ kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 
 	old = dev->ibd_hdev;
 	dev->ibd_hdev = hdev;	/* take over the refcount */
+	dev->ibd_hdev_gen++;
 	hdev = old;
 
-	list_for_each_entry(net, &dev->ibd_nets, ibn_list) {
-		cfs_cpt_for_each(i, lnet_cpt_table()) {
-			kiblnd_fail_poolset(&net->ibn_tx_ps[i]->tps_poolset,
-					    &zombie_tpo);
-
-			if (net->ibn_fmr_ps != NULL)
-				kiblnd_fail_fmr_poolset(net->ibn_fmr_ps[i],
-							&zombie_fpo);
-		}
-	}
+	list_for_each_entry(net, &dev->ibd_nets, ibn_list)
+		kiblnd_fail_net_pools(net, &zombie_tpo, &zombie_fpo);
 
 	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
  out:
@@ -3681,12 +3740,15 @@ static int kiblnd_dev_start_threads(struct kib_dev *dev, bool newdev, u32 *cpts,
 static int
 kiblnd_startup(struct lnet_ni *ni)
 {
+	LIST_HEAD(zombie_tpo);
+	LIST_HEAD(zombie_fpo);
 	char *ifname = NULL;
 	struct lnet_inetdev *ifaces = NULL;
 	struct sockaddr_storage addr;
 	struct kib_dev *ibdev = NULL;
 	struct kib_net *net = NULL;
 	unsigned long flags;
+	unsigned int gen;
 	int rc;
 	int i;
 	bool newdev;
@@ -3831,6 +3893,7 @@ kiblnd_startup(struct lnet_ni *ni)
 	if (rc != 0)
 		goto failed;
 
+	gen = kiblnd_dev_hdev_gen(ibdev);
 	rc = kiblnd_net_init_pools(net, ni, ni->ni_cpts, ni->ni_ncpts);
 	if (rc != 0) {
 		CERROR("Failed to initialize NI pools: %d\n", rc);
@@ -3840,10 +3903,17 @@ kiblnd_startup(struct lnet_ni *ni)
 	write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 	ibdev->ibd_nnets++;
 	list_add_tail(&net->ibn_list, &ibdev->ibd_nets);
+	if (gen != ibdev->ibd_hdev_gen)	/* the HCA changed */
+		kiblnd_fail_net_pools(net, &zombie_tpo, &zombie_fpo);
 	/* for health check */
 	if (ibdev->ibd_hdev->ibh_state == IBLND_DEV_PORT_DOWN)
 		kiblnd_set_ni_fatal_on(ibdev->ibd_hdev, 1);
 	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+	if (!list_empty(&zombie_tpo))
+		kiblnd_destroy_pool_list(&zombie_tpo);
+	if (!list_empty(&zombie_fpo))
+		kiblnd_destroy_fmr_pool_list(&zombie_fpo);
 
 	/* The net is on ibd_nets before the query, so the netdev notifier
 	 * sees a link event that arrives during it. rtnl_lock() spans the

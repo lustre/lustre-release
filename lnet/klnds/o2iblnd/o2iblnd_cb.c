@@ -35,6 +35,7 @@ static void kiblnd_bounce_copyout_worker(struct work_struct *work);
 static void
 kiblnd_tx_done(struct kib_tx *tx)
 {
+	enum lnet_msg_hstatus hstatus;
 	struct lnet_msg *lntmsg[2];
 	bool zeroed = false;
 	int rc;
@@ -108,6 +109,7 @@ kiblnd_tx_done(struct kib_tx *tx)
 	lntmsg[0] = tx->tx_lntmsg[0]; tx->tx_lntmsg[0] = NULL;
 	lntmsg[1] = tx->tx_lntmsg[1]; tx->tx_lntmsg[1] = NULL;
 	rc = tx->tx_status;
+	hstatus = tx->tx_hstatus;
 
 	if (tx->tx_conn != NULL) {
 		kiblnd_conn_decref(tx->tx_conn);
@@ -126,7 +128,7 @@ kiblnd_tx_done(struct kib_tx *tx)
 
 		/* propagate health status to LNet for requests */
 		if (i == 0 && lntmsg[i])
-			lntmsg[i]->msg_health_status = tx->tx_hstatus;
+			lntmsg[i]->msg_health_status = hstatus;
 
 		lnet_finalize(lntmsg[i], rc);
 	}
@@ -753,7 +755,8 @@ static int kiblnd_map_tx(struct lnet_ni *ni, struct kib_tx *tx,
 			 struct kib_rdma_desc *rd, int nfrags)
 {
 	struct kib_net *net = ni->ni_data;
-	struct kib_hca_dev *hdev = net->ibn_dev->ibd_hdev;
+	/* map on the HCA of the pool, which kiblnd_unmap_tx() also uses */
+	struct kib_hca_dev *hdev = tx->tx_pool->tpo_hdev;
 	u64 last_end = 0;
 	u32 nob;
 	int i;

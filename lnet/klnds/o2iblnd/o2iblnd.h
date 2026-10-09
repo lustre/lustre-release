@@ -184,6 +184,10 @@ struct kib_dev {
 	unsigned int		ibd_can_failover;
 	struct list_head	ibd_nets;
 	struct kib_hca_dev	*ibd_hdev;
+	/* changes each time ibd_hdev changes. kib_global_lock protects
+	 * it. A gen check keeps the lock until it adds or fails the pool.
+	 */
+	unsigned int		ibd_hdev_gen;
 	enum kib_dev_caps	ibd_dev_caps;
 };
 
