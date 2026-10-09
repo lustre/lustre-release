@@ -184,6 +184,12 @@ struct kib_dev {
 	unsigned int		ibd_can_failover;
 	struct list_head	ibd_nets;
 	struct kib_hca_dev	*ibd_hdev;
+	/* DMA device of ibd_hdev, for kiblnd_get_dev_prio() */
+	struct device __rcu	*ibd_dma_dev;
+	/* netns of the NI that created the dev. Only NIs in this netns
+	 * use the dev.
+	 */
+	struct net		*ibd_ns;
 	/* changes each time ibd_hdev changes. kib_global_lock protects
 	 * it. A gen check keeps the lock until it adds or fails the pool.
 	 */
@@ -1262,7 +1268,7 @@ kiblnd_kiov_skip(const struct bio_vec **kiov, int *niov, int *offset)
 int kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event);
 int kiblnd_translate_mtu(int value);
 
-int kiblnd_dev_failover(struct kib_dev *dev, struct net *ns);
+int kiblnd_dev_failover(struct kib_dev *dev);
 int kiblnd_create_peer(struct lnet_ni *ni, struct kib_peer_ni **peerp,
 		       struct lnet_nid *nid);
 bool kiblnd_reconnect_peer(struct kib_peer_ni *peer);

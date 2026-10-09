@@ -2991,9 +2991,35 @@ kiblnd_fail_net_pools(struct kib_net *net, struct list_head *zombie_tpo,
 	}
 }
 
-int
-kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
+/* Set the DMA device of @dev from @hdev. The caller holds kib_global_lock
+ * for write, and gives the result to kiblnd_dev_put_dma() after the unlock.
+ */
+static struct device *
+kiblnd_dev_set_dma(struct kib_dev *dev, struct kib_hca_dev *hdev)
 {
+	struct device *old = rcu_dereference_protected(dev->ibd_dma_dev,
+				lockdep_is_held(&kiblnd_data.kib_global_lock));
+
+	rcu_assign_pointer(dev->ibd_dma_dev,
+			   hdev ? get_device(hdev->ibh_ibdev->dma_device) :
+			   NULL);
+	return old;
+}
+
+static void
+kiblnd_dev_put_dma(struct device *dma)
+{
+	if (dma == NULL)
+		return;
+
+	synchronize_rcu();	/* for kiblnd_get_dev_prio() */
+	put_device(dma);
+}
+
+int
+kiblnd_dev_failover(struct kib_dev *dev)
+{
+	struct net *ns = dev->ibd_ns;
 	LIST_HEAD(zombie_tpo);
 	LIST_HEAD(zombie_ppo);
 	LIST_HEAD(zombie_fpo);
@@ -3002,6 +3028,7 @@ kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 	struct kib_hca_dev *old;
 	struct ib_pd *pd;
 	struct kib_net *net;
+	struct device *dma = NULL;
 	struct sockaddr_storage addr;
 	struct net_device *netdev;
 	unsigned long flags;
@@ -3128,6 +3155,7 @@ kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 	old = dev->ibd_hdev;
 	dev->ibd_hdev = hdev;	/* take over the refcount */
 	dev->ibd_hdev_gen++;
+	dma = kiblnd_dev_set_dma(dev, hdev);
 	hdev = old;
 
 	list_for_each_entry(net, &dev->ibd_nets, ibn_list)
@@ -3135,6 +3163,7 @@ kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 
 	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
  out:
+	kiblnd_dev_put_dma(dma);
 	if (!list_empty(&zombie_tpo))
 		kiblnd_destroy_pool_list(&zombie_tpo);
 	if (!list_empty(&zombie_ppo))
@@ -3177,23 +3206,58 @@ kiblnd_dev_failover(struct kib_dev *dev, struct net *ns)
 	return rc;
 }
 
+/* The failover thread uses @dev and the pools of its nets until it clears
+ * ibd_failover. The caller holds kib_global_lock for write. The wait
+ * releases the lock and takes it again.
+ */
+static void
+kiblnd_dev_wait_failover(struct kib_dev *dev, unsigned long *flags)
+{
+	unsigned int i = 0;
+
+	while (dev->ibd_failover) {
+		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, *flags);
+		/* Warn after 1, 2, 4, 8... seconds */
+		if (++i % 10 == 0)
+			CDEBUG_LIMIT(is_power_of_2(i / 10) ? D_WARNING : D_NET,
+				     "%s: waiting for the failover thread\n",
+				     dev->ibd_ifname);
+		schedule_timeout_uninterruptible(cfs_time_seconds(1) / 10);
+		write_lock_irqsave(&kiblnd_data.kib_global_lock, *flags);
+	}
+}
+
 void
 kiblnd_destroy_dev(struct kib_dev *dev)
 {
+	rwlock_t *glock = &kiblnd_data.kib_global_lock;
+	struct device *dma;
+	unsigned long flags;
+
 	LASSERT(dev->ibd_nnets == 0);
 	LASSERT(list_empty(&dev->ibd_nets));
 
+	write_lock_irqsave(glock, flags);
+	kiblnd_dev_wait_failover(dev, &flags);
 	list_del(&dev->ibd_fail_list);
 	list_del(&dev->ibd_list);
+	dma = kiblnd_dev_set_dma(dev, NULL);
+	write_unlock_irqrestore(glock, flags);
+
+	kiblnd_dev_put_dma(dma);
 
 	if (dev->ibd_hdev != NULL)
 		kiblnd_hdev_decref(dev->ibd_hdev);
 
+	if (dev->ibd_ns != NULL)
+		put_net(dev->ibd_ns);
+
 	LIBCFS_FREE(dev, sizeof(*dev));
 }
 
+/* Find the dev of @ifname in netns @ns. Each netns has its own devs. */
 static struct kib_dev *
-kiblnd_dev_search(char *ifname)
+kiblnd_dev_search(struct net *ns, char *ifname)
 {
 	struct kib_dev *alias = NULL;
 	struct kib_dev *dev;
@@ -3202,6 +3266,9 @@ kiblnd_dev_search(char *ifname)
 
 	colon = strchr(ifname, ':');
 	list_for_each_entry(dev, &kiblnd_data.kib_devs, ibd_list) {
+		if (!net_eq(dev->ibd_ns, ns))
+			continue;
+
 		if (strcmp(&dev->ibd_ifname[0], ifname) == 0)
 			return dev;
 
@@ -3239,7 +3306,7 @@ kiblnd_handle_link_state_change(struct net_device *dev,
 	bool update_ping_buf = false;
 	int state;
 
-	event_kibdev = kiblnd_dev_search(dev->name);
+	event_kibdev = kiblnd_dev_search(dev_net(dev), dev->name);
 	if (!event_kibdev)
 		goto out;
 
@@ -3324,7 +3391,7 @@ kiblnd_handle_inetaddr_change(struct net_device *dev, unsigned long event, int f
 	struct lnet_ni *ni = NULL;
 	bool link_down;
 
-	event_kibdev = kiblnd_dev_search(dev->name);
+	event_kibdev = kiblnd_dev_search(dev_net(dev), dev->name);
 	if (!event_kibdev)
 		goto out;
 
@@ -3539,6 +3606,7 @@ kiblnd_shutdown(struct lnet_ni *ni)
 		LASSERT(net->ibn_dev->ibd_nnets > 0);
 		net->ibn_dev->ibd_nnets--;
 		list_del(&net->ibn_list);
+		kiblnd_dev_wait_failover(net->ibn_dev, &flags);
 		write_unlock_irqrestore(g_lock, flags);
 
 		wake_up_all(&kiblnd_data.kib_connd_waitq);
@@ -3579,7 +3647,7 @@ out:
 }
 
 static int
-kiblnd_base_startup(struct net *ns)
+kiblnd_base_startup(void)
 {
 	struct kib_sched_info *sched;
 	int rc;
@@ -3647,7 +3715,7 @@ kiblnd_base_startup(struct net *ns)
 	}
 
 	if (*kiblnd_tunables.kib_dev_failover != 0)
-		rc = kiblnd_thread_start(kiblnd_failover_thread, ns,
+		rc = kiblnd_thread_start(kiblnd_failover_thread, NULL,
 					 "kiblnd_failover");
 
 	if (rc != 0) {
@@ -3757,7 +3825,7 @@ kiblnd_startup(struct lnet_ni *ni)
 	LASSERT(ni->ni_net->net_lnd == &the_o2iblnd);
 
 	if (kiblnd_data.kib_init == IBLND_INIT_NOTHING) {
-		rc = kiblnd_base_startup(ni->ni_net_ns);
+		rc = kiblnd_base_startup();
 		if (rc != 0)
 			return rc;
 	}
@@ -3839,7 +3907,7 @@ kiblnd_startup(struct lnet_ni *ni)
 		ni->ni_nid.nid_addr[0] = sa->sin_addr.s_addr;
 	}
 
-	ibdev = kiblnd_dev_search(ifname);
+	ibdev = kiblnd_dev_search(ni->ni_net_ns, ifname);
 	newdev = ibdev == NULL;
 	/* hmm...create kib_dev even for alias */
 	if (ibdev == NULL || strcmp(&ibdev->ibd_ifname[0], ifname) != 0) {
@@ -3858,15 +3926,19 @@ kiblnd_startup(struct lnet_ni *ni)
 		INIT_LIST_HEAD(&ibdev->ibd_list); /* not yet in kib_devs */
 		INIT_LIST_HEAD(&ibdev->ibd_fail_list);
 
+		ibdev->ibd_ns = get_net(ni->ni_net_ns);
+
 		/* initialize the device */
-		rc = kiblnd_dev_failover(ibdev, ni->ni_net_ns);
+		rc = kiblnd_dev_failover(ibdev);
 		if (rc) {
 			CERROR("ko2iblnd: Can't initialize device: rc = %d\n",
 			       rc);
 			goto failed;
 		}
 
+		write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 		list_add_tail(&ibdev->ibd_list, &kiblnd_data.kib_devs);
+		write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 	}
 
 	net->ibn_dev = ibdev;

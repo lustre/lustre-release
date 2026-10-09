@@ -2046,13 +2046,17 @@ unsigned int
 kiblnd_get_dev_prio(struct lnet_ni *ni, struct lnet_device_id *dev_id)
 {
 	struct kib_net *net = ni->ni_data;
-	struct device *dev = NULL;
+	unsigned int prio;
 
-	if (net)
-		dev = net->ibn_dev->ibd_hdev->ibh_ibdev->dma_device;
+	if (!net)
+		return lnet_get_dev_prio(NULL, dev_id);
 
-	return lnet_get_dev_prio(dev, dev_id);
+	rcu_read_lock();
+	prio = lnet_get_dev_prio(rcu_dereference(net->ibn_dev->ibd_dma_dev),
+				 dev_id);
+	rcu_read_unlock();
 
+	return prio;
 }
 
 /**
@@ -4381,7 +4385,6 @@ kiblnd_failover_thread(void *arg)
 {
 	rwlock_t *glock = &kiblnd_data.kib_global_lock;
 	struct kib_dev *dev;
-	struct net *ns = arg;
 	wait_queue_entry_t wait;
 	unsigned long flags;
 	int rc;
@@ -4408,7 +4411,7 @@ kiblnd_failover_thread(void *arg)
 			dev->ibd_failover = 1;
 			write_unlock_irqrestore(glock, flags);
 
-			rc = kiblnd_dev_failover(dev, ns);
+			rc = kiblnd_dev_failover(dev);
 
 			write_lock_irqsave(glock, flags);
 
