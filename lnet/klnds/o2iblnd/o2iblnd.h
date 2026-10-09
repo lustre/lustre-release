@@ -700,7 +700,7 @@ struct kib_peer_ni {
 	struct lnet_ni		*ibp_ni;
 	/* all active connections */
 	struct list_head	ibp_conns;
-	/* connections with an inflight active connect request */
+	/* connections with an inflight connect request */
 	struct list_head	ibp_connreqs;
 	/* next connection to send on for round robin */
 	struct kib_conn		*ibp_next_conn;

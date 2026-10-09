@@ -2551,6 +2551,16 @@ kiblnd_peer_connect_failed(struct kib_peer_ni *peer_ni, int active,
 	kiblnd_txlist_done(&zombies, error, hstatus);
 }
 
+/* Drop the ref that @cmid holds on @conn. Only the caller that clears the
+ * context drops the ref, so a later CM event cannot drop it again.
+ */
+static void
+kiblnd_cm_conn_put(struct rdma_cm_id *cmid, struct kib_conn *conn)
+{
+	if (cmpxchg(&cmid->context, conn, NULL) == conn)
+		kiblnd_conn_decref(conn);
+}
+
 static void
 kiblnd_connreq_done(struct kib_conn *conn, int status)
 {
@@ -2666,10 +2676,11 @@ kiblnd_deregister_connreq(struct kib_conn *conn)
 	/* check race conditions */
 	write_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 
-	if (conn->ibc_state == IBLND_CONN_ACTIVE_CONNECT &&
+	if ((conn->ibc_state == IBLND_CONN_ACTIVE_CONNECT ||
+	     conn->ibc_state == IBLND_CONN_PASSIVE_WAIT) &&
 	    !list_empty(&conn->ibc_list))
 		list_del_init(&conn->ibc_list);
-	else if (conn->ibc_state != IBLND_CONN_PASSIVE_WAIT)
+	else
 		rc = -EALREADY;
 
 	write_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
@@ -2685,7 +2696,7 @@ kiblnd_abort_connreq(struct kib_conn *conn)
 		return;
 
 	kiblnd_connreq_done(conn, -ENETDOWN);
-	kiblnd_conn_decref(conn);
+	kiblnd_cm_conn_put(conn->ibc_cmid, conn);
 }
 
 static void
@@ -3066,7 +3077,13 @@ kiblnd_passive_connect(struct rdma_cm_id *cmid, void *priv, int priv_nob)
 
 		kiblnd_reject(cmid, &rej);
 		kiblnd_connreq_done(conn, rc);
-		kiblnd_conn_decref(conn);
+		kiblnd_cm_conn_put(cmid, conn);
+	} else {
+		/* to track connect request timeouts */
+		write_lock_irqsave(g_lock, flags);
+		conn->ibc_last_send = ktime_get();
+		list_add(&conn->ibc_list, &conn->ibc_peer->ibp_connreqs);
+		write_unlock_irqrestore(g_lock, flags);
 	}
 
 	lnet_ni_decref(ni);
@@ -3488,7 +3505,7 @@ kiblnd_active_connect(struct rdma_cm_id *cmid)
 		CNETERR("Can't connect to %s: cm_id %p: rc = %d\n",
 			libcfs_nidstr(&peer_ni->ibp_nid), cmid, rc);
 		kiblnd_connreq_done(conn, rc);
-		kiblnd_conn_decref(conn);
+		kiblnd_cm_conn_put(cmid, conn);
 		return 0;
 	}
 
@@ -3606,9 +3623,9 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		return event->status;           /* rc != 0 destroys cmid */
 
 	case RDMA_CM_EVENT_UNREACHABLE:
-		conn = cmid->context;
+		conn = READ_ONCE(cmid->context);
 
-		/* The DISCONNECTED handler clears the cm_id context, but the
+		/* kiblnd_cm_conn_put() clears the cm_id context, but the
 		 * cm_id stays ours until connd reaps the conn. A non-zero
 		 * return would have the CM destroy it now, and connd would
 		 * destroy it again. Nothing left to do, so ignore the event.
@@ -3629,11 +3646,14 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 			return 0;
 
 		kiblnd_connreq_done(conn, -ENETDOWN);
-		kiblnd_conn_decref(conn);
+		kiblnd_cm_conn_put(cmid, conn);
 		return 0;
 
 	case RDMA_CM_EVENT_CONNECT_ERROR:
-		conn = cmid->context;
+		conn = READ_ONCE(cmid->context);
+		if (conn == NULL)	/* conn in teardown */
+			return 0;
+
 		CNETERR("%s: CONNECT ERROR %d cm_id %p conn %p state: %d\n",
 			libcfs_nidstr(&conn->ibc_peer->ibp_nid),
 			event->status, cmid, conn, conn->ibc_state);
@@ -3647,12 +3667,15 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 			return 0;
 
 		kiblnd_connreq_done(conn, -ENOTCONN);
-		kiblnd_conn_decref(conn);
+		kiblnd_cm_conn_put(cmid, conn);
 
 		return 0;
 
 	case RDMA_CM_EVENT_REJECTED:
-		conn = cmid->context;
+		conn = READ_ONCE(cmid->context);
+		if (conn == NULL)	/* conn in teardown */
+			return 0;
+
 		CNETERR("%s: REJECTED %d cm_id %p conn %p ibc_state: %d\n",
 			libcfs_nidstr(&conn->ibc_peer->ibp_nid),
 			event->status, cmid, conn, conn->ibc_state);
@@ -3678,11 +3701,13 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		default:
 			return 0;
 		}
-		kiblnd_conn_decref(conn);
+		kiblnd_cm_conn_put(cmid, conn);
 		return 0;
 
 	case RDMA_CM_EVENT_ESTABLISHED:
-		conn = cmid->context;
+		conn = READ_ONCE(cmid->context);
+		if (conn == NULL)	/* conn in teardown */
+			return 0;
 		switch (conn->ibc_state) {
 		default:
 			CERROR("%s: ESTABLISHED (ignored): %d cm_id %p conn %p ibc_state: %d\n",
@@ -3693,6 +3718,11 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		case IBLND_CONN_PASSIVE_WAIT:
 			CDEBUG(D_NET, "ESTABLISHED (passive): %s cm_id %p conn %p\n",
 				libcfs_nidstr(&conn->ibc_peer->ibp_nid), cmid, conn);
+
+			/* ignore, if aborted by the lnd */
+			if (kiblnd_deregister_connreq(conn) == -EALREADY)
+				return 0;
+
 			kiblnd_connreq_done(conn, 0);
 			break;
 
@@ -3717,17 +3747,22 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		return 0;
 
 	case RDMA_CM_EVENT_DISCONNECTED:
-		conn = cmid->context;
+		conn = READ_ONCE(cmid->context);
+		if (conn == NULL)	/* conn in teardown */
+			return 0;
+
 		if (conn->ibc_state < IBLND_CONN_ESTABLISHED) {
 			CERROR("%s DISCONNECTED cm_id %p conn %p\n",
 				libcfs_nidstr(&conn->ibc_peer->ibp_nid), cmid,
 				conn);
+			/* ignore, if aborted by the lnd */
+			if (kiblnd_deregister_connreq(conn) == -EALREADY)
+				return 0;
 			kiblnd_connreq_done(conn, -ECONNRESET);
 		} else {
 			kiblnd_close_conn(conn, 0);
 		}
-		kiblnd_conn_decref(conn);
-		cmid->context = NULL;
+		kiblnd_cm_conn_put(cmid, conn);
 		return 0;
 
 	case RDMA_CM_EVENT_DEVICE_REMOVAL:
@@ -3742,7 +3777,10 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		return 0;
 
 	case RDMA_CM_EVENT_CONNECT_RESPONSE:
-		conn = cmid->context;
+		conn = READ_ONCE(cmid->context);
+		if (conn == NULL)	/* conn in teardown */
+			return 0;
+
 		LCONSOLE_INFO("RDMA_CM_EVENT_CONNECT_RESPONSE from %s, with status %d, ibc_state %d\n",
 			      libcfs_nidstr(&conn->ibc_peer->ibp_nid),
 			      event->status, conn->ibc_state);
@@ -3817,7 +3855,7 @@ kiblnd_check_conns(int idx)
 			}
 		}
 
-		/* check for connect request timeouts (rdma_connect()) */
+		/* check for connect request timeouts */
 		list_for_each_entry(conn, &peer_ni->ibp_connreqs, ibc_list) {
 			s64 d;
 
