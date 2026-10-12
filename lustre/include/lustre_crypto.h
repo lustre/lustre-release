@@ -136,49 +136,18 @@ static inline int llcrypt_decrypt_pagecache_blocks(struct folio *folio,
 	return 0;
 }
 
-/*
- * Encrypt a page cache @folio into a bounce page, with
- * fscrypt_encrypt_pagecache_blocks(), which takes a page before kernel 6.15.
- * It only handles order-0 page cache folios, as their head page carries the
- * mapping and index, so @pgno must be 0.
- */
-static inline struct folio *
-llcrypt_encrypt_pagecache_blocks(struct folio *folio, s32 pgno,
-				 unsigned int len, unsigned int offs,
-				 gfp_t gfp_flags)
+static inline int llcrypt_encrypt_block_inplace(const struct inode *inode,
+						struct page *page,
+						unsigned int len,
+						unsigned int offs,
+						u64 lblk_num, gfp_t gfp_flags)
 {
-	struct page *ciphertext;
-
-	if (WARN_ON_ONCE(pgno > 0))
-		return ERR_PTR(-EINVAL);
-
-#ifdef HAVE_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
-	ciphertext = fscrypt_encrypt_pagecache_blocks(folio, len, offs,
-						      gfp_flags);
+#ifdef HAVE_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP
+	return fscrypt_encrypt_block_inplace(inode, page, len, offs, lblk_num);
 #else
-	ciphertext = fscrypt_encrypt_pagecache_blocks(folio_page(folio, 0), len,
-						      offs, gfp_flags);
+	return fscrypt_encrypt_block_inplace(inode, page, len, offs, lblk_num,
+					     gfp_flags);
 #endif
-	if (IS_ERR(ciphertext))
-		return ERR_CAST(ciphertext);
-	return page_folio(ciphertext);
-}
-
-/*
- * If *foliop is a bounce folio, free it and set *foliop to the page cache
- * folio, as fscrypt_finalize_bounce_page() does. This function is needed as
- * the fscrypt one takes a page, and was removed in kernel 7.3.
- */
-static inline void llcrypt_finalize_bounce_page(struct folio **foliop,
-						s32 *pgno)
-{
-	struct page *page = folio_page(*foliop, 0);
-
-	if (fscrypt_is_bounce_page(page)) {
-		*foliop = page_folio(fscrypt_pagecache_page(page));
-		*pgno = -*pgno;
-		fscrypt_free_bounce_page(page);
-	}
 }
 
 #define LL_IOC_SET_ENCRYPTION_POLICY FS_IOC_SET_ENCRYPTION_POLICY

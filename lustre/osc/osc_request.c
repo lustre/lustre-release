@@ -1650,19 +1650,130 @@ static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
 		folio_clear_private(folio);
 	}
 }
-#else /* !CONFIG_LL_ENCRYPTION */
-static inline struct folio *
-osc_encrypt_pagecache_blocks(const struct inode *inode, pgoff_t index,
-			     bool directio, struct folio *src, s32 srcpg,
-			     struct folio *dst, s32 dstpg, unsigned int len,
-			     unsigned int offs, gfp_t gfp_flags)
+#elif defined(HAVE_LUSTRE_CRYPTO) /* && !CONFIG_LL_ENCRYPTION */
+/**
+ * osc_encrypt_pagecache_blocks() - encrypt blocks with in-kernel fscrypt
+ * @inode:     The inode of the file
+ * @index:     The index of the page to encrypt within the file
+ * @directio:  The page is a direct IO page from the user buffer
+ * @src:       The folio containing the block(s) to encrypt
+ * @srcpg:     The page offset in @src
+ * @dst:       The folio to put encryption result
+ * @dstpg:     The folio offset to put encryption result
+ * @len:       Total size of the block(s) to encrypt.  Must be a nonzero
+ *		multiple of the filesystem's block size.
+ * @offs:      Byte offset within the page of the first block to encrypt.
+ *		Must be a multiple of the filesystem's block size.
+ * @gfp_flags: Memory allocation flags
+ *
+ * In-kernel fscrypt does not export a function to encrypt into a bounce folio
+ * provided by the caller, and fscrypt_encrypt_pagecache_blocks() needs a
+ * locked page cache folio, so it cannot encrypt a direct IO page from the
+ * user buffer. So copy the clear text into our bounce folio, and encrypt it in
+ * place there.
+ * @src is only read here, and just need to be stable.
+ */
+static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
+						  pgoff_t index,
+						  bool directio,
+						  struct folio *src,
+						  s32 srcpg,
+						  struct folio *dst,
+						  s32 dstpg,
+						  unsigned int len,
+						  unsigned int offs,
+						  gfp_t gfp_flags)
 {
-	return llcrypt_encrypt_pagecache_blocks(src, srcpg, len, offs,
-						gfp_flags);
+	const unsigned int blockbits = inode->i_blkbits;
+	const unsigned int blocksize = 1 << blockbits;
+	u64 lblk_num = ((u64)index << (PAGE_SHIFT - blockbits)) +
+		(offs >> blockbits);
+	struct page *dstpage;
+	void *srcaddr;
+	void *dstaddr;
+	unsigned int i;
+	int err;
+
+	if (WARN_ON_ONCE(!dst))
+		return ERR_PTR(-EINVAL);
+
+	if (WARN_ON_ONCE(!directio && !folio_test_writeback(src) &&
+			 !folio_test_locked(src)))
+		return ERR_PTR(-EINVAL);
+
+	if (WARN_ON_ONCE(len <= 0 || offs + len > PAGE_SIZE ||
+			 !IS_ALIGNED(len | offs, blocksize)))
+		return ERR_PTR(-EINVAL);
+
+	dstpage = folio_page(dst, max(dstpg, 0));
+	srcaddr = kmap_local_page(folio_page(src, max(srcpg, 0)));
+	dstaddr = kmap_local_page(dstpage);
+	memcpy(dstaddr + offs, srcaddr + offs, len);
+	kunmap_local(dstaddr);
+	kunmap_local(srcaddr);
+
+	for (i = offs; i < offs + len; i += blocksize, lblk_num++) {
+		err = llcrypt_encrypt_block_inplace(inode, dstpage, blocksize,
+						    i, lblk_num, gfp_flags);
+		if (err)
+			return ERR_PTR(err);
+	}
+	/* Set PagePrivate2 to tell osc_brw_encrypt() that the cipher folio
+	 * is the one from the OSC pool.
+	 */
+	folio_set_private_2(dst);
+	folio_set_private(dst);
+	(void)folio_change_private(dst, src);
+	return dst;
 }
-#define osc_finalize_bounce_page(folio, pgno)	\
-	llcrypt_finalize_bounce_page(folio, pgno)
+
+/**
+ * osc_finalize_bounce_page() - give back the source folio of a bounce folio
+ * @foliop: pointer to the bounce folio, replaced with the source folio
+ * @pgno:   pointer to the page offset in the source folio, negated
+ *
+ * The bounce folio was filled by osc_encrypt_pagecache_blocks(), which saved
+ * the source folio in its private data.
+ */
+static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
+{
+	struct folio *folio = *foliop;
+
+	folio_clear_checked(folio);
+	*foliop = folio_get_private(folio);
+	*pgno = 0 - *pgno;
+	folio_clear_private_2(folio);
+	(void)folio_change_private(folio, NULL);
+	folio_clear_private(folio);
+}
+#else /* !HAVE_LUSTRE_CRYPTO */
+static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
+						  pgoff_t index,
+						  bool directio,
+						  struct folio *src,
+						  s32 srcpg,
+						  struct folio *dst,
+						  s32 dstpg,
+						  unsigned int len,
+						  unsigned int offs,
+						  gfp_t gfp_flags)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
+{
+}
 #endif
+
+/* Bounce folios have PG_checked set, no mapping, and the source
+ * folio in their private data.
+ */
+static inline bool osc_is_bounce_folio(struct folio *folio)
+{
+	return folio_test_checked(folio) && folio_test_private(folio) &&
+	       !folio->mapping;
+}
 
 /*
  * osc_release_bounce_pages() - release encrypted bounce pages from brw_ext
@@ -1687,11 +1798,9 @@ static inline void osc_release_bounce_pages(struct brw_ext **pga, u32 brw_count,
 		if (!brw->bp_folio)
 			continue;
 
-		/* Bounce pages used by *_encrypt_pagecache_blocks()
+		/* Bounce pages used by osc_encrypt_pagecache_blocks()
 		 * called from osc_brw_prep_request()
-		 * are identified by the folio_[checked|private_2] flags:
-		 *   checked => folio is encrypted with a bounce page
-		 *   private_2 => bounce folio allocated from obd_pool_*
+		 * are identified by osc_is_bounce_folio().
 		 *
 		 * When brw_is_bounce_split() is true the origin folio is a
 		 * system cache large order folio. All bounce folios will
@@ -1705,7 +1814,7 @@ static inline void osc_release_bounce_pages(struct brw_ext **pga, u32 brw_count,
 			for (pgno = 0; pgno < brw_npgs(brw); pgno++) {
 				folio = brw_folio(brw, pgno);
 
-				if (folio_test_checked(folio)) {
+				if (osc_is_bounce_folio(folio)) {
 					s32 tmp = 0;
 
 					osc_finalize_bounce_page(&folio, &tmp);
@@ -1716,16 +1825,11 @@ static inline void osc_release_bounce_pages(struct brw_ext **pga, u32 brw_count,
 			/* clear the bounce */
 			brw->bp_folio = orig_folio;
 			brw_clear_encrypted(brw);
-		} else if (folio_test_checked(brw->bp_folio)) {
-			struct folio *folio = brw->bp_folio;
+		} else if (osc_is_bounce_folio(brw->bp_folio)) {
 			s32 pgno = brw_pgno(brw);
 
-			/* PG_checked is also PG_swapcache, so a DIO folio
-			 * that was never bounced can get here
-			 */
 			osc_finalize_bounce_page(&brw->bp_folio, &pgno);
-			if (brw->bp_folio != folio)
-				brw_clear_encrypted(brw);
+			brw_clear_encrypted(brw);
 		}
 		brw->bp_count -= brw->bp_count_diff;
 		brw->bp_off += brw->bp_off_diff;
@@ -1733,9 +1837,7 @@ static inline void osc_release_bounce_pages(struct brw_ext **pga, u32 brw_count,
 		brw->bp_off_diff = 0;
 	}
 	if (pa) {
-#ifdef CONFIG_LL_ENCRYPTION
 		obd_pool_put_folios_array(&pa[npgs], npgs);
-#endif
 		OBD_FREE_PTR_ARRAY_LARGE(pa, npgs * 2);
 	}
 #endif /* HAVE_LUSTRE_CRYPTO */
@@ -1953,7 +2055,6 @@ osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
 			RETURN(-ENOMEM);
 		}
 
-#ifdef CONFIG_LL_ENCRYPTION
 		rc = obd_pool_get_folios_array(pa, npgs);
 		if (rc) {
 			CDEBUG(D_SEC, "failed to allocate from enc pool: %d\n",
@@ -1964,7 +2065,6 @@ osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
 		}
 		/* reserve a 'clean' set of pointers at the second half */
 		memcpy(&pa[npgs], pa, sizeof(*pa) * npgs);
-#endif
 
 		for (i = 0; i < brw_count; i++) {
 			struct brw_ext *pg = pga[i];

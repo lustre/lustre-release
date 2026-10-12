@@ -642,6 +642,9 @@ int llcrypt_d_revalidate(struct dentry *dentry, unsigned int flags)
 #endif /* !HAVE_FSCRYPT_D_REVALIDATE || CONFIG_LL_ENCRYPTION */
 
 const struct llcrypt_operations lustre_cryptops = {
+#if !defined(CONFIG_LL_ENCRYPTION) && defined(FS_CFLG_OWN_PAGES)
+	.flags			= FS_CFLG_OWN_PAGES,
+#endif
 	.key_prefix		= "lustre:",
 	.get_context		= ll_get_context,
 	.set_context		= ll_set_context,

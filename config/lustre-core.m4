@@ -3330,29 +3330,6 @@ AC_DEFUN([LC_HAVE_VFS_MKDIR_RETURNS_DENTRY], [
 ]) # LC_HAVE_VFS_MKDIR_RETURNS_DENTRY
 
 #
-# LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
-#
-# Linux commit v6.14-rc1-18-g59b59a9431
-#   fscrypt: Change fscrypt_encrypt_pagecache_blocks() to take a folio
-#
-AC_DEFUN([LC_SRC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO], [
-	LB2_LINUX_TEST_SRC([fscrypt_encrypt_pagecache_blocks_folio], [
-		#include <linux/fscrypt.h>
-	],[
-		struct folio *folio = NULL;
-
-		(void)fscrypt_encrypt_pagecache_blocks(folio, 0, 0, GFP_NOFS);
-	],[-Werror])
-])
-AC_DEFUN([LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO], [
-	LB2_MSG_LINUX_TEST_RESULT([if fscrypt_encrypt_pagecache_blocks() takes a folio],
-	[fscrypt_encrypt_pagecache_blocks_folio], [
-		AC_DEFINE(HAVE_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO, 1,
-			[fscrypt_encrypt_pagecache_blocks() takes a folio])
-	])
-]) # LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
-
-#
 # LC_HAVE_TRY_LOOKUP_NOPERM
 #
 # Linux commit v6.15-rc1-5-g06c567403ae5
@@ -3598,6 +3575,27 @@ AC_DEFUN([LC_HAVE_NETIF_GET_FLAGS],[
 			  [netif_get_flags does not exist, use dev_get_flags])
 	])
 ]) # LC_HAVE_NETIF_GET_FLAGS
+
+#
+# LC_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP
+#
+# Linux commit v6.16-rc2-8-g47462586f913
+#     fscrypt: Remove gfp_t argument from fscrypt_encrypt_block_inplace()
+#
+AC_DEFUN([LC_SRC_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP],[
+	LB2_LINUX_TEST_SRC([fscrypt_encrypt_block_inplace_no_gfp], [
+		#include <linux/fscrypt.h>
+	],[
+		(void)fscrypt_encrypt_block_inplace(NULL, NULL, 0, 0, 0);
+	],[-Werror])
+])
+AC_DEFUN([LC_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP],[
+	LB2_MSG_LINUX_TEST_RESULT([if fscrypt_encrypt_block_inplace() has no gfp],
+	[fscrypt_encrypt_block_inplace_no_gfp], [
+		AC_DEFINE(HAVE_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP, 1,
+			[fscrypt_encrypt_block_inplace() has no gfp_t argument])
+	])
+]) # LC_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP
 
 #
 # LC_HAVE_INODE_JUST_DROP
@@ -4328,7 +4326,6 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 	LC_SRC_HAVE_HRTIMER_SETUP
 	LC_SRC_HAVE_IOPS_MKDIR_RETURNS_DENTRY
 	LC_SRC_HAVE_VFS_MKDIR_RETURNS_DENTRY
-	LC_SRC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
 
 	# 6.16
 	LC_SRC_HAVE_TRY_LOOKUP_NOPERM
@@ -4345,6 +4342,7 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 	LC_SRC_HAVE_CAN_MMAP_FILE
 	LC_SRC_HAVE_WQ_PERCPU
 	LC_SRC_HAVE_SYSTEM_DFL_WQ
+	LC_SRC_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP
 
 	# 6.18
 	LC_SRC_HAVE_INODE_JUST_DROP
@@ -4571,7 +4569,6 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 	LC_HAVE_HRTIMER_SETUP
 	LC_HAVE_IOPS_MKDIR_RETURNS_DENTRY
 	LC_HAVE_VFS_MKDIR_RETURNS_DENTRY
-	LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
 
 	# 6.16
 	LC_HAVE_TRY_LOOKUP_NOPERM
@@ -4588,6 +4585,7 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 	LC_HAVE_CAN_MMAP_FILE
 	LC_HAVE_WQ_PERCPU
 	LC_HAVE_SYSTEM_DFL_WQ
+	LC_FSCRYPT_ENCRYPT_BLOCK_INPLACE_NO_GFP
 
 	# 6.18
 	LC_HAVE_INODE_JUST_DROP
