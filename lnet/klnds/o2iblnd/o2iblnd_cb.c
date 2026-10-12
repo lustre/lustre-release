@@ -1368,6 +1368,11 @@ kiblnd_queue_tx_locked(struct kib_tx *tx, struct kib_conn *conn)
 			/* PUT_DONE first attached to conn as a PUT_REQ */
 			LASSERT(tx->tx_conn == conn);
 			LASSERT(tx->tx_msg->ibm_type == IBLND_MSG_PUT_DONE);
+			/* the PUT_REQ send completes on @conn */
+			if (tx->tx_sending != 0) {
+				list_add(&tx->tx_list, &conn->ibc_active_txs);
+				return;
+			}
 			tx->tx_conn = NULL;
 			kiblnd_conn_decref(conn);
 		}
