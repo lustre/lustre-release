@@ -257,7 +257,10 @@ kiblnd_post_rx(struct kib_rx *rx, int credit)
 	LASSERT(conn->ibc_state >= IBLND_CONN_INIT);
 	LASSERT(rx->rx_nob >= 0);              /* not posted */
 
+	/* kiblnd_reap_conn() takes ibc_lock before it destroys the QP */
+	spin_lock(&conn->ibc_lock);
 	if (conn->ibc_state > IBLND_CONN_ESTABLISHED) {
+		spin_unlock(&conn->ibc_lock);
 		kiblnd_drop_rx(rx);             /* No more posts for this rx */
 		return 0;
 	}
@@ -273,29 +276,22 @@ kiblnd_post_rx(struct kib_rx *rx, int credit)
 		CERROR("Can't post rx for %s: rc = %d\n",
 		       libcfs_nidstr(&conn->ibc_peer->ibp_nid), rc);
 		rx->rx_nob = 0;
+	} else if (credit != IBLND_POSTRX_NO_CREDIT &&
+		   conn->ibc_state == IBLND_CONN_ESTABLISHED) {
+		if (credit == IBLND_POSTRX_PEER_CREDIT)
+			conn->ibc_outstanding_credits++;
+		else
+			conn->ibc_reserved_credits++;
+		kiblnd_check_sends_locked(conn);
 	}
-
-	if (conn->ibc_state < IBLND_CONN_ESTABLISHED) /* Initial post */
-		goto out;
-
-	if (unlikely(rc != 0)) {
-		kiblnd_close_conn(conn, rc);
-		kiblnd_drop_rx(rx);	/* No more posts for this rx */
-		goto out;
-	}
-
-	if (credit == IBLND_POSTRX_NO_CREDIT)
-		goto out;
-
-	spin_lock(&conn->ibc_lock);
-	if (credit == IBLND_POSTRX_PEER_CREDIT)
-		conn->ibc_outstanding_credits++;
-	else
-		conn->ibc_reserved_credits++;
-	kiblnd_check_sends_locked(conn);
 	spin_unlock(&conn->ibc_lock);
 
-out:
+	/* not the initial post */
+	if (unlikely(rc != 0) && conn->ibc_state >= IBLND_CONN_ESTABLISHED) {
+		kiblnd_close_conn(conn, rc);
+		kiblnd_drop_rx(rx);	/* No more posts for this rx */
+	}
+
 	kiblnd_conn_decref(conn);
 	return rc;
 }
@@ -409,7 +405,7 @@ kiblnd_handle_rx(struct kib_rx *rx)
 		msg->ibm_type, credits,
 		msg->ibm_nob,
 		conn->ibc_cmid,
-		conn->ibc_cmid->qp ? conn->ibc_cmid->qp->qp_num : 0);
+		conn->ibc_qp_num);
 	kiblnd_dump_conn_dbg(conn);
 
 	if (credits != 0) {
@@ -942,7 +938,7 @@ __must_hold(&conn->ibc_lock)
 		CDEBUG(D_NET, "%s: no credits cm_id %p qp_num 0x%x\n",
 			libcfs_nidstr(&peer_ni->ibp_nid),
 			conn->ibc_cmid,
-			conn->ibc_cmid->qp ? conn->ibc_cmid->qp->qp_num : 0);
+			conn->ibc_qp_num);
 		kiblnd_dump_conn_dbg(conn);
 		return -EAGAIN;
 	}
@@ -975,7 +971,7 @@ __must_hold(&conn->ibc_lock)
 			libcfs_nidstr(&peer_ni->ibp_nid),
 			conn->ibc_noops_posted,
 			conn->ibc_cmid,
-			conn->ibc_cmid->qp ? conn->ibc_cmid->qp->qp_num : 0);
+			conn->ibc_qp_num);
 		kiblnd_dump_conn_dbg(conn);
 		return 0;
 	}
@@ -984,7 +980,7 @@ __must_hold(&conn->ibc_lock)
 		msg->ibm_type, credit,
 		msg->ibm_nob,
 		conn->ibc_cmid,
-		conn->ibc_cmid->qp ? conn->ibc_cmid->qp->qp_num : 0);
+		conn->ibc_qp_num);
 	kiblnd_dump_conn_dbg(conn);
 
 	kiblnd_pack_msg(peer_ni->ibp_ni, msg, ver,
@@ -2776,6 +2772,176 @@ kiblnd_close_hca_conns(struct ib_device *ibdev)
 	} while (connreq != NULL);
 }
 
+/* kiblnd_abort_txs() keeps a queued tx with a posted send, such as a PUT
+ * that got its PUT_ACK first. Move it to ibc_active_txs for the reap.
+ */
+static void
+kiblnd_reap_queued_txs_locked(struct kib_conn *conn, struct list_head *txs)
+{
+	struct kib_tx *tx;
+	struct kib_tx *tnxt;
+
+	list_for_each_entry_safe(tx, tnxt, txs, tx_list) {
+		if (tx->tx_sending == 0)
+			continue;
+		tx->tx_queued = 0;
+		list_move(&tx->tx_list, &conn->ibc_active_txs);
+	}
+}
+
+/* Stop the schedulers of @conn, so that each completion of @conn has one
+ * owner. kiblnd_cq_completion() then skips @conn.
+ */
+static void
+kiblnd_conn_stop_scheds(struct kib_conn *conn)
+{
+	struct kib_sched_info *sched = conn->ibc_sched;
+	unsigned long flags;
+	bool busy;
+
+	for (;;) {
+		spin_lock_irqsave(&sched->ibs_lock, flags);
+		busy = conn->ibc_scheduled || conn->ibc_sched_active > 0;
+		if (!busy)
+			conn->ibc_reaped = 1;
+		spin_unlock_irqrestore(&sched->ibs_lock, flags);
+		if (!busy)
+			break;
+		schedule_timeout_uninterruptible(cfs_time_seconds(1) / 100);
+	}
+}
+
+/* kiblnd_create_conn() destroyed the QP of @conn after an rx post failed.
+ * The HCA can discard the flushes of the posted rxs, so release each one
+ * here. The conn never connected, so kiblnd_rx_complete() is not needed.
+ * Return the number of rxs.
+ */
+int
+kiblnd_drop_posted_rxs(struct kib_conn *conn)
+{
+	int nrx = 0;
+	int i;
+
+	kiblnd_conn_stop_scheds(conn);
+	for (i = 0; i < IBLND_RX_MSGS(conn); i++) {
+		if (conn->ibc_rxs[i].rx_nob < 0) {	/* posted */
+			conn->ibc_rxs[i].rx_nob = 0;
+			kiblnd_drop_rx(&conn->ibc_rxs[i]);
+			nrx++;
+		}
+	}
+	return nrx;
+}
+
+/* An HCA in reset can refuse to flush a QP. Then the HCA never completes
+ * the posted rxs and txs of @conn, and their conn refs stay. Complete them
+ * here with a flush error. The state of @conn is IBLND_CONN_DISCONNECTED,
+ * so o2iblnd posts no more work on it.
+ */
+static void
+kiblnd_reap_conn(struct kib_conn *conn)
+{
+	struct kib_tx *tx;
+	int nrx = 0;
+	int ntx = 0;
+	bool busy;
+	int i;
+
+	kiblnd_conn_stop_scheds(conn);
+
+	/* each post of an rx or tx checks the state under ibc_lock */
+	spin_lock(&conn->ibc_lock);
+	spin_unlock(&conn->ibc_lock);
+
+	/* the HCA adds no completion of @conn after this */
+	if (conn->ibc_cmid->qp != NULL)
+		rdma_destroy_qp(conn->ibc_cmid);
+
+	for (i = 0; conn->ibc_rxs != NULL && i < IBLND_RX_MSGS(conn); i++) {
+		if (conn->ibc_rxs[i].rx_nob < 0) {	/* posted */
+			kiblnd_rx_complete(&conn->ibc_rxs[i],
+					   IB_WC_WR_FLUSH_ERR, 0);
+			nrx++;
+		}
+	}
+
+	/* kiblnd_tx_complete() can remove @tx and the next tx */
+	spin_lock(&conn->ibc_lock);
+	kiblnd_reap_queued_txs_locked(conn, &conn->ibc_tx_noops);
+	kiblnd_reap_queued_txs_locked(conn, &conn->ibc_tx_queue);
+	kiblnd_reap_queued_txs_locked(conn, &conn->ibc_tx_queue_rsrvd);
+	kiblnd_reap_queued_txs_locked(conn, &conn->ibc_tx_queue_nocred);
+	do {
+		busy = false;
+		list_for_each_entry(tx, &conn->ibc_active_txs, tx_list) {
+			if (tx->tx_sending == 0)
+				continue;
+			spin_unlock(&conn->ibc_lock);
+			kiblnd_tx_complete(tx, IB_WC_WR_FLUSH_ERR);
+			spin_lock(&conn->ibc_lock);
+			ntx++;
+			busy = true;
+			break;
+		}
+	} while (busy);
+	spin_unlock(&conn->ibc_lock);
+
+	CDEBUG(D_NET, "%s: reaped %d rx and %d tx of conn %p\n",
+	       libcfs_nidstr(&conn->ibc_peer->ibp_nid), nrx, ntx, conn);
+}
+
+/* Reap each disconnected conn on @ibdev. kiblnd_hca_remove() calls this
+ * after the HCA had time to flush the QPs.
+ */
+void
+kiblnd_reap_hca_conns(struct ib_device *ibdev)
+{
+	struct kib_hca_dev *hdev;
+	struct kib_conn *conn;
+	unsigned long flags;
+
+	do {
+		struct kib_conn *found = NULL;
+
+		read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
+		spin_lock(&kiblnd_data.kib_hdevs_lock);
+		list_for_each_entry(hdev, &kiblnd_data.kib_hdevs, ibh_list) {
+			if (hdev->ibh_ibdev != ibdev)
+				continue;
+			list_for_each_entry(conn, &hdev->ibh_conns,
+					    ibc_hdev_list) {
+				/* only this thread sets ibc_reaped on a
+				 * disconnected conn, and a conn with no ref
+				 * waits for connd. iwcm holds the QP until
+				 * rdma_destroy_id(), so rdma_destroy_qp()
+				 * waits on an iWARP conn.
+				 * So a function reset of an iWARP HCA still
+				 * blocks kiblnd_hca_remove().
+				 */
+				if (!conn->ibc_reaped &&
+				    conn->ibc_state ==
+				    IBLND_CONN_DISCONNECTED &&
+				    !rdma_protocol_iwarp(ibdev,
+					conn->ibc_cmid->port_num) &&
+				    atomic_inc_not_zero(&conn->ibc_refcount)) {
+					found = conn;
+					break;
+				}
+			}
+			if (found != NULL)
+				break;
+		}
+		spin_unlock(&kiblnd_data.kib_hdevs_lock);
+		read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
+
+		conn = found;
+		if (conn != NULL) {
+			kiblnd_reap_conn(conn);
+			kiblnd_conn_decref(conn);
+		}
+	} while (conn != NULL);
+}
+
 static void
 kiblnd_reject(struct rdma_cm_id *cmid, struct kib_rej *rej)
 {
@@ -4329,6 +4495,20 @@ kiblnd_qp_event(struct ib_event *event, void *arg)
 static void
 kiblnd_complete(struct ib_wc *wc)
 {
+	/* Act as an HCA in reset. It does not flush the QPs, and it does
+	 * not complete the sends. Thus each send that o2iblnd posts after
+	 * the fail_loc set stays posted.
+	 */
+	if ((wc->status == IB_WC_WR_FLUSH_ERR ||
+	     kiblnd_wreqid2type(wc->wr_id) == IBLND_WID_TX) &&
+	    CFS_FAIL_CHECK(CFS_FAIL_O2IBLND_HCA_RESET))
+		return;
+
+	/* the posted rxs of a conn that kiblnd_create_conn() aborts */
+	if (wc->status == IB_WC_WR_FLUSH_ERR &&
+	    CFS_FAIL_CHECK(CFS_FAIL_O2IBLND_RX_POST))
+		return;
+
 	switch (kiblnd_wreqid2type(wc->wr_id)) {
 	default:
 		LBUG();
@@ -4382,7 +4562,7 @@ kiblnd_cq_completion(struct ib_cq *cq, void *arg)
 
 	conn->ibc_ready = 1;
 
-	if (!conn->ibc_scheduled &&
+	if (!conn->ibc_scheduled && !conn->ibc_reaped &&
 	    (conn->ibc_nrx > 0 ||
 	     conn->ibc_nsends_posted > 0)) {
 		kiblnd_conn_addref(conn); /* +1 ref for sched_conns */
@@ -4404,6 +4584,18 @@ kiblnd_cq_event(struct ib_event *event, void *arg)
 
 	CERROR("%s: async CQ event type %d\n",
 	       libcfs_nidstr(&conn->ibc_peer->ibp_nid), event->event);
+}
+
+/* The poll or the CQ notify failed. Clear ibc_scheduled, so that
+ * kiblnd_reap_conn() sees no scheduler on @conn. A later CQ event can
+ * queue @conn again.
+ */
+static void
+kiblnd_sched_conn_done_locked(struct kib_conn *conn)
+{
+	conn->ibc_scheduled = 0;
+	conn->ibc_sched_active--;
+	kiblnd_conn_decref(conn);
 }
 
 int
@@ -4447,6 +4639,7 @@ kiblnd_scheduler(void *arg)
 			LASSERT(conn->ibc_scheduled);
 			list_del(&conn->ibc_sched_list);
 			conn->ibc_ready = 0;
+			conn->ibc_sched_active++;
 
 			spin_unlock_irqrestore(&sched->ibs_lock, flags);
 
@@ -4461,9 +4654,9 @@ kiblnd_scheduler(void *arg)
 					      libcfs_nidstr(&conn->ibc_peer->ibp_nid),
 					      conn, rc);
 					kiblnd_close_conn(conn, -EIO);
-					kiblnd_conn_decref(conn);
 					spin_lock_irqsave(&sched->ibs_lock,
 							  flags);
+					kiblnd_sched_conn_done_locked(conn);
 					continue;
 				}
 
@@ -4484,8 +4677,8 @@ kiblnd_scheduler(void *arg)
 				      libcfs_nidstr(&conn->ibc_peer->ibp_nid),
 				      conn, rc);
 				kiblnd_close_conn(conn, -EIO);
-				kiblnd_conn_decref(conn);
 				spin_lock_irqsave(&sched->ibs_lock, flags);
+				kiblnd_sched_conn_done_locked(conn);
 				continue;
 			}
 
@@ -4514,6 +4707,7 @@ kiblnd_scheduler(void *arg)
 				spin_lock_irqsave(&sched->ibs_lock, flags);
 			}
 
+			conn->ibc_sched_active--;
 			kiblnd_conn_decref(conn); /* ..drop my ref from above */
 			did_something = true;
 		}

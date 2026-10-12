@@ -1,0 +1,276 @@
+# ---
+# summary: Reap the conns of an HCA that does not flush on removal
+# jira: LU-6132
+# description: >
+#   In a function reset, the HCA does not flush the posted rxs and txs
+#   of a closed conn.  Then kiblnd_hca_remove() waits forever.  The test
+#   uses Soft-RoCE on 2 nodes.  First a conn create fails after it posts
+#   some rxs.  The create must drop these rxs.  Then lst sends bulk
+#   traffic, and the test drops each flush and send completion.  The
+#   delete of the RDMA link must reap the conns in 10 s or less.
+# keywords: [o2iblnd, lnet, rdma]
+# duration: 20
+# start: stopped
+# modifies: [lnet, fail_loc, debug]
+# observes: [debug_log]
+# ...
+
+# Print each RDMA device on interface $2 of node $1, one per line, as
+# "<dev> rxe" for a Soft-RoCE device or "<dev> hw" for another device
+rdma_devs_on_if_316() {
+	local node=$1
+	local intf=$2
+	local rxe=$(do_node $node "grep -H . /sys/class/infiniband/*/parent" \
+		    2>/dev/null |
+		    awk -F'[/:]' -v i=$intf '$NF == i { print $5 }')
+
+	do_node $node "rdma link show" |
+		awk -v i=$intf -v rxe=" $(echo $rxe) " '$NF == i {
+			split($2, d, "/")
+			print d[1], index(rxe, " " d[1] " ") ? "rxe" : "hw" }' |
+		sort -u
+}
+
+# Undo the changes of test_316. Each step is safe to run again. $1 is the
+# remote node. $2 is the local interface. $3 is the local RDMA device from
+# before the test, or "". $4 is the lst pid file. $5 and later are the
+# nodes that get rxe316.
+cleanup_316() {
+	local rpeer=$1
+	local lif=$2
+	local ibdev=$3
+	local pidfile=$4
+	local node
+
+	# The EXIT trap runs with errexit on. A step can fail. For example, the
+	# unconfigure fails while lnet_selftest holds LNet. Do all the steps.
+	set +e
+	shift 4
+	if [[ -s $pidfile ]]; then
+		pkill -P $(cat $pidfile)
+		kill $(cat $pidfile)
+		wait $(cat $pidfile)
+	fi &>/dev/null
+	rm -f $pidfile
+	$LCTL set_param fail_loc=0 &>/dev/null
+	if [[ -n $ibdev && ! -e /sys/class/infiniband/$ibdev ]]; then
+		rdma link add $ibdev type rxe netdev $lif
+	fi
+	# Unload LNet before the delete, so that no conn holds the link
+	do_node $rpeer $LUSTRE_RMMOD &>/dev/null
+	cleanup_lnet &>/dev/null
+	for node in "$@"; do
+		do_node $node "rdma link delete rxe316" &>/dev/null
+	done
+}
+
+# Delete RDMA device $1 and wait up to 60 s. Set elapsed of the caller to
+# the time of the delete.
+delete_rdma_link_316() {
+	local ibdev=$1
+	local start=$SECONDS
+	local delpid
+
+	rdma link delete $ibdev &
+	delpid=$!
+	while kill -0 $delpid 2>/dev/null && (( SECONDS - start < 60 )); do
+		sleep 1
+	done
+	elapsed=$((SECONDS - start))
+	if kill -0 $delpid 2>/dev/null; then
+		cat /proc/$delpid/stack
+		error "rdma link delete $ibdev blocked for $elapsed s"
+	fi
+	wait $delpid || error "rdma link delete $ibdev failed rc = $?"
+	(( elapsed <= 10 )) ||
+		error "Delete took $elapsed s, wanted 10 s or less"
+	echo "Delete took $elapsed s"
+}
+
+# Add RDMA device $1 back on interface $2. The HCA comes back on the add,
+# so a ping to NID $3 must work again in 30 s.
+add_rdma_link_316() {
+	local ibdev=$1
+	local i
+
+	rdma link add $ibdev type rxe netdev $2 ||
+		error "Failed to add $ibdev back on $2"
+	for ((i = 0; i < 30; i++)); do
+		$LNETCTL ping $3 &>/dev/null && return 0
+		sleep 1
+	done
+	error "No ping to $3 30 s after the add"
+}
+
+# Print the sum of the LNet send and receive byte counters
+lnet_bytes_316() {
+	$LNETCTL stats show |
+		awk '/^ *(send|recv)_length:/ { n += $2 } END { print n + 0 }'
+}
+
+test_316() {
+	local rnodes=( $(remote_nodes_list | tr ',' ' ') )
+
+	(( ${#rnodes[@]} > 0 )) || skip_env "Need at least 1 remote node"
+
+	local rpeer=${rnodes[0]}
+	local node
+
+	for node in $HOSTNAME $rpeer; do
+		do_node $node "rdma link help 2>&1 | grep -q 'link delete'" ||
+			skip_env "Need rdma link add and delete on $node"
+		do_node $node "modprobe rdma_rxe" &>/dev/null ||
+			skip_env "Need rdma_rxe on $node"
+		do_node $node "modinfo ko2iblnd ||
+			ls $LUSTRE/../lnet/klnds/o2iblnd/ko2iblnd.ko" \
+			&>/dev/null || skip_env "Need ko2iblnd on $node"
+	done
+
+	# The o2ib net goes on the interface of the suite net, whatever
+	# NETTYPE is, and on the interface of the remote node that leads to it
+	local lif=${INTERFACES[0]}
+	local lip=$(ip -o -4 addr show dev $lif | awk '{ print $4 }' |
+		    cut -d/ -f1 | head -n 1)
+
+	[[ -n $lip ]] || skip_env "Need an IPv4 address on $lif"
+
+	local rif=$(do_node $rpeer "ip -o route get $lip" |
+		    sed -n 's/.* dev \([^ ]*\).*/\1/p')
+
+	[[ -n $rif ]] || skip_env "Need a route from $rpeer to $lip"
+
+	local -A intf=( [$HOSTNAME]=$lif [$rpeer]=$rif )
+	local -A dev
+	local added=()
+	local devs
+	local nif
+
+	for node in $HOSTNAME $rpeer; do
+		nif=${intf[$node]}
+		[[ $(do_node $node "cat /sys/class/net/$nif/type") == 1 ]] ||
+			skip_env "Need an Ethernet interface on $node"
+		devs=$(rdma_devs_on_if_316 $node $nif)
+		! grep -q " hw$" <<<"$devs" ||
+			skip_env "$nif on $node has an RDMA device"
+		dev[$node]=$(awk '$2 == "rxe" { print $1; exit }' <<<"$devs")
+		if [[ -z ${dev[$node]} ]]; then
+			dev[$node]=rxe316
+			added+=( $node )
+		fi
+	done
+
+	local ibdev=${dev[$HOSTNAME]}
+	local olddev=$ibdev
+	local lstpidf=$TMP/sanity-lnet-$testnum-lst.pid
+	local lstlog=$TMP/sanity-lnet-$testnum-lst.log
+
+	[[ ${added[0]} != $HOSTNAME ]] || olddev=""
+	stack_trap "cleanup_316 $rpeer $lif '$olddev' $lstpidf ${added[*]}"
+
+	cleanup_lnet || error "Failed to cleanup LNet"
+	do_node $rpeer $LUSTRE_RMMOD ||
+		error "Failed to unload modules on $rpeer"
+
+	for node in ${added[@]}; do
+		nif=${intf[$node]}
+		do_node $node "rdma link add rxe316 type rxe netdev $nif" ||
+			error "Failed to add a Soft-RoCE link on $node"
+	done
+
+	do_rpc_nodes $HOSTNAME,$rpeer load_lnet || error "Failed to load LNet"
+	do_rpc_nodes $HOSTNAME,$rpeer load_module \
+		../lnet/klnds/o2iblnd/ko2iblnd ||
+			error "Failed to load ko2iblnd"
+	for node in $HOSTNAME $rpeer; do
+		do_node $node "$LNETCTL lnet configure" ||
+			error "Failed to configure LNet on $node rc = $?"
+		nif=${intf[$node]}
+		do_node $node "$LNETCTL net add --net o2ib --if $nif" ||
+			error "Failed to add o2ib on $node rc = $?"
+	done
+	# Load lnet_selftest after the net add, so that it does not start
+	# the default nets of the suite
+	do_rpc_nodes $HOSTNAME,$rpeer load_module \
+		../lnet/selftest/lnet_selftest ||
+			error "Failed to load lnet-selftest module"
+
+	local lnid=$($LCTL list_nids | grep "@o2ib$")
+	local rnid=$(do_node $rpeer "$LCTL list_nids" | grep "@o2ib$")
+
+	[[ -n $lnid && -n $rnid ]] || error "Failed to find an o2ib NID"
+
+	local elapsed
+	local reaped
+	local nrx
+	local ntx
+
+	$LCTL set_param debug=+net
+	$LCTL clear
+
+	# A conn create that fails after it posts some rxs aborts the conn.
+	# The HCA does not flush these rxs, so the create drops them.
+	# The ping makes the connect, and it fails.
+#define CFS_FAIL_O2IBLND_RX_POST	0xf204
+	$LCTL set_param fail_loc=0xf204
+	$LNETCTL ping --timeout 10 $rnid
+	delete_rdma_link_316 $ibdev
+	$LCTL set_param fail_loc=0
+
+	reaped=$($LCTL dk | grep -o "dropped [0-9]* posted rx of aborted conn")
+	echo "$reaped"
+	nrx=$(awk '{ n += $2 } END { print n + 0 }' <<<"$reaped")
+	(( nrx > 0 )) || error "No posted rx of an aborted conn was dropped"
+
+	add_rdma_link_316 $ibdev $lif $rnid
+
+	# Bulk traffic keeps rxs and txs posted on the conn. lst sets up its
+	# session first, so wait up to 20 s for the traffic.
+	$LSTSH -f "$lnid" -t "$rnid" -m rw -n 12 -D 5 &> $lstlog &
+	echo $! > $lstpidf
+
+	local bytes=0
+	local i
+
+	for ((i = 0; i < 20; i++)); do
+		kill -0 $(cat $lstpidf) 2>/dev/null || break
+		bytes=$(lnet_bytes_316)
+		sleep 1
+		bytes=$(( $(lnet_bytes_316) - bytes ))
+		(( bytes < 1048576 )) || break
+	done
+	echo "LNet moved $bytes bytes in 1 s"
+	(( bytes >= 1048576 )) || {
+		cat $lstlog
+		error "No lst bulk traffic before the delete"
+	}
+	$LCTL clear
+
+	# Drop each flush completion and each send completion, as an HCA in a
+	# function reset does. Then each send that o2iblnd posts after the set
+	# stays posted until the reap. Without the reap, the delete blocks
+	# forever.
+#define CFS_FAIL_O2IBLND_HCA_RESET	0xf203
+	$LCTL set_param fail_loc=0xf203
+	# lst can stop its sends for 1 s or more. Wait for the first dropped
+	# send completion. libcfs sets CFS_FAILED (0x40000000) on the first
+	# hit. Before the delete, only a send completion hits, so that send
+	# stays posted until the reap.
+	for ((i = 0; i < 10; i++)); do
+		(( $($LCTL get_param -n fail_loc) & 0x40000000 )) && break
+		sleep 1
+	done
+	(( $($LCTL get_param -n fail_loc) & 0x40000000 )) ||
+		error "No send completion was dropped in 10 s"
+	delete_rdma_link_316 $ibdev
+	$LCTL set_param fail_loc=0
+
+	reaped=$($LCTL dk | grep -o "reaped [0-9]* rx and [0-9]* tx of conn.*")
+	echo "$reaped"
+	nrx=$(awk '{ n += $2 } END { print n + 0 }' <<<"$reaped")
+	ntx=$(awk '{ n += $5 } END { print n + 0 }' <<<"$reaped")
+	(( nrx > 0 )) || error "No posted rx was reaped"
+	(( ntx > 0 )) || error "No posted tx was reaped"
+
+	add_rdma_link_316 $ibdev $lif $rnid
+	# cleanup_316 stops lst
+}

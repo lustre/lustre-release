@@ -750,6 +750,7 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 	struct ib_cq *cq;
 	unsigned long flags;
 	int cpt;
+	int nrx;
 	int rc;
 	int i;
 
@@ -905,6 +906,7 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 		goto failed_2;
 	}
 
+	conn->ibc_qp_num = cmid->qp->qp_num;
 	conn->ibc_sched = sched;
 
 	if (!peer_ni->ibp_queue_depth_mod &&
@@ -936,7 +938,13 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 
 	/* post receives */
 	for (i = 0; i < IBLND_RX_MSGS(conn); i++) {
-		rc = kiblnd_post_rx(&conn->ibc_rxs[i], IBLND_POSTRX_NO_CREDIT);
+		/* fail the last post, so that the other rxs stay posted */
+		if (i == IBLND_RX_MSGS(conn) - 1 &&
+		    CFS_FAIL_CHECK(CFS_FAIL_O2IBLND_RX_POST))
+			rc = -EIO;
+		else
+			rc = kiblnd_post_rx(&conn->ibc_rxs[i],
+					    IBLND_POSTRX_NO_CREDIT);
 		if (rc != 0) {
 			CERROR("Can't post rxmsg: %d\n", rc);
 
@@ -956,6 +964,10 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 			 */
 			rdma_destroy_qp(conn->ibc_cmid);
 			conn->ibc_cmid = NULL;
+
+			nrx = kiblnd_drop_posted_rxs(conn);
+			CDEBUG(D_NET, "dropped %d posted rx of aborted conn %p\n",
+			       nrx, conn);
 
 			/* Drop my own and unused rxbuffer refcounts */
 			while (i++ <= IBLND_RX_MSGS(conn))
@@ -3189,6 +3201,9 @@ kiblnd_hca_remove(struct ib_device *ibdev)
 				lnet_mark_ping_buffer_for_update();
 				update_ping_buf = false;
 			}
+			/* a working HCA flushes its QPs in the first second */
+			if (i > 0)
+				kiblnd_reap_hca_conns(ibdev);
 		}
 		if (!kiblnd_hca_busy(ibdev))
 			break;

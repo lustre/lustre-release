@@ -667,6 +667,12 @@ struct kib_conn {
 	unsigned int		ibc_scheduled:1;
 	/* CQ callback fired */
 	unsigned int		ibc_ready:1;
+	/* kiblnd_conn_stop_scheds() ran; kiblnd_cq_completion() skips it */
+	unsigned int		ibc_reaped:1;
+	/* schedulers that handle a completion of the conn */
+	unsigned int		ibc_sched_active;
+	/* kiblnd_reap_conn() can free the QP, so debug output uses this */
+	u32			ibc_qp_num;
 	/* time of last send */
 	ktime_t			ibc_last_send;
 	/** link chain for kiblnd_check_conns only */
@@ -1032,6 +1038,8 @@ kiblnd_queue2str(struct kib_conn *conn, struct list_head *q)
 #define CFS_FAIL_O2IBLND			0xf200
 #define CFS_FAIL_O2IBLND_FMR_MAP_SHORT		0xf201
 #define CFS_FAIL_O2IBLND_BOUNCE_RD		0xf202
+#define CFS_FAIL_O2IBLND_HCA_RESET		0xf203
+#define CFS_FAIL_O2IBLND_RX_POST		0xf204
 
 static inline __u64
 kiblnd_ptr2wreqid(void *ptr, int type)
@@ -1233,6 +1241,7 @@ static inline unsigned int kiblnd_sg_dma_len(struct ib_device *dev,
 #define KIBLND_CONN_PARAM_LEN(e)	((e)->param.conn.private_data_len)
 
 void kiblnd_abort_txs(struct kib_conn *conn, struct list_head *txs);
+int kiblnd_drop_posted_rxs(struct kib_conn *conn);
 void kiblnd_map_rx_descs(struct kib_conn *conn);
 void kiblnd_unmap_rx_descs(struct kib_conn *conn);
 void kiblnd_pool_free_node(struct kib_pool *pool, struct list_head *node);
@@ -1321,6 +1330,7 @@ void kiblnd_destroy_conn(struct kib_conn *conn);
 void kiblnd_close_conn(struct kib_conn *conn, int error);
 void kiblnd_close_conn_locked(struct kib_conn *conn, int error);
 void kiblnd_close_hca_conns(struct ib_device *ibdev);
+void kiblnd_reap_hca_conns(struct ib_device *ibdev);
 
 void kiblnd_launch_tx(struct lnet_ni *ni, struct kib_tx *tx,
 		      struct lnet_nid *nid);
@@ -1355,8 +1365,10 @@ unsigned int kiblnd_get_dev_prio(struct lnet_ni *ni,
 			conn->ibc_reserved_credits,	\
 			conn->ibc_comms_error,		\
 			conn->ibc_cmid,			\
-			conn->ibc_cmid->qp ? conn->ibc_cmid->qp->qp_num : 0,	\
-			conn->ibc_cmid->qp ? (conn->ibc_cmid->qp->device ? dev_name(&conn->ibc_cmid->qp->device->dev) : "NULL") : "NULL");	\
+			conn->ibc_qp_num,		\
+			conn->ibc_hdev ?		\
+			dev_name(&conn->ibc_hdev->ibh_ibdev->dev) : \
+			"NULL");			\
 	else if (conn)					\
 		CDEBUG(D_NET, "conn %p state %d nposted %d/%d c/o/r %d/%d/%d ce %d : cm_id NULL\n",	\
 			conn,				\
