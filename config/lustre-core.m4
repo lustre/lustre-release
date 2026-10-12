@@ -3330,6 +3330,29 @@ AC_DEFUN([LC_HAVE_VFS_MKDIR_RETURNS_DENTRY], [
 ]) # LC_HAVE_VFS_MKDIR_RETURNS_DENTRY
 
 #
+# LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
+#
+# Linux commit v6.14-rc1-18-g59b59a9431
+#   fscrypt: Change fscrypt_encrypt_pagecache_blocks() to take a folio
+#
+AC_DEFUN([LC_SRC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO], [
+	LB2_LINUX_TEST_SRC([fscrypt_encrypt_pagecache_blocks_folio], [
+		#include <linux/fscrypt.h>
+	],[
+		struct folio *folio = NULL;
+
+		(void)fscrypt_encrypt_pagecache_blocks(folio, 0, 0, GFP_NOFS);
+	],[-Werror])
+])
+AC_DEFUN([LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO], [
+	LB2_MSG_LINUX_TEST_RESULT([if fscrypt_encrypt_pagecache_blocks() takes a folio],
+	[fscrypt_encrypt_pagecache_blocks_folio], [
+		AC_DEFINE(HAVE_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO, 1,
+			[fscrypt_encrypt_pagecache_blocks() takes a folio])
+	])
+]) # LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
+
+#
 # LC_HAVE_TRY_LOOKUP_NOPERM
 #
 # Linux commit v6.15-rc1-5-g06c567403ae5
@@ -4305,6 +4328,7 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 	LC_SRC_HAVE_HRTIMER_SETUP
 	LC_SRC_HAVE_IOPS_MKDIR_RETURNS_DENTRY
 	LC_SRC_HAVE_VFS_MKDIR_RETURNS_DENTRY
+	LC_SRC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
 
 	# 6.16
 	LC_SRC_HAVE_TRY_LOOKUP_NOPERM
@@ -4547,6 +4571,7 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 	LC_HAVE_HRTIMER_SETUP
 	LC_HAVE_IOPS_MKDIR_RETURNS_DENTRY
 	LC_HAVE_VFS_MKDIR_RETURNS_DENTRY
+	LC_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
 
 	# 6.16
 	LC_HAVE_TRY_LOOKUP_NOPERM

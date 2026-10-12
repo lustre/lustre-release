@@ -13,6 +13,7 @@
 
 #if defined(HAVE_LUSTRE_CRYPTO) && !defined(CONFIG_LL_ENCRYPTION)
 #define __FS_HAS_ENCRYPTION 1
+#include <lustre_compat/linux/folio.h>
 #include <linux/fscrypt.h>
 
 /* LLCRYPT_DIGESTED_* is provided by llcrypt.h but that is not present
@@ -20,7 +21,8 @@
  */
 #define LLCRYPT_DIGESTED_CHAR		'+'
 #define LLCRYPT_DIGESTED_CHAR_OLD	'_'
-#define LL_CRYPTO_BLOCK_SIZE		FS_CRYPTO_BLOCK_SIZE
+/* AES block size, FS_CRYPTO_BLOCK_SIZE before it was split in kernel 5.19 */
+#define LL_CRYPTO_BLOCK_SIZE		16
 #define llcrypt_name			fscrypt_name
 #define llcrypt_str			fscrypt_str
 #define LLTR_INIT			FSTR_INIT
@@ -45,10 +47,6 @@
 #endif
 #define llcrypt_has_encryption_key(inode)				\
 	fscrypt_has_encryption_key(inode)
-#define llcrypt_encrypt_pagecache_blocks(page, len, offs, gfp_flags)	\
-	fscrypt_encrypt_pagecache_blocks(page, len, offs, gfp_flags)
-#define llcrypt_decrypt_pagecache_blocks(page, len, offs)	\
-	fscrypt_decrypt_pagecache_blocks(page, len, offs)
 #define llcrypt_decrypt_block_inplace(inode, page, len, offs, lblk_num)	\
 	fscrypt_decrypt_block_inplace(inode, page, len, offs, lblk_num)
 #define llcrypt_inherit_context(parent, child, fs_data, preload)	\
@@ -60,7 +58,6 @@
 #endif
 #define llcrypt_put_encryption_info(inode) fscrypt_put_encryption_info(inode)
 #define llcrypt_free_inode(inode)	   fscrypt_free_inode(inode)
-#define llcrypt_finalize_bounce_page(pagep)  fscrypt_finalize_bounce_page(pagep)
 #define llcrypt_file_open(inode, filp)	fscrypt_file_open(inode, filp)
 #define llcrypt_ioctl_set_policy(filp, arg)  fscrypt_ioctl_set_policy(filp, arg)
 #define llcrypt_ioctl_get_policy_ex(filp, arg)	\
@@ -104,6 +101,85 @@
 	fscrypt_prepare_symlink(dir, target, len, max_len, disk_link)
 #define llcrypt_get_symlink(inode, caddr, max_size, done) \
 	fscrypt_get_symlink(inode, caddr, max_size, done)
+
+/*
+ * Decrypt the page @pgno of a page cache @folio in place, block by block, as
+ * fscrypt_decrypt_pagecache_blocks() does. This function is needed as the
+ * fscrypt one is not available on all supported kernels.
+ */
+static inline int llcrypt_decrypt_pagecache_blocks(struct folio *folio,
+						   s32 pgno, unsigned int len,
+						   unsigned int offs)
+{
+	const struct inode *inode = folio->mapping->host;
+	const unsigned int blockbits = inode->i_blkbits;
+	const unsigned int blocksize = 1 << blockbits;
+	s32 no = pgno > 0 ? pgno : 0;
+	u64 lblk_num = ((u64)(folio->index + no) << (PAGE_SHIFT - blockbits)) +
+		       (offs >> blockbits);
+	unsigned int i;
+	int err;
+
+	if (WARN_ON_ONCE(!folio_test_locked(folio)))
+		return -EINVAL;
+
+	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offs, blocksize)))
+		return -EINVAL;
+
+	for (i = offs; i < offs + len; i += blocksize, lblk_num++) {
+		err = fscrypt_decrypt_block_inplace(inode,
+						    folio_page(folio, no),
+						    blocksize, i, lblk_num);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/*
+ * Encrypt a page cache @folio into a bounce page, with
+ * fscrypt_encrypt_pagecache_blocks(), which takes a page before kernel 6.15.
+ * It only handles order-0 page cache folios, as their head page carries the
+ * mapping and index, so @pgno must be 0.
+ */
+static inline struct folio *
+llcrypt_encrypt_pagecache_blocks(struct folio *folio, s32 pgno,
+				 unsigned int len, unsigned int offs,
+				 gfp_t gfp_flags)
+{
+	struct page *ciphertext;
+
+	if (WARN_ON_ONCE(pgno > 0))
+		return ERR_PTR(-EINVAL);
+
+#ifdef HAVE_FSCRYPT_ENCRYPT_PAGECACHE_BLOCKS_FOLIO
+	ciphertext = fscrypt_encrypt_pagecache_blocks(folio, len, offs,
+						      gfp_flags);
+#else
+	ciphertext = fscrypt_encrypt_pagecache_blocks(folio_page(folio, 0), len,
+						      offs, gfp_flags);
+#endif
+	if (IS_ERR(ciphertext))
+		return ERR_CAST(ciphertext);
+	return page_folio(ciphertext);
+}
+
+/*
+ * If *foliop is a bounce folio, free it and set *foliop to the page cache
+ * folio, as fscrypt_finalize_bounce_page() does. This function is needed as
+ * the fscrypt one takes a page, and was removed in kernel 7.3.
+ */
+static inline void llcrypt_finalize_bounce_page(struct folio **foliop,
+						s32 *pgno)
+{
+	struct page *page = folio_page(*foliop, 0);
+
+	if (fscrypt_is_bounce_page(page)) {
+		*foliop = page_folio(fscrypt_pagecache_page(page));
+		*pgno = -*pgno;
+		fscrypt_free_bounce_page(page);
+	}
+}
 
 #define LL_IOC_SET_ENCRYPTION_POLICY FS_IOC_SET_ENCRYPTION_POLICY
 #define LL_IOC_GET_ENCRYPTION_POLICY_EX FS_IOC_GET_ENCRYPTION_POLICY_EX
