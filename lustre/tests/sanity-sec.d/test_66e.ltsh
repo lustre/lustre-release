@@ -1,0 +1,84 @@
+# ---
+# summary: buffered IO of encrypted file with folio locked by others
+# jira: LU-20949
+# description: >
+#   Do async and sync buffered writes to an encrypted file, the latter
+#   by truncating in the middle of a page, while mmap readers fault in
+#   its pages and so lock them briefly, also while they are being sent.
+#   Encryption of a write RPC trylocked the page cache folio, and when
+#   another thread held the lock briefly, it hit a WARN_ON_ONCE() in
+#   osc_encrypt_pagecache_blocks() and failed the write with -EINVAL.
+# keywords: [osc, llite, encryption, mmap]
+# duration: 130
+# modifies: [mount, fail_loc]
+# observes: [console]
+# ...
+
+test_66e() {
+	local testfile=$DIR/$tdir/$tfile
+	local tmpfile=$TMP/$tfile
+	local stop=$TMP/$tfile.stop
+	local readers=4
+	local loops=200
+	local pids=()
+	local warns
+	local start
+	local size
+	local i
+	local r
+
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	stack_trap "cleanup_for_enc_tests $tmpfile" EXIT
+	setup_for_enc_tests
+
+	# a size in the middle of a page, for truncate to do a sync write
+	size=$((4 * 1048576 - 3000))
+	dd if=/dev/urandom of=$tmpfile bs=1M count=4 ||
+		error "dd $tmpfile failed"
+	$TRUNCATE $tmpfile $size || error "truncate $tmpfile failed"
+	dd if=$tmpfile of=$testfile bs=1M conv=fsync ||
+		error "write of $testfile failed"
+
+	# mmap readers fault in the pages of $testfile, which locks each one
+	# briefly, also while it is being sent
+	rm -f $stop
+	for ((r = 0; r < readers; r++)); do
+		while [[ ! -e $stop ]]; do
+			$MULTIOP $testfile OSMRUc || break
+		done &
+		pids+=($!)
+	done
+	stack_trap "touch $stop; wait ${pids[*]}; rm -f $stop"
+
+	# a reader holds the lock of a folio under writeback for fail_val ms,
+	# and the encryption of a folio locked by another thread pauses twice
+	# as long, so that the folio is unlocked by then
+	warns=$(dmesg | grep -c "WARNING:.*\[osc\]")
+	$LCTL set_param fail_loc=OSC_ENCRYPT_PAUSE fail_val=10 ||
+		error "set fail_loc=OSC_ENCRYPT_PAUSE failed"
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+
+	start=$SECONDS
+	for ((i = 0; i < loops && SECONDS - start < 120; i++)); do
+		# async write: the folios are under writeback when encrypted
+		dd if=$tmpfile of=$testfile bs=1M conv=notrunc,fsync \
+			status=none || error "async write failed on loop $i"
+		# sync write: truncate in the middle of a page zeroes its end,
+		# and ll_io_zero_page() writes it with the folio locked
+		$TRUNCATE $testfile $size ||
+			error "sync write by truncate failed on loop $i"
+	done
+	echo "$i loops of async and sync writes in $((SECONDS - start))s"
+	$LCTL set_param fail_loc=0 fail_val=0
+	touch $stop
+	wait ${pids[*]}
+
+	(( $(dmesg | grep -c "WARNING:.*\[osc\]") == warns )) ||
+		error "WARNING from osc during writes"
+	cancel_lru_locks
+	cmp $tmpfile $testfile || error "buffered write corrupted $testfile"
+}

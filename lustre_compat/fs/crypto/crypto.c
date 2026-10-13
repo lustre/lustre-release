@@ -91,8 +91,7 @@ struct folio *llcrypt_alloc_bounce(gfp_t gfp_flags)
 /**
  * llcrypt_free_bounce_folio() - free a ciphertext bounce folio
  *
- * Free a bounce folio that was allocated by llcrypt_encrypt_pagecache_blocks(),
- * or by llcrypt_alloc_bounce() directly.
+ * Free a bounce folio that was allocated by llcrypt_alloc_bounce().
  */
 void llcrypt_free_bounce_folio(struct folio *bounce_folio)
 {
@@ -184,68 +183,6 @@ int llcrypt_crypt_block(const struct inode *inode, llcrypt_direction_t rw,
 	}
 	return 0;
 }
-
-/**
- * llcrypt_encrypt_pagecache_blocks() - Encrypt filesystem blocks from a
- *					pagecache page
- * @folio:	The locked cache folio containing the block(s) to encrypt
- * @pgno:	page number offset from start of folio
- * @len:	Total size of the block(s) to encrypt.  Must be a nonzero
- *		multiple of the filesystem's block size.
- * @offs:	Byte offset within page @pgno of @folio of the first block
- *		to encrypt.  Must be a multiple of the filesystem's block size.
- * @gfp_flags:	Memory allocation flags
- *
- * A new bounce folio is allocated, and the specified block(s) are encrypted
- * into it.  In the bounce folio, the ciphertext block(s) will be located at
- * the same offsets at which the plaintext block(s) were located in the source
- * folio; any other parts of the bounce folio will be left uninitialized.
- * However, normally blocksize == PAGE_SIZE and the whole folio is encrypted
- * at once.
- *
- * This is for use by the filesystem's ->writepages() method.
- *
- * Return: the new encrypted bounce folio on success; an ERR_PTR() on failure
- */
-struct folio *llcrypt_encrypt_pagecache_blocks(struct folio *folio, s32 pgno,
-					       unsigned int len,
-					       unsigned int offs,
-					       gfp_t gfp_flags)
-{
-	const struct inode *inode = folio->mapping->host;
-	const unsigned int blockbits = inode->i_blkbits;
-	const unsigned int blocksize = 1 << blockbits;
-	struct folio *ciphertext;
-	pgoff_t index = folio->index + (pgno > 0 ? pgno : 0);
-	u64 lblk_num = ((u64)index << (PAGE_SHIFT - blockbits)) +
-		       (offs >> blockbits);
-	unsigned int i;
-	int err;
-
-	if (WARN_ON_ONCE(!folio_test_locked(folio)))
-		return ERR_PTR(-EINVAL);
-
-	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offs, blocksize)))
-		return ERR_PTR(-EINVAL);
-
-	ciphertext = llcrypt_alloc_bounce(gfp_flags);
-	if (!ciphertext)
-		return ERR_PTR(-ENOMEM);
-
-	for (i = offs; i < offs + len; i += blocksize, lblk_num++) {
-		err = llcrypt_crypt_block(inode, FS_ENCRYPT, lblk_num,
-					  folio, pgno, ciphertext, 0,
-					  blocksize, i, gfp_flags);
-		if (err) {
-			llcrypt_free_bounce_folio(ciphertext);
-			return ERR_PTR(err);
-		}
-	}
-	folio_set_private(ciphertext);
-	folio_bounce_private(ciphertext, 0, folio, pgno);
-	return ciphertext;
-}
-EXPORT_SYMBOL(llcrypt_encrypt_pagecache_blocks);
 
 /**
  * llcrypt_encrypt_block() - Encrypt a filesystem block in a folio

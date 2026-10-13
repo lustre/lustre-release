@@ -1547,28 +1547,25 @@ static int osc_checksum_bulk_rw(const char *obd_name,
 
 #ifdef CONFIG_LL_ENCRYPTION
 /**
- * osc_encrypt_pagecache_blocks() - overlay to llcrypt_encrypt_pagecache_blocks
+ * osc_encrypt_pagecache_blocks() - encrypt blocks with embedded llcrypt
  * @inode:     The inode of the file
  * @index:     The index of the page to encrypt within the file
- * @directio:  The page is a direct IO page from the user buffer
  * @src:       The folio containing the block(s) to encrypt
- * @srcpg:     The locked page offset
+ * @srcpg:     The page offset in @src
  * @dst:       The folio to put encryption result
  * @dstpg:     The folio offset to put encryption result
- * @len:       Total size of the block(s) to encrypt.  Must be a nonzero
+ * @len:       Total size of the block(s) to encrypt. Must be a nonzero
  *		multiple of the filesystem's block size.
- * @offs:      Byte offset within @folio of the first block to encrypt.  Must be
+ * @offs:      Byte offset within @src of the first block to encrypt. Must be
  *		a multiple of the filesystem's block size.
  * @gfp_flags: Memory allocation flags
  *
- * This overlay function is necessary to be able to provide our own bounce
- * folio, and to encrypt a direct IO page, which is not in the page cache.
- * A direct IO folio is part of the user buffer, and is only read here, at
- * the given @inode and @index, so it does not need to be locked.
+ * Encrypt into @dst, a bounce folio from the OSC pool. @src is only read here,
+ * at the given @inode and @index, so it does not need to be locked, see
+ * osc_brw_prep_request().
  */
 static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
 						  pgoff_t index,
-						  bool directio,
 						  struct folio *src,
 						  s32 srcpg,
 						  struct folio *dst,
@@ -1584,11 +1581,7 @@ static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
 	unsigned int i;
 	int err;
 
-	if (unlikely(!dst))
-		return llcrypt_encrypt_pagecache_blocks(src, srcpg, len, offs,
-							gfp_flags);
-
-	if (WARN_ON_ONCE(!directio && !folio_test_locked(src)))
+	if (WARN_ON_ONCE(!dst))
 		return ERR_PTR(-EINVAL);
 
 	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offs, blocksize)))
@@ -1612,11 +1605,12 @@ static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
 }
 
 /**
- * osc_finalize_bounce_page() - overlay to llcrypt_finalize_bounce_page
- * @pagep: pointer to a struct page
+ * osc_finalize_bounce_page() - give back the source folio of a bounce folio
+ * @foliop: pointer to the bounce folio, replaced with the source folio
+ * @pgno:   pointer to the page offset in the source folio, negated
  *
- * This overlay function is necessary to handle bounce pages
- * allocated by ourselves.
+ * The bounce folio was filled by osc_encrypt_pagecache_blocks(), which saved
+ * the source folio in its private data.
  */
 static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
 {
@@ -1645,7 +1639,6 @@ static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
  * osc_encrypt_pagecache_blocks() - encrypt blocks with in-kernel fscrypt
  * @inode:     The inode of the file
  * @index:     The index of the page to encrypt within the file
- * @directio:  The page is a direct IO page from the user buffer
  * @src:       The folio containing the block(s) to encrypt
  * @srcpg:     The page offset in @src
  * @dst:       The folio to put encryption result
@@ -1665,7 +1658,6 @@ static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
  */
 static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
 						  pgoff_t index,
-						  bool directio,
 						  struct folio *src,
 						  s32 srcpg,
 						  struct folio *dst,
@@ -1685,10 +1677,6 @@ static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
 	int err;
 
 	if (WARN_ON_ONCE(!dst))
-		return ERR_PTR(-EINVAL);
-
-	if (WARN_ON_ONCE(!directio && !folio_test_writeback(src) &&
-			 !folio_test_locked(src)))
 		return ERR_PTR(-EINVAL);
 
 	if (WARN_ON_ONCE(len <= 0 || offs + len > PAGE_SIZE ||
@@ -1739,7 +1727,6 @@ static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
 #else /* !HAVE_LUSTRE_CRYPTO */
 static struct folio *osc_encrypt_pagecache_blocks(const struct inode *inode,
 						  pgoff_t index,
-						  bool directio,
 						  struct folio *src,
 						  s32 srcpg,
 						  struct folio *dst,
@@ -1876,7 +1863,7 @@ static inline int osc_brw_encrypt(const struct inode *inode, bool directio,
 		else
 			index = brwpg->bp_folio->index + pgoff;
 
-		folio = osc_encrypt_pagecache_blocks(inode, index, directio,
+		folio = osc_encrypt_pagecache_blocks(inode, index,
 						     brwpg->bp_folio, pgoff,
 						     dst_folio, 0, units, 0,
 						     GFP_NOFS);
@@ -2060,30 +2047,39 @@ osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
 			struct brw_ext *pg = pga[i];
 			struct folio *origin_folio = pg->bp_folio;
 			bool retried = false;
-			bool lockedbymyself;
 			u32 nunits = min_t(u32, brw_offset(pg) + brw_bytes(pg),
 					   brw_npgs(pg) << PAGE_SHIFT);
 
 			nunits = round_up(nunits, LUSTRE_ENCRYPTION_UNIT_SIZE);
 retry_encrypt:
-			/* The folio can already be locked when we arrive here.
-			 * This is possible when cl_page_assume/vvp_page_assume
-			 * is stuck on wait_on_page_writeback with folio lock
-			 * held. In this case there is no risk for the lock to
-			 * be released while we are doing our encryption
-			 * processing, because writeback against that folio will
-			 * end in vvp_page_completion_write/cl_page_completion,
-			 * which means only once the folio is fully processed.
-			 * Note locking is useless for DIO folios as they are
-			 * part of the user buffer, not the page cache.
+			/* The folio is only read to encrypt it into a bounce
+			 * folio, and its content is stable until the RPC
+			 * completes anyway:
+			 * - a page cache folio for an async write is under
+			 *   writeback since cl_page_make_ready(), and anything
+			 *   that modifies or moves it waits for writeback;
+			 * - a page cache folio for a sync write is locked by
+			 *   the IO that owns it;
+			 * - a direct IO folio is part of the user buffer.
 			 */
-			lockedbymyself = !directio &&
-					 folio_trylock(origin_folio);
+			if (!directio) {
+				struct folio *src = origin_folio;
+
+				clpage = oap2cl_page(brw_ext2oap(pg));
+				if (folio_test_locked(src))
+					CFS_FAIL_TIMEOUT_MS(
+					    CFS_FAIL_NAMED(OSC_ENCRYPT_PAUSE),
+					    2 * cfs_fail_val);
+				/* only the completion of this RPC ends
+				 * writeback, or unlocks a sync write folio
+				 */
+				WARN_ON_ONCE(!folio_test_writeback(src) &&
+					     !(clpage->cp_sync_io &&
+					       folio_test_locked(src)));
+			}
 			/* NOTE: IN: bp_folio origin OUT: bp_folio is BOUNCE */
 			rc = osc_brw_encrypt(inode, directio, pg, bpno, pa,
 					     nunits);
-			if (lockedbymyself)
-				folio_unlock(origin_folio);
 			if (rc) {
 				if (rc == -ENOMEM && !retried) {
 					retried = true;

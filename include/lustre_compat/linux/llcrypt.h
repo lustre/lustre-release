@@ -119,12 +119,6 @@ static inline void folio_bounce_private(struct folio *dst, s32 dstpg,
 extern int __init llcrypt_init(void);
 extern void llcrypt_exit(void);
 
-extern struct folio *llcrypt_encrypt_pagecache_blocks(struct folio *folio,
-						      s32 pgno,
-						      unsigned int len,
-						      unsigned int offs,
-						      gfp_t gfp_flags);
-
 extern int llcrypt_encrypt_block(const struct inode *inode, struct folio *src,
 				 s32 srcpg, struct folio *dst, s32 dstpg,
 				 unsigned int len, unsigned int offs,
@@ -289,16 +283,6 @@ static inline bool llcrypt_dummy_context_enabled(struct inode *inode)
 }
 
 /* crypto.c */
-static inline
-struct folio *llcrypt_encrypt_pagecache_blocks(struct folio *folio,
-					       s32 pgno,
-					       unsigned int len,
-					       unsigned int offs,
-					       gfp_t gfp_flags)
-{
-	return ERR_PTR(-EOPNOTSUPP);
-}
-
 static inline int llcrypt_encrypt_block(const struct inode *inode,
 					struct folio *src, s32 srcpg,
 					struct folio *dst, s32 dstpg,

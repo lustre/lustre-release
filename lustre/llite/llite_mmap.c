@@ -605,6 +605,11 @@ restart:
 
 			goto restart;
 		}
+		if (folio_test_writeback(folio))
+			/* used by sanity-sec test_66e */
+			CFS_FAIL_TIMEOUT_MS(
+				CFS_FAIL_NAMED(OSC_ENCRYPT_PAUSE),
+				cfs_fail_val);
 
 		result |= VM_FAULT_LOCKED;
 	}
