@@ -8785,6 +8785,19 @@ test_98() {
 }
 run_test 98 "Verify MDT retry on -EDQUOT during mkdir"
 
+test_99() {
+	(( MDS1_VERSION >= $(version_code 2.17.59) )) ||
+		skip "need MDS >= 2.17.59 to not LBUG on quota indx insert fail"
+	#define OBD_FAIL_DT_INSERT 0x2015
+	do_facet mds1 $LCTL set_param fail_loc=0x2015 fail_err=-28
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0 fail_err=0"
+	$LFS setquota -u $TSTUSR -B111M -I3367 $DIR &&
+		error "setquota should fail with -ENOSPC"
+	do_facet mds1 $LCTL set_param fail_loc=0 fail_err=0
+	resetquota_one -u $TSTUSR
+}
+run_test 99 "Do not panic on -ENOSPC"
+
 test_100() {
 	local limit=20 # MB
 	local testfile=$DIR/$tdir/$tfile

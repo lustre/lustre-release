@@ -632,9 +632,10 @@ int lquota_disk_write(const struct lu_env *env, struct thandle *th,
 		      struct dt_object *obj, union lquota_id *id,
 		      struct dt_rec *rec, __u32 flags, __u64 *ver)
 {
-	struct lquota_thread_info	*qti = lquota_info(env);
-	struct dt_key			*key = (struct dt_key *)&id->qid_uid;
-	int				 rc;
+	struct lquota_thread_info *qti = lquota_info(env);
+	struct dt_key *key = (struct dt_key *)&id->qid_uid;
+	bool restore = false;
+	int rc;
 
 	ENTRY;
 
@@ -651,6 +652,7 @@ int lquota_disk_write(const struct lu_env *env, struct thandle *th,
 		rc = dt_delete(env, obj, key, th);
 		if (rc)
 			GOTO(out, rc);
+		restore = true;
 	} else if (rc == -ENOENT) {
 		/* probably first insert */
 		rc = 0;
@@ -662,12 +664,17 @@ int lquota_disk_write(const struct lu_env *env, struct thandle *th,
 		/* insert record with updated quota settings */
 		rc = dt_insert(env, obj, rec, key, th);
 		if (rc) {
+			int rc2 = 0;
+
 			/* try to insert the old one */
-			rc = dt_insert(env, obj, (struct dt_rec *)&qti->qti_rec,
-				       key, th);
-			LASSERTF(rc == 0, "failed to insert record in quota index "
-				 DFID"\n",
-				 PFID(lu_object_fid(&obj->do_lu)));
+			if (restore)
+				rc2 = dt_insert(env, obj,
+						(struct dt_rec *)&qti->qti_rec,
+						key, th);
+			CERROR("%s: failed to insert record in "DFID" for QID %llu%s, rc2 = %d: rc = %d\n",
+			       obj->do_lu.lo_dev->ld_obd->obd_name,
+			       PFID(lu_object_fid(&obj->do_lu)), id->qid_uid,
+			       rc2 ? ", it might be lost or inconsistent" : "", rc2, rc);
 			GOTO(out, rc);
 		}
 	}

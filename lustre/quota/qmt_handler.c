@@ -1407,11 +1407,10 @@ out_write:
 		/* restore previous granted value */
 		ret = qmt_slv_write(env, th, lqe, slv_obj, 0, NULL,
 				    slv_granted_bck);
-		if (ret) {
-			LQUOTA_ERROR(lqe, "failed to restore initial slave value rc:%d ret%d",
+		if (ret)
+			LQUOTA_ERROR(lqe,
+				     "failed to restore initial slave value, slave index might be inconsistent: rc = %d, ret = %d",
 				     rc, ret);
-			LBUG();
-		}
 		qmt_adjust_edquot_notify(env, qmt, now, qb_flags);
 		GOTO(out_locked, rc);
 	}
