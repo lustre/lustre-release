@@ -1397,10 +1397,12 @@ ndelay_retry:
 		    !io->ci_cross_ec)
 			io->ci_ndelay = 0;
 
-		/* if the read crosses possible erasure code, we'd change
-		 * to CIT_EC_RD trying to recover data from parity objects.
+		/* if the read or fault crosses possible erasure code, we'd
+		 * change to CIT_EC_RD trying to recover data from parity
+		 * objects.
 		 */
-		if (io->ci_type == CIT_READ && io->ci_cross_ec) {
+		if ((io->ci_type == CIT_READ || io->ci_type == CIT_FAULT) &&
+		    io->ci_cross_ec) {
 			CDEBUG(D_VFSTRACE, DFID " switch to CIT_EC_RD\n",
 			       PFID(lu_object_fid(lov2lu(obj))));
 			io->ci_switch_ec_io = 1;

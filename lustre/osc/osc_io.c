@@ -136,7 +136,11 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 
 	brw_flags = osc_io_srvlock(cl2osc_io(env, ios)) ? OBD_BRW_SRVLOCK : 0;
 	brw_flags |= crt == CRT_WRITE ? OBD_BRW_WRITE : OBD_BRW_READ;
-	if (crt == CRT_READ && ios->cis_io->ci_ndelay)
+	/* a page fault cannot be restarted once its read fails, only its
+	 * lock enqueue fails over without delay
+	 */
+	if (crt == CRT_READ && ios->cis_io->ci_ndelay &&
+	    ios->cis_io->ci_type != CIT_FAULT)
 		brw_flags |= OBD_BRW_NDELAY;
 
 	page = cl_page_list_first(qin);
@@ -556,9 +560,12 @@ int osc_io_iter_init(const struct lu_env *env, const struct cl_io_slice *ios)
 	spin_lock(&imp->imp_lock);
 	/**
 	 * check whether this OSC device is available for non-delay read,
-	 * fast switching mirror if we haven't tried all mirrors.
+	 * fast switching mirror if we haven't tried all mirrors.  A read
+	 * fault restarts the same way, and for EC rebuilds the page from
+	 * parity once all mirrors are tried; -EIO would be SIGBUS.
 	 */
-	if (ios->cis_io->ci_type == CIT_READ && ios->cis_io->ci_ndelay &&
+	if ((ios->cis_io->ci_type == CIT_READ ||
+	     ios->cis_io->ci_type == CIT_FAULT) && ios->cis_io->ci_ndelay &&
 	    !ios->cis_io->ci_tried_all_mirrors && imp_unreachable(imp)) {
 		rc = -EAGAIN;
 	} else if (likely(!test_bit(IMPF_INVALID, imp->imp_flags))) {

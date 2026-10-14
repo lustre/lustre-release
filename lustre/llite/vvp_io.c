@@ -833,6 +833,27 @@ static void vvp_io_setattr_fini(const struct lu_env *env,
 	}
 }
 
+/**
+ * vvp_io_read_trunc_sem() - take lli_trunc_sem for a read
+ * @vio: VVP IO of the read
+ * @lli: inode of the read
+ *
+ * A read into a discard iterator only fills the page cache, as the EC
+ * rebuild of a faulting page does in ll_fault_ec_read().  That may be in
+ * the user copy of a read() or write() of this thread on another file,
+ * which holds lli_trunc_sem of that file, so like the fault itself it
+ * must not wait for lli_trunc_sem behind a queued truncate (LU-12460).
+ */
+static void vvp_io_read_trunc_sem(struct vvp_io *vio,
+				  struct ll_inode_info *lli)
+{
+	/* async readahead has no iterator */
+	if (vio->vui_iter && iov_iter_is_discard(vio->vui_iter))
+		trunc_sem_down_read_nowait(&lli->lli_trunc_sem);
+	else
+		trunc_sem_down_read(&lli->lli_trunc_sem);
+}
+
 static int vvp_io_read_start(const struct lu_env *env,
 			     const struct cl_io_slice *ios)
 {
@@ -859,7 +880,7 @@ static int vvp_io_read_start(const struct lu_env *env,
 	CDEBUG(D_VFSTRACE, DNAME": read [%llu, %llu)\n",
 	       encode_fn_file(file), pos, pos + crw_bytes);
 
-	trunc_sem_down_read(&lli->lli_trunc_sem);
+	vvp_io_read_trunc_sem(vio, lli);
 
 	if (io->ci_async_readahead) {
 		file_accessed(file);
@@ -1471,6 +1492,7 @@ static int vvp_update_inode_size(struct inode *inode, loff_t *mdt_size)
 static int vvp_io_ec_rd_start(const struct lu_env *env,
 			      const struct cl_io_slice *ios)
 {
+	struct vvp_io *vio = cl2vvp_io(env, ios);
 	struct cl_io *io = ios->cis_io;
 	struct cl_object *obj = io->ci_obj;
 	struct inode *inode = vvp_object_inode(obj);
@@ -1483,7 +1505,7 @@ static int vvp_io_ec_rd_start(const struct lu_env *env,
 	cl_page_list_init(&io->u.ci_ec.ec_page_list);
 	io->u.ci_ec.ec_recovery_failed = false;
 
-	trunc_sem_down_read(&lli->lli_trunc_sem);
+	vvp_io_read_trunc_sem(vio, lli);
 	/* Cap lcc_end_index at i_size to prevent readahead from fetching
 	 * pages beyond EOF.  ec_inner is expanded to full raid-group
 	 * boundaries by lov_io_set_range(), which can far exceed the file
@@ -2072,11 +2094,18 @@ static int vvp_io_ec_rd_iter_init(const struct lu_env *env,
  * restart.  Wait for the recovery to finish now that no page or DLM locks
  * are held.  If the wait is killed, do not restart the IO.
  *
+ * The EC rebuild of a faulting page, a read into a discard iterator, does
+ * not wait for a page that is Uptodate already: its reader is copying it
+ * out, and that copy may fault on a page the read() of this thread is
+ * recovering.  The fault is retried and takes its page from the page
+ * cache, or waits for the OST.
+ *
  * Context: may sleep (killable)
  */
 static void vvp_io_ec_rd_iter_fini(const struct lu_env *env,
 				   const struct cl_io_slice *ios)
 {
+	struct vvp_io *vio = cl2vvp_io(env, ios);
 	struct cl_io *io = ios->cis_io;
 	struct cl_page *page = io->u.ci_ec.ec_wait_page;
 
@@ -2084,7 +2113,10 @@ static void vvp_io_ec_rd_iter_fini(const struct lu_env *env,
 		return;
 
 	io->u.ci_ec.ec_wait_page = NULL;
-	if (wait_var_event_killable(page, !page->cp_ec_recovery))
+	if (iov_iter_is_discard(vio->vui_iter) &&
+	    folio_test_uptodate(page->cp_folio))
+		io->ci_need_restart = 0;
+	else if (wait_var_event_killable(page, !page->cp_ec_recovery))
 		io->ci_need_restart = 0;
 	cl_page_put(env, page);
 }

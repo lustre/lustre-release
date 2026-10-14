@@ -1309,6 +1309,54 @@ AC_DEFUN([LC_HAVE_GET_ACL_RCU_ARG], [
 	])
 ]) # LC_HAVE_GET_ACL_RCU_ARG
 
+# LC_HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST
+#
+# Kernel 5.7 commit v5.6-5709-g4064b9827063
+# mm: allow VM_FAULT_RETRY for multiple times
+#
+AC_DEFUN([LC_SRC_HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST], [
+	LB2_LINUX_TEST_SRC([fault_flag_allow_retry_first], [
+		#include <linux/mm.h>
+	],[
+		fault_flag_allow_retry_first(0);
+	])
+])
+AC_DEFUN([LC_HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST], [
+	LB2_MSG_LINUX_TEST_RESULT([if have fault_flag_allow_retry_first],
+	[fault_flag_allow_retry_first], [
+		AC_DEFINE(HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST, 1,
+			['fault_flag_allow_retry_first' exists])
+	],[
+		AC_DEFINE([fault_flag_allow_retry_first(flags)],
+			  [((flags) & FAULT_FLAG_ALLOW_RETRY && !((flags) & FAULT_FLAG_TRIED))],
+			  [first try of a fault that may be retried])
+	])
+]) # LC_HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST
+
+# LC_HAVE_RELEASE_FAULT_LOCK
+#
+# Kernel 6.6 commit v6.5-rc4-461-g1235ccd05b6d
+# mm: handle swap page faults under per-VMA lock
+#
+AC_DEFUN([LC_SRC_HAVE_RELEASE_FAULT_LOCK], [
+	LB2_LINUX_TEST_SRC([release_fault_lock], [
+		#include <linux/mm.h>
+	],[
+		release_fault_lock(NULL);
+	])
+])
+AC_DEFUN([LC_HAVE_RELEASE_FAULT_LOCK], [
+	LB2_MSG_LINUX_TEST_RESULT([if have release_fault_lock],
+	[release_fault_lock], [
+		AC_DEFINE(HAVE_RELEASE_FAULT_LOCK, 1,
+			['release_fault_lock' exists])
+	],[
+		AC_DEFINE([release_fault_lock(vmf)],
+			  [mmap_read_unlock((vmf)->vma->vm_mm)],
+			  [no per-VMA lock for a file fault before Linux 6.6])
+	])
+]) # LC_HAVE_RELEASE_FAULT_LOCK
+
 # LC_HAVE_FAULT_IN_IOV_ITER_READABLE
 #
 # Kernel 5.15 commit a6294593e8a1290091d0b078d5d33da5e0cd3dfe
@@ -4088,6 +4136,7 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 
 	# 5.7
 	LC_SRC_FSCRYPT_DUMMY_CONTEXT_ENABLED
+	LC_SRC_HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST
 	LC_SRC_HAVE_CPU_LATENCY_QOS
 	LC_SRC_HAVE_BDI_DEV_NAME_FIELD
 	LC_SRC_HAVE_BDI_UNREGISTER_AT_UMOUNT
@@ -4190,6 +4239,7 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 
 	# 6.6
 	LC_SRC_HAVE_FLUSH___WORKQUEUE
+	LC_SRC_HAVE_RELEASE_FAULT_LOCK
 	LC_SRC_HAVE_INODE_GET_CTIME
 	LC_SRC_HAVE_COPY_FOLIO_FROM_ITER_ATOMIC
 	LC_SRC_HAVE_GENERIC_FILEATTR_HAS_MASK_ARG
@@ -4321,6 +4371,7 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 
 	# 5.7
 	LC_FSCRYPT_DUMMY_CONTEXT_ENABLED
+	LC_HAVE_FAULT_FLAG_ALLOW_RETRY_FIRST
 	LC_HAVE_CPU_LATENCY_QOS
 	LC_HAVE_BDI_DEV_NAME_FIELD
 	LC_HAVE_BDI_UNREGISTER_AT_UMOUNT
@@ -4429,6 +4480,7 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 
 	# 6.6
 	LC_HAVE_FLUSH___WORKQUEUE
+	LC_HAVE_RELEASE_FAULT_LOCK
 	LC_HAVE_INODE_GET_CTIME
 	LC_HAVE_COPY_FOLIO_FROM_ITER_ATOMIC
 	LC_HAVE_GENERIC_FILEATTR_HAS_MASK_ARG

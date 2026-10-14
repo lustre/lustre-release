@@ -9018,6 +9018,89 @@ print(hashlib.md5(m[:]).hexdigest(), flush=True)' $tf > $out &
 }
 run_test 49f "keep reconstructed EC pages cached under placeholder"
 
+test_49g() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	which python3 > /dev/null || skip_env "needs python3"
+	enable_ec
+
+	local tf=$DIR/$tfile
+
+	stack_trap "rm -f $tf"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	local sum=$(md5sum < $tf)
+
+	ec_data_stripe_osts $tf 0
+	local osc=$(ostname_from_index ${EC_STRIPE_OSTS[0]})
+	osc=$osc-osc-$($LFS getname -i $MOUNT)
+
+	cancel_lru_locks osc
+	$LCTL --device $osc deactivate || error "deactivate $osc failed"
+	stack_trap "$LCTL --device $osc activate || true"
+
+	# a read fault on the inactive OSC got -EIO, so SIGBUS, before it
+	# could rebuild the page from parity
+	local got
+
+	got=$(python3 -c '
+import hashlib, mmap, sys
+f = open(sys.argv[1], "rb")
+m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+print(hashlib.md5(m[:]).hexdigest() + "  -")' $tf)
+
+	(( $? == 0 )) || error "mmap read of $tf failed"
+	[[ "$got" == "$sum" ]] || error "mmap read '$got' != '$sum'"
+}
+run_test 49g "mmap read of an EC file with a deactivated OST"
+
+test_49h() {
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local sum got ost facet
+
+	stack_trap "rm -f $tf"
+	$LFS setstripe -E eof -S 1M -c $EC_DSTRIPE $EC_ARG $tf ||
+		error "setstripe $EC_ARG $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=16 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	sum=$(md5sum < $tf)
+	ost=$($LFS getstripe $tf | awk '/l_ost_idx:/ { print $5 }' |
+		head -n1 | tr -d ',')
+	facet=ost$((ost + 1))
+
+	# stop the OST of stripe 0, as for an OSS failover
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	stack_trap "facet_up $facet || \
+		start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+
+	local fast_read=$($LCTL get_param -n llite.*.fast_read | head -n1)
+	local start fr
+
+	stack_trap "$LCTL set_param -n llite.*.fast_read=$fast_read"
+	# page faults rebuild the stripe from parity, as read() does,
+	# rather than wait for the OST, also without the fast fault path
+	for fr in 1 0; do
+		$LCTL set_param -n llite.*.fast_read=$fr
+		echo 1 > /proc/sys/vm/drop_caches
+		start=$SECONDS
+		got=$(timeout 60 $MMAP_CAT $tf | md5sum)
+		(( SECONDS - start < 30 )) ||
+			error "fast_read=$fr: mmap took $((SECONDS - start))s"
+		[[ "$got" == "$sum" ]] ||
+			error "fast_read=$fr: mmap read $got != $sum"
+	done
+
+	start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS ||
+		error "start $facet failed"
+	wait_recovery_complete $facet
+}
+run_test 49h "mmap read with a stopped EC data OST"
+
 test_50a() {
 	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
 	enable_ec

@@ -2288,6 +2288,10 @@ ll_hybrid_bio_dio_switch_check(struct file *file, struct kiocb *iocb,
 	if (iov_iter_is_pipe(iter))
 		RETURN(false);
 
+	/* nor with a discard iterator, which has no pages to pin */
+	if (iov_iter_is_discard(iter))
+		RETURN(false);
+
 	/*
 	 * PCC data copy in buffered I/O mode is using the kernel buffer
 	 * which cannot be used by direct I/O. Thus disable hybrid I/O

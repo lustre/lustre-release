@@ -75,19 +75,23 @@ struct vm_area_struct *our_vma(struct mm_struct *mm, unsigned long addr,
  * @vma: virtual memory area addressed to page fault
  * @index: page index corespondent to fault.
  * @mkwrite: whether it is mmap write.
+ * @ndelay_tried: no-delay attempts made so far (cl_io::ci_ndelay_tried)
+ * @ndelay: whether a read fault fails over without waiting for an OST
+ * @switch_ec: set if the page is to be rebuilt from parity instead
  *
  * Return:
  * * pointer to a struct cl_io on success error otherwise
  */
 static struct cl_io *
 ll_fault_io_init(struct lu_env *env, struct vm_area_struct *vma,
-		 pgoff_t index, bool mkwrite)
+		 pgoff_t index, bool mkwrite, unsigned int ndelay_tried,
+		 bool ndelay, bool *switch_ec)
 {
-	struct file	       *file = vma->vm_file;
-	struct inode	       *inode = file_inode(file);
-	struct cl_io	       *io;
-	struct cl_fault_io     *fio;
-	int			rc;
+	struct file *file = vma->vm_file;
+	struct inode *inode = file_inode(file);
+	struct cl_fault_io *fio;
+	struct cl_io *io;
+	int rc;
 
 	ENTRY;
 
@@ -108,6 +112,14 @@ restart:
 		fio->ft_writable = 1;
 	}
 
+	/* fail over a read fault to another mirror or to parity like a read,
+	 * rather than wait for an unavailable OST
+	 */
+	if (!mkwrite && ndelay) {
+		io->ci_ndelay = 1;
+		io->ci_ndelay_tried = ndelay_tried;
+	}
+
 	if (vma->vm_flags & VM_SEQ_READ)
 		io->ci_seq_read = 1;
 	else if (vma->vm_flags & VM_RAND_READ)
@@ -125,7 +137,14 @@ restart:
 		io->ci_lockreq = CILR_MANDATORY;
 		vio->vui_fd = lfd;
 	} else {
+		bool ec = io->ci_switch_ec_io;
+
 		cl_io_fini(env, io);
+		/* the caller rebuilds the page from parity with CIT_EC_RD */
+		if (ec && switch_ec) {
+			*switch_ec = true;
+			RETURN(ERR_PTR(rc));
+		}
 		if (io->ci_need_restart)
 			goto restart;
 
@@ -133,6 +152,124 @@ restart:
 	}
 
 	RETURN(io);
+}
+
+/* read a range of an EC file into the page cache only */
+static ssize_t ll_fault_ec_read_range(struct file *file, loff_t pos,
+				      size_t count)
+{
+	struct iov_iter iter;
+	struct kiocb kiocb;
+
+	init_sync_kiocb(&kiocb, file);
+	kiocb.ki_pos = pos;
+	kiocb.ki_flags &= ~IOCB_DIRECT;
+	iov_iter_discard(&iter, READ, count);
+
+	return file->f_op->read_iter(&kiocb, &iter);
+}
+
+/**
+ * ll_fault_ec_read() - rebuild a faulting EC page from parity
+ * @vma: VMA of the fault
+ * @vmf: the fault
+ *
+ * Read the page with a CIT_EC_RD read into the page cache only, and then,
+ * unless the mapping is read randomly, the rest of the aligned 1MiB around
+ * it.  A failure of that second read, e.g. on the stale parity of another
+ * component, leaves those pages to their own faults.  An EC placeholder
+ * lock keeps the rebuilt pages Uptodate, so the fault finds the page in
+ * the page cache when it is retried.  The read takes lli_trunc_sem, so it
+ * is done only with the mmap lock dropped, as filemap_fault() does for IO,
+ * and not under another IO of this thread on the file.  A fault in the
+ * user copy of a read() or write() of another file may hold lli_trunc_sem
+ * of that file, so the read, into a discard iterator, takes lli_trunc_sem
+ * without waiting behind a truncate, as the fault does (LU-12460).
+ *
+ * Return: %true if the mmap lock was dropped and the fault must return
+ * VM_FAULT_RETRY, also if the page could not be rebuilt, which the retried
+ * fault then waits for the OST to read, %false if nothing was read
+ */
+static bool ll_fault_ec_read(struct vm_area_struct *vma, struct vm_fault *vmf)
+{
+	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+	bool around = !(vma->vm_flags & VM_RAND_READ);
+	struct file *file = vma->vm_file;
+	struct ll_file_data *lfd = file->private_data;
+	ssize_t rc;
+
+	/* the read uses the I/O scope of the fd, but a fault uses the file */
+	if (!fault_flag_allow_retry_first(vmf->flags) ||
+	    vmf->flags & FAULT_FLAG_RETRY_NOWAIT ||
+	    READ_ONCE(lfd->fd_io_scope.ios_scope) != LL_IO_SCOPE_FILE ||
+	    ll_cl_find(file_inode(file)))
+		return false;
+
+	get_file(file);
+	release_fault_lock(vmf);
+
+	rc = ll_fault_ec_read_range(file, pos, PAGE_SIZE);
+	CDEBUG(D_MMAP, "%s: EC read of page %lu for fault: rc = %zd\n",
+	       current->comm, vmf->pgoff, rc);
+	if (rc > 0 && around)
+		ll_fault_ec_read_range(file, round_down(pos, SZ_1M), SZ_1M);
+	fput(file);
+
+	return true;
+}
+
+/**
+ * ll_fault_cached() - fault in a page found in the page cache
+ * @vma: VMA of the fault
+ * @vmf: the fault
+ * @env: lu_env of the fault
+ * @nowait: do not wait for, or drop the mmap lock for, the folio lock
+ *
+ * Use filemap_fault() without a DLM lock, as Uptodate pages are covered by
+ * a lock: an extent lock, or the EC placeholder lock for rebuilt pages.
+ *
+ * Return: the filemap_fault() result
+ */
+static vm_fault_t ll_fault_cached(struct vm_area_struct *vma,
+				  struct vm_fault *vmf, struct lu_env *env,
+				  bool nowait)
+{
+	bool allow_retry = vmf->flags & FAULT_FLAG_ALLOW_RETRY;
+	bool has_retry = vmf->flags & FAULT_FLAG_RETRY_NOWAIT;
+	struct inode *inode = file_inode(vma->vm_file);
+	vm_fault_t fault_ret;
+
+	/* To avoid loops, instruct downstream to not drop mmap_lock.
+	 * Only need FAULT_FLAG_ALLOW_RETRY prior to Linux 5.1
+	 * (6b4c9f4469819), where FAULT_FLAG_RETRY_NOWAIT is enough
+	 * to not drop mmap_lock when failed to lock the page.
+	 */
+	if (nowait)
+		vmf->flags |= FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_RETRY_NOWAIT;
+	ll_cl_add(inode, env, NULL, LCC_MMAP);
+	fault_ret = ll_filemap_fault(vma, vmf);
+	ll_cl_remove(inode, env);
+	if (!has_retry)
+		vmf->flags &= ~FAULT_FLAG_RETRY_NOWAIT;
+	if (!allow_retry)
+		vmf->flags &= ~FAULT_FLAG_ALLOW_RETRY;
+
+	return fault_ret;
+}
+
+/* whether the page of a fault is in the page cache and Uptodate */
+static bool ll_fault_page_uptodate(struct inode *inode, pgoff_t index)
+{
+	struct folio *folio;
+	bool uptodate;
+
+	folio = get_folio_cache(inode->i_mapping, index, 0, 0);
+	if (IS_ERR_OR_NULL(folio))
+		return false;
+	uptodate = folio_test_uptodate(folio);
+	folio_put(folio);
+
+	return uptodate;
 }
 
 static int __ll_page_mkwrite(struct vm_area_struct *vma, struct folio *folio,
@@ -154,7 +291,7 @@ static int __ll_page_mkwrite(struct vm_area_struct *vma, struct folio *folio,
 	if (IS_ERR(env))
 		RETURN(PTR_ERR(env));
 
-	io = ll_fault_io_init(env, vma, index, true);
+	io = ll_fault_io_init(env, vma, index, true, 0, false, NULL);
 	if (IS_ERR(io))
 		GOTO(out, result = PTR_ERR(io));
 
@@ -276,41 +413,29 @@ int ll_filemap_fault(struct vm_area_struct *vma, struct vm_fault *vmf)
 static vm_fault_t __ll_fault(struct vm_area_struct *vma, struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vma->vm_file);
+	unsigned int ndelay_tried = 0;
+	struct vvp_io *vio = NULL;
+	bool switch_ec = false;
+	bool ec_read = false;
+	bool ndelay = true;
+	struct folio *folio;
 	struct lu_env *env;
 	struct cl_io *io;
-	struct vvp_io *vio = NULL;
-	struct folio *folio;
-	int result = 0;
 	int fault_ret = 0;
+	int result = 0;
 	u16 refcheck;
 
 	ENTRY;
 
 	env = cl_env_get(&refcheck);
 	if (IS_ERR(env))
-		RETURN(PTR_ERR(env));
+		RETURN(VM_FAULT_OOM);
 
 	/* without the layout lock, cached pages may be stale EC pages */
 	if (ll_sbi_has_fast_read(ll_i2sbi(inode)) &&
 	    ll_layout_version_get(ll_i2info(inode)) != CL_LAYOUT_GEN_NONE) {
 		/* do fast fault */
-		bool allow_retry = vmf->flags & FAULT_FLAG_ALLOW_RETRY;
-		bool has_retry = vmf->flags & FAULT_FLAG_RETRY_NOWAIT;
-
-		/* To avoid loops, instruct downstream to not drop mmap_sem */
-		/**
-		 * only need FAULT_FLAG_ALLOW_RETRY prior to Linux 5.1
-		 * (6b4c9f4469819), where FAULT_FLAG_RETRY_NOWAIT is enough
-		 * to not drop mmap_sem when failed to lock the page.
-		 */
-		vmf->flags |= FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_RETRY_NOWAIT;
-		ll_cl_add(inode, env, NULL, LCC_MMAP);
-		fault_ret = ll_filemap_fault(vma, vmf);
-		ll_cl_remove(inode, env);
-		if (!has_retry)
-			vmf->flags &= ~FAULT_FLAG_RETRY_NOWAIT;
-		if (!allow_retry)
-			vmf->flags &= ~FAULT_FLAG_ALLOW_RETRY;
+		fault_ret = ll_fault_cached(vma, vmf, env, true);
 
 		/* - If there is no error, then the page was found in cache and
 		 *   uptodate;
@@ -325,7 +450,27 @@ static vm_fault_t __ll_fault(struct vm_area_struct *vma, struct vm_fault *vmf)
 		fault_ret = 0;
 	}
 
-	io = ll_fault_io_init(env, vma, vmf->pgoff, false);
+restart:
+	io = ll_fault_io_init(env, vma, vmf->pgoff, false, ndelay_tried,
+			      ndelay, &switch_ec);
+	if (IS_ERR(io) && switch_ec) {
+		switch_ec = false;
+		/* An unavailable stripe: the page may be rebuilt already, by
+		 * this fault before it was retried or by a read, so take it
+		 * from the page cache, or rebuild it from parity once.  The
+		 * fast fault above may have missed the page, with fast_read
+		 * off, without the layout lock, or on a busy folio lock.
+		 */
+		if (ll_fault_page_uptodate(inode, vmf->pgoff)) {
+			fault_ret = ll_fault_cached(vma, vmf, env, false);
+			if (fault_ret & VM_FAULT_RETRY ||
+			    !(fault_ret & VM_FAULT_ERROR))
+				GOTO(out, result = 0);
+			fault_ret = 0;
+		}
+		ec_read = true;
+		GOTO(out, result = 0);
+	}
 	if (IS_ERR(io))
 		GOTO(out, result = PTR_ERR(io));
 
@@ -354,12 +499,45 @@ static vm_fault_t __ll_fault(struct vm_area_struct *vma, struct vm_fault *vmf)
 			folio_put(folio);
 			vmf->page = NULL;
 		}
+
+		/* A no-delay iter_init or lock enqueue failed before the page
+		 * lookup, which may drop the mmap lock: try the next mirror.
+		 * LOV fails over to EC, or waits for the OST once
+		 * ci_tried_all_mirrors is set.
+		 */
+		if (!folio && !vio->u.fault.ft_flags_valid && io->ci_ndelay &&
+		    io->ci_need_restart) {
+			ndelay_tried = io->ci_ndelay_tried;
+			cl_io_fini(env, io);
+			result = 0;
+			goto restart;
+		}
 	}
 	cl_io_fini(env, io);
 
 out:
+	if (ec_read) {
+		ec_read = false;
+		cl_env_put(env, &refcheck);
+		if (ll_fault_ec_read(vma, vmf))
+			RETURN(VM_FAULT_RETRY);
+		/* the page cannot be rebuilt here: wait for the OST */
+		env = cl_env_get(&refcheck);
+		if (IS_ERR(env))
+			RETURN(VM_FAULT_OOM);
+		ndelay = false;
+		goto restart;
+	}
 	cl_env_put(env, &refcheck);
-	if (result != 0 && !(fault_ret & VM_FAULT_RETRY))
+	/* A signal in the mirror rounds: a fault from user mode faults again
+	 * once the signal is handled.  One in the user copy of a syscall
+	 * would retry the copy at once with the signal still pending, so it
+	 * fails instead.
+	 */
+	if (result == -EINTR && vmf->flags & FAULT_FLAG_USER &&
+	    !(fault_ret & VM_FAULT_RETRY))
+		fault_ret |= VM_FAULT_NOPAGE;
+	else if (result != 0 && !(fault_ret & VM_FAULT_RETRY))
 		fault_ret |= to_fault_error(result);
 
 	CDEBUG(D_MMAP, "%s fault %d/%d\n", current->comm, fault_ret, result);
@@ -369,6 +547,7 @@ out:
 static vm_fault_t ll_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
+	struct lu_fid fid;
 	int count = 0;
 	bool printed = false;
 	bool cached;
@@ -380,10 +559,11 @@ static vm_fault_t ll_fault(struct vm_fault *vmf)
 	if (cached)
 		return result;
 
+	fid = ll_i2info(file_inode(vma->vm_file))->lli_fid;
 	CDEBUG(D_MMAP|D_IOTRACE,
 	       "START file %s:"DFID", vma=%p start=%#lx end=%#lx vm_flags=%#lx idx=%lu vmf_flags=%#x\n",
 	       file_dentry(vma->vm_file)->d_name.name,
-	       PFID(&ll_i2info(file_inode(vma->vm_file))->lli_fid),
+	       PFID(&fid),
 	       vma, vma->vm_start, vma->vm_end, vma->vm_flags, vmf->pgoff,
 	       vmf->flags);
 
@@ -440,11 +620,10 @@ restart:
 				   ktime_us_delta(ktime_get(), kstart));
 	}
 
+	/* the VMA may be gone once the mmap lock was dropped for a retry */
 	CDEBUG(D_IOTRACE,
-	       "COMPLETED: "DFID": vma=%p start=%#lx end=%#lx vm_flags=%#lx idx=%lu vmf_flags=%#x: rc=%d\n",
-	       PFID(&ll_i2info(file_inode(vma->vm_file))->lli_fid),
-	       vma, vma->vm_start, vma->vm_end, vma->vm_flags, vmf->pgoff,
-	       vmf->flags, result);
+	       "COMPLETED: "DFID": vma=%p idx=%lu vmf_flags=%#x: rc=%d\n",
+	       PFID(&fid), vma, vmf->pgoff, vmf->flags, result);
 
 	return result;
 }

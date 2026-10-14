@@ -1840,6 +1840,45 @@ test_33c() {
 }
 run_test 33c "keep reading among unhealthy mirrors"
 
+test_33d() {
+	(( OSTCOUNT >= 2 )) || skip "need >= 2 OSTs"
+	which python3 > /dev/null || skip_env "needs python3"
+
+	local tf=$DIR/$tfile
+
+	stack_trap "rm -f $tf"
+	$LFS setstripe -N -Eeof -o0 -N -Eeof -o1 $tf ||
+		error "setstripe $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "write $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	local sum=$(md5sum < $tf)
+	local ost
+
+	# a read fault on the inactive OSC got -EIO, so SIGBUS, instead of
+	# moving to the other mirror as read(2) does
+	for ost in 0 1; do
+		local osc=$(ostname_from_index $ost)
+		local got
+
+		osc=$osc-osc-$($LFS getname -i $MOUNT)
+		cancel_lru_locks osc
+		$LCTL --device $osc deactivate ||
+			error "deactivate $osc failed"
+		got=$(python3 -c '
+import hashlib, mmap, sys
+f = open(sys.argv[1], "rb")
+m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+print(hashlib.md5(m[:]).hexdigest() + "  -")' $tf)
+		local rc=$?
+
+		$LCTL --device $osc activate || error "activate $osc failed"
+		(( rc == 0 )) || error "mmap read without OST$ost: rc $rc"
+		[[ "$got" == "$sum" ]] ||
+			error "mmap read without OST$ost '$got' != '$sum'"
+	done
+}
+run_test 33d "mmap read can choose available mirror"
+
 test_33f() {
 	(( $OSTCOUNT >= 2 )) || skip "need >= 2 OSTs"
 

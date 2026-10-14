@@ -393,7 +393,10 @@ static inline void ll_trunc_sem_init(struct ll_trunc_sem *sem)
  * of the order they arrived in.
  *
  * down_read_nowait is only used in the page fault case, where we already hold
- * the mmap_lock.  This is because otherwise repeated read and write operations
+ * the mmap_lock, and for the read into a discard iterator that rebuilds a
+ * faulting EC page from parity, which runs without the mmap_lock but may be in
+ * the user copy of a read() or write() that holds the truncate sem of another
+ * file.  This is because otherwise repeated read and write operations
  * (which take the truncate sem) could prevent a truncate from ever starting.
  * This could still happen with page faults, but without an even more complex
  * mechanism, this is unavoidable.
