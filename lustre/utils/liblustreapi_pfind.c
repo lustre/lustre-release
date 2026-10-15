@@ -3398,9 +3398,9 @@ static void find_rec_emit(struct find_ctx *fc, const void *blob, size_t len)
 	const struct llapi_scan_rec *r = fc->fc_rec;
 	int prc = -ENOENT;
 
-	/* the root has a name but no trusted.link */
+	/* the root has a name but no trusted.link; an IGIF one too */
 	if ((r->lfsr_valid & LLAPI_SCAN_FID) &&
-	    lu_fid_eq(&r->lfsr_fid, &LU_ROOT_FID)) {
+	    scan_names_is_root(fc->fc_names, &r->lfsr_fid)) {
 		scan_names_print_root(fc->fc_names, blob, len);
 		return;
 	}
@@ -4015,6 +4015,8 @@ struct find_device_state {
 	char			 fds_mnt_path[PATH_MAX];
 	/* the pathnames, composed as the scan goes; NULL: none printed */
 	struct scan_names	*fds_names;
+	/* ROOT as the scan found it: an IGIF on a filesystem before 2.4 */
+	struct lu_fid		 fds_root;
 	bool			 fds_printf_path; /* -printf has a %p */
 	__u64			 fds_got;	/* the scan's lfsp_got */
 	bool			 fds_by_fid;	/* an OST, with no mount */
@@ -4675,6 +4677,7 @@ static int find_mount_root(const char *mnt, struct lu_fid *root)
  * entry that matched.
  */
 static int find_device_prefilter(const struct llapi_scan_rec *rec,
+				 const struct lu_fid *root,
 				 struct find_param *param, int *checked_type,
 				 unsigned int *entry)
 {
@@ -4721,6 +4724,7 @@ static int find_device_prefilter(const struct llapi_scan_rec *rec,
 	if (param->fp_pattern && nr <= 1 && !rec->lfsr_name) {
 		/* ROOT and .lustre have no name to test, as on a walk */
 		if (fid_is_root(&rec->lfsr_fid) ||
+		    lu_fid_eq(&rec->lfsr_fid, root) ||
 		    fid_seq_is_dot(rec->lfsr_fid.f_seq))
 			return 1;
 		return find_prefilter(rec, param, checked_type) ? 1 : 2;
@@ -4882,7 +4886,8 @@ static int find_device_cb(const struct llapi_scan_rec *rec, void *data)
 	if (rec->lfsr_valid & LLAPI_SCAN_LMV_SHARD)
 		return 0;
 
-	rc = find_device_prefilter(rec, param, &checked_type, &entry);
+	rc = find_device_prefilter(rec, &st->fds_root, param, &checked_type,
+				   &entry);
 	if (rc == 2)
 		st->fds_undecided++;
 	if (rc != 0)
@@ -5097,6 +5102,8 @@ static int find_device_scan(const char *target, struct llapi_scan_param *sp,
 	if (rc != 0)
 		return rc;
 	llapi_scan_info(lfu, &info);
+	if (chk->tc_root != NULL)
+		scan_device_lfu_root(lfu, chk->tc_root);
 
 	/* what the caller needs the target to be, from the label just read */
 	if (chk->tc_label != NULL)
@@ -5376,12 +5383,17 @@ int llapi_find_device(const char *target, struct find_param *param)
 	 * On an OST only the mount can name an object, so without one it
 	 * prints FIDs (see find_device_cb()), and -printf %p is refused.
 	 */
+	/* ROOT as the scan finds it: an IGIF on a filesystem before 2.4 */
+	st.fds_root = LU_ROOT_FID;
+	chk.tc_root = &st.fds_root;
 	if (find_device_names(param)) {
+		/* paths start at the mount's root, or without one at ROOT */
 		rc = scan_names_init(&st.fds_names, st.fds_mnt_fd,
 				     st.fds_mnt_path[0] != '\0' ?
-				     st.fds_mnt_path : NULL, &mroot,
-				     FIND_NAMES_WAIT_MAX, find_device_render,
-				     &st);
+				     st.fds_mnt_path : NULL,
+				     st.fds_mnt_fd >= 0 ? &mroot : &st.fds_root,
+				     &st.fds_root, FIND_NAMES_WAIT_MAX,
+				     find_device_render, &st);
 		if (rc < 0)
 			goto out;
 		if (param->fp_fid2path_mnt == NULL && st.fds_printf_path) {

@@ -96,8 +96,13 @@ struct scan_names {
 	FILE		 *sn_spill;
 
 	int		  sn_mnt_fd;	/* -1: no lookups */
-	/* where paths start: the filesystem root, or a fileset mount's */
-	struct lu_fid	  sn_root;
+	/*
+	 * Where paths start: the filesystem root, or a fileset mount's.  Read
+	 * through pointers: the target's ROOT is known only once the scan has
+	 * opened it, an IGIF on a filesystem from before 2.4.
+	 */
+	const struct lu_fid *sn_top;
+	const struct lu_fid *sn_fsroot;
 	__u32		  sn_root_flags;	/* SN_ENC, from the client */
 	bool		  sn_root_known;	/* the client answered */
 	const char	 *sn_mnt_path;
@@ -353,7 +358,7 @@ static int sn_compose(const struct scan_names *sn, const struct lu_fid *parent,
 	buf[--at] = '\0';
 
 	/* the fileset mount's own root is the mount point itself */
-	if (sn_fid_eq(fid, &sn->sn_root)) {
+	if (sn_fid_eq(fid, sn->sn_top)) {
 		rc = sn_prepend(buf, &at, sn->sn_prefix,
 				strlen(sn->sn_prefix), false);
 		if (rc < 0)
@@ -366,10 +371,10 @@ static int sn_compose(const struct scan_names *sn, const struct lu_fid *parent,
 		bool encname = false;
 
 		/* above a fileset mount's root: not in its view */
-		if (!sn_fid_eq(&cur, &sn->sn_root) &&
-		    sn_fid_eq(&cur, &LU_ROOT_FID))
+		if (!sn_fid_eq(&cur, sn->sn_top) &&
+		    sn_fid_eq(&cur, sn->sn_fsroot))
 			return -ESRCH;
-		if (sn_fid_eq(&cur, &sn->sn_root)) {
+		if (sn_fid_eq(&cur, sn->sn_top)) {
 			/*
 			 * The root's own flags: names below it may be
 			 * encrypted.  A client may not answer for a locked
@@ -637,8 +642,8 @@ static int sn_wake(struct scan_names *sn, const struct lu_fid *fid)
 }
 
 int scan_names_init(struct scan_names **snp, int mnt_fd, const char *mnt_path,
-		    const struct lu_fid *root, size_t wait_max,
-		    scan_names_render_t render, void *data)
+		    const struct lu_fid *top, const struct lu_fid *fsroot,
+		    size_t wait_max, scan_names_render_t render, void *data)
 {
 	struct scan_names *sn = calloc(1, sizeof(*sn));
 
@@ -652,11 +657,12 @@ int scan_names_init(struct scan_names **snp, int mnt_fd, const char *mnt_path,
 	sn->sn_cap = SN_DIR_MIN;
 	sn->sn_mnt_fd = mnt_fd;
 	sn->sn_mnt_path = mnt_path;
-	sn->sn_root = root != NULL ? *root : LU_ROOT_FID;
+	sn->sn_top = top;
+	sn->sn_fsroot = fsroot;
 	/* a fileset mount's root may itself encrypt the names below it */
-	sn->sn_root_known = sn_fid_eq(&sn->sn_root, &LU_ROOT_FID);
+	sn->sn_root_known = sn_fid_eq(top, fsroot);
 	if (!sn->sn_root_known && mnt_fd >= 0 && mnt_path != NULL) {
-		int enc = sn_policy_enc(sn, &sn->sn_root);
+		int enc = sn_policy_enc(sn, sn->sn_top);
 
 		sn->sn_root_known = enc >= 0;
 		sn->sn_root_flags = enc > 0 ? SN_ENC : 0;
@@ -670,11 +676,17 @@ int scan_names_init(struct scan_names **snp, int mnt_fd, const char *mnt_path,
 	return 0;
 }
 
+/* whether @fid is the filesystem root, which has no trusted.link */
+bool scan_names_is_root(const struct scan_names *sn, const struct lu_fid *fid)
+{
+	return sn_fid_eq(fid, sn->sn_fsroot);
+}
+
 /* the filesystem root: the prefix itself, or outside a fileset mount */
 int scan_names_print_root(struct scan_names *sn, const void *blob,
 			  size_t len)
 {
-	if (!sn_fid_eq(&sn->sn_root, &LU_ROOT_FID)) {
+	if (!sn_fid_eq(sn->sn_top, sn->sn_fsroot)) {
 		sn->sn_outside++;
 		return 0;
 	}

@@ -1010,6 +1010,10 @@ struct scan_tgt_check {
 	int	 tc_rc;		/* what the call fails with otherwise */
 	bool	*tc_refused;	/* out or NULL: set when tc_rc was returned */
 	char	*tc_label;	/* out or NULL: the target's label, 64 bytes */
+	/* out or NULL: ROOT's FID, an IGIF on a filesystem from before 2.4,
+	 * set before any object is delivered
+	 */
+	struct lu_fid *tc_root;
 };
 
 /* liblustreapi_scan_names.c: a target scan's pathnames, as it goes */
@@ -1023,8 +1027,10 @@ typedef void (*scan_names_render_t)(const void *blob, size_t len,
 				    const char *path, void *data);
 
 int scan_names_init(struct scan_names **snp, int mnt_fd, const char *mnt_path,
-		    const struct lu_fid *root, size_t wait_max,
-		    scan_names_render_t render, void *data);
+		    const struct lu_fid *top, const struct lu_fid *fsroot,
+		    size_t wait_max, scan_names_render_t render, void *data);
+bool scan_names_is_root(const struct scan_names *sn,
+			const struct lu_fid *fid);
 int scan_names_print_root(struct scan_names *sn, const void *blob,
 			  size_t len);
 int scan_names_dir(struct scan_names *sn, const struct lu_fid *fid,

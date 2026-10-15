@@ -9,8 +9,10 @@
  *
  * A backend gets an object's attributes off a target and hands them over;
  * what the bytes mean stays in liblustreapi, so a second backend is a second
- * reader and not a second copy of that.  It is also what keeps libext2fs out
- * of the library: the ldiskfs backend is dlopen'ed, as mount.lustre does.
+ * reader and not a second copy of that.  It is also what keeps libext2fs
+ * out of the library: the ldiskfs backend is dlopen'ed, as mount.lustre
+ * does.  The one exception is tt_root, ROOT's FID, which the backend reads
+ * from ROOT's LMA when the target is opened.
  *
  * Control is inverted relative to a next()/read() iterator: the backend walks
  * one chunk of its id space and calls the sink per object.
@@ -22,6 +24,7 @@
 
 #include <stddef.h>
 #include <linux/types.h>
+#include <linux/lustre/lustre_user.h>
 
 /* The xattrs a backend may be asked to bring back with an object. */
 enum llapi_scan_xattr {
@@ -120,6 +123,7 @@ struct llapi_scan_obj {
  */
 struct llapi_scan_tgt {
 	char	tt_label[64];		/* fsname-MDT0000, as formatted */
+	struct lu_fid tt_root;		/* FID of ROOT, the filesystem root */
 	__u32	tt_index;		/* target index, if TGT_INDEX */
 	__u32	tt_flags;		/* LLAPI_SCAN_TGT_* */
 	__u64	tt_chunks;		/* units of work */
@@ -176,7 +180,7 @@ struct llapi_scan_backend {
  * built with as scan_ldiskfs_abi, and a plugin built with another is refused
  * rather than read with the wrong layout.  Change it with any of them.
  */
-#define LLAPI_SCAN_BACKEND_ABI	2
+#define LLAPI_SCAN_BACKEND_ABI	3
 
 /* The ldiskfs entry points, for the build that links them in. */
 extern const __u32 scan_ldiskfs_abi;

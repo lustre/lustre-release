@@ -943,6 +943,8 @@ They have no pathname, so they are printed only with
 .BR --print-fid ,
 and otherwise counted as nameless.
 One with no FID is printed as obj:ID, its object number on the target.
+On a filesystem upgraded from before 2.4 the root has an IGIF FID and no
+linkea, and is printed as the root all the same.
 .TP
 .B --all-links
 Print a hardlinked file once under each of its names that can be placed

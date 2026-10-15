@@ -143,5 +143,6 @@ int scan_namespace_lfu_open(const char *path, struct llapi_scan *lfu,
 int scan_device_lfu_rec(struct llapi_scan *lfu,
 			const struct llapi_scan_inode *li,
 			struct llapi_scan_rec *rec);
+int scan_device_lfu_root(const struct llapi_scan *lfu, struct lu_fid *root);
 
 #endif /* _LUSTREAPI_LFU_H_ */

@@ -16525,6 +16525,150 @@ test_306() {
 }
 run_test 306 "lfs find --device reads past an unreadable inode table block"
 
+# hex digits @1 as byte pairs, in order, or reversed with "rev"
+hex_pairs_308() {
+	local pairs=$(echo $1 | sed 's/../& /g')
+
+	[[ $2 == rev ]] && pairs=$(echo $pairs | tr ' ' '\n' | tac)
+	echo $pairs
+}
+
+# a FID as the 16 bytes a linkea (BE) or an LMA (LE) holds, in hex pairs
+fid_bytes_308() {
+	local order=$1 seq=$2 oid=$3
+	local hex=$(printf "%016x%08x" $seq $oid)
+
+	[[ $order == be ]] && { echo $(hex_pairs_308 ${hex}00000000); return; }
+	echo $(hex_pairs_308 ${hex:0:16} rev) \
+	     $(hex_pairs_308 ${hex:16:8} rev) 00 00 00 00
+}
+
+# xattr @3 of @2 in image @1, as hex pairs
+xattr_hex_308() {
+	local img=$1 file=$2 name=$3
+
+	do_facet mds1 "rm -f $img.xa;
+		$DEBUGFS -c -R 'ea_get -f $img.xa $file $name' $img \
+			>/dev/null 2>&1;
+		od -An -tx1 -v $img.xa" | xargs
+}
+
+# rewrite xattr @3 of @2 in image @1: replace hex pairs @4 by @5
+xattr_subst_308() {
+	local img=$1 file=$2 name=$3 from=$4 to=$5
+	local hex esc
+
+	hex=$(xattr_hex_308 $img $file $name)
+	[[ -n "$hex" ]] || return 1
+	[[ " $hex " == *" $from "* ]] || return 1
+	hex=$(echo " $hex " | sed "s/ $from / $to /" | xargs)
+	esc=$(echo $hex | sed 's/\([0-9a-f][0-9a-f]\) */\\x\1/g')
+	do_facet mds1 "printf '$esc' > $img.xa &&
+		$DEBUGFS -w -R 'ea_set -f $img.xa $file $name' $img"
+}
+
+test_308() {
+	# A filesystem upgraded from before 2.4 has an IGIF root, and a path
+	# has to end there.  There is no such image to start from,
+	# so make one: a metadata copy of MDT0000 whose ROOT gets the IGIF
+	# of its own inode, with the linkeas of .lustre and $tdir naming
+	# that instead.  The scan reads the root from ROOT's LMA.
+	[[ "$mds1_FSTYPE" == ldiskfs ]] || skip "IGIF is ldiskfs only"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+
+	(( MDS1_VERSION >= $(version_code 2.17.58) )) ||
+		skip "Need MDS >= 2.17.58 for lfs find --device pathnames"
+
+	local mdt1=$(mdsdevname 1)
+	local mdt2=$(mdsdevname 2)
+	local img=$TMP/$tfile.img
+	local img2=$TMP/$tfile.img2
+	local got=$TMP/$tfile.got
+	local want=$TMP/$tfile.want
+	local root_be=$(fid_bytes_308 be 0x200000007 1)
+	local root_le=$(fid_bytes_308 le 0x200000007 1)
+	local stat ino gen igif_be name i
+
+	stack_trap "rm -f $got $want"
+	stack_trap "do_facet mds1 rm -f $img $img.xa"
+
+	is_mounted $MOUNT || setup_noconfig
+	check_mount || error "check_mount failed"
+	stack_trap "rm -rf $MOUNT/$tdir"
+
+	mkdir_on_mdt0 $MOUNT/$tdir || error "mkdir $tdir failed"
+	createmany -o $MOUNT/$tdir/f 20 || error "createmany failed"
+	if (( MDSCOUNT >= 2 )); then
+		stack_trap "rm -rf $MOUNT/$tdir.m1"
+		$LFS mkdir -i 1 $MOUNT/$tdir.m1 || error "mkdir $tdir.m1 failed"
+		createmany -o $MOUNT/$tdir.m1/f 10 ||
+			error "createmany on MDT0001 failed"
+		do_facet mds2 "sync; sync"
+	fi
+	sync; sync
+	do_facet mds1 "sync; sync"
+
+	stop mds1 || error "stop mds1 failed"
+	stack_trap "start mds1 $mdt1 $MDS_MOUNT_OPTS || true"
+	do_facet mds1 "e2image -ra $mdt1 $img" || error "e2image $mdt1 failed"
+
+	do_facet mds1 "$LFS find --device $img" 2>/dev/null | sort > $want
+	grep -q "^\./$tdir/f19$" $want ||
+		error "control: no ./$tdir/f19 in $want"
+
+	stat=$(do_facet mds1 "$DEBUGFS -c -R 'stat /ROOT' $img" 2>/dev/null)
+	ino=$(echo "$stat" | awk '/^Inode:/ { print $2 }')
+	gen=$(echo "$stat" | awk '/Generation:/ { print $2 }')
+	[[ -n "$ino" && -n "$gen" ]] || error "no inode/generation for ROOT"
+	igif_be=$(fid_bytes_308 be $ino $gen)
+	xattr_subst_308 $img /ROOT trusted.lma "$root_le" \
+		"$(fid_bytes_308 le $ino $gen)" || error "cannot set ROOT's LMA"
+	for name in .lustre $tdir; do
+		xattr_subst_308 $img /ROOT/$name trusted.link "$root_be" \
+			"$igif_be" || error "cannot rewrite $name's linkea"
+	done
+	# read back as bytes, the way the rewrite wrote them
+	[[ " $(xattr_hex_308 $img /ROOT/.lustre trusted.link) " == \
+	   *" $igif_be "* ]] ||
+		error ".lustre's linkea does not name the IGIF root"
+
+	# every name under $tdir, whose linkea was rewired above; another
+	# test's leftovers at the root still name LU_ROOT_FID
+	do_facet mds1 "$LFS find --device $img" 2>/dev/null | sort > $got
+	diff <(grep "^\./$tdir\(/\|$\)" $want) \
+	     <(grep "^\./$tdir\(/\|$\)" $got) ||
+		error "a scan over an IGIF root named a different set"
+	do_facet mds1 "$LFS find --device $img" 2>/dev/null | grep -qx "\." ||
+		error "the IGIF root was not named"
+
+	echo "IGIF root [$ino:$gen]: $(wc -l < $got) paths"
+
+	# an upgraded ROOT that OI scrub has not reached has no LMA at all
+	do_facet mds1 "$DEBUGFS -w -R 'ea_rm /ROOT trusted.lma' $img" ||
+		error "cannot remove ROOT's LMA"
+	do_facet mds1 "$LFS find --device $img" 2>/dev/null | sort > $got
+	diff <(grep "^\./$tdir\(/\|$\)" $want) \
+	     <(grep "^\./$tdir\(/\|$\)" $got) ||
+		error "a scan over a root without an LMA named a different set"
+	grep -qx "\." $got || error "the root without an LMA was not named"
+
+	(( MDSCOUNT >= 2 )) || return 0
+	# MDT0001 holds no ROOT, so its root is LU_ROOT_FID, and a directory
+	# made there under the root is named from it as on MDT0000.  A copy,
+	# so no client mount can have named anything.
+	stop mds2 || error "stop mds2 failed"
+	stack_trap "start mds2 $mdt2 $MDS_MOUNT_OPTS || true"
+	stack_trap "do_facet mds2 rm -f $img2"
+	do_facet mds2 "e2image -ra $mdt2 $img2" || error "e2image $mdt2 failed"
+	do_facet mds2 "$LFS find --device $img2 --type f" 2>/dev/null |
+		grep "^\./$tdir\.m1/" | sort > $got
+	for ((i = 0; i < 10; i++)); do echo "./$tdir.m1/f$i"; done |
+		sort > $want
+	diff $want $got || error "a scan of MDT0001 named a different set"
+	echo "MDT0001: $(wc -l < $got) paths from the root it does not hold"
+}
+run_test 308 "lfs find --device ends a path at an IGIF root"
+
 #
 # (This was sanity/802a)
 #

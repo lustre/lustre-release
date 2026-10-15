@@ -930,6 +930,17 @@ static bool scan_obj_fid(const struct scan_dev *dev,
 	return fid_is_igif(fid);
 }
 
+/* ROOT is the namespace, although an IGIF root has no linkea */
+static enum llapi_scan_class scan_root_class(const struct scan_dev *dev,
+					     enum llapi_scan_class cls,
+					     const struct lu_fid *fid)
+{
+	if ((cls == LLAPI_SCAN_CLS_INTERNAL || cls == LLAPI_SCAN_CLS_NO_LMA) &&
+	    !fid_is_zero(fid) && lu_fid_eq(fid, &dev->sd_tgt_info.tt_root))
+		return LLAPI_SCAN_CLS_VISIBLE;
+	return cls;
+}
+
 /*
  * The record of an object the scan keeps: its own attributes, then what its
  * xattrs say.  @w holds the buffers the record's pointers point into.
@@ -1541,17 +1552,18 @@ static int lfu_dev_object(void *ctx, const struct llapi_scan_obj *obj)
 	int rc;
 
 	have_lma = scan_decode_lma(obj, &lma);
+	/* one without a FID is sent with a zero FID, named by its li_ino */
+	if (!scan_obj_fid(dev, obj, &lma, have_lma, &fid))
+		memset(&fid, 0, sizeof(fid));
 	cls = scan_classify(&lma, have_lma,
 			    dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_MDT,
 			    scan_has_link(obj));
+	cls = scan_root_class(dev, cls, &fid);
 	ld->ld_stats.ss_class[cls]++;
 
 	if (cls != dev->sd_visible &&
 	    !(dev->sd_flags & LLAPI_SCAN_F_INTERNAL))
 		return 0;
-	/* one without a FID is sent with a zero FID, named by its li_ino */
-	if (!scan_obj_fid(dev, obj, &lma, have_lma, &fid))
-		memset(&fid, 0, sizeof(fid));
 
 	lfu_dev_inode(ld, obj, &lma, have_lma, &fid, &li);
 	lfu_dev_cursor_put(ld, ld->ld_unit, obj->so_id, &cur);
@@ -1817,10 +1829,12 @@ int scan_device_lfu_rec(struct llapi_scan *lfu,
 
 	have_lma = scan_decode_lma(&obj, &lma);
 	if (ld->ld_ea & LFU_EA_BIT(LFU_EA_LINK))
-		cls = scan_classify(&lma, have_lma,
-				    dev->sd_tgt_info.tt_flags &
-				    LLAPI_SCAN_TGT_MDT,
-				    scan_has_link(&obj));
+		cls = scan_root_class(dev,
+				      scan_classify(&lma, have_lma,
+						    dev->sd_tgt_info.tt_flags &
+						    LLAPI_SCAN_TGT_MDT,
+						    scan_has_link(&obj)),
+				      &li->li_fid);
 	else
 		cls = dev->sd_visible;
 
@@ -1834,6 +1848,21 @@ int scan_device_lfu_rec(struct llapi_scan *lfu,
 		rec->lfsr_valid &= ~(__u64)LLAPI_SCAN_FID;
 	else
 		rec->lfsr_valid |= LLAPI_SCAN_FID;
+	return 0;
+}
+
+/* ROOT's FID on a device stream's target: an IGIF on one from before 2.4 */
+int scan_device_lfu_root(const struct llapi_scan *lfu, struct lu_fid *root)
+{
+	const struct lfu_dev *ld;
+
+	if (lfu == NULL || lfu->lf_ops != &lfu_dev_ops || root == NULL)
+		return -EINVAL;
+	ld = lfu->lf_priv;
+	*root = ld->ld_dev.sd_tgt_info.tt_root;
+	/* a backend that reads no ROOT, as ZFS, has the usual one */
+	if (fid_is_zero(root))
+		*root = LU_ROOT_FID;
 	return 0;
 }
 

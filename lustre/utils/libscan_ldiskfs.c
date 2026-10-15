@@ -10,7 +10,7 @@
  * Opened read-only; there is no write path here.
  *
  * What this file knows is ext4.  What an LMA means is liblustreapi's, on the
- * other side of struct llapi_scan_sink.
+ * other side of struct llapi_scan_sink, except ROOT's FID (tt_root).
  *
  * Author: Hiroshi Nishida <hnishida@thelustrecollective.com>
  */
@@ -22,6 +22,8 @@
 
 #include <ext2fs/ext2fs.h>
 
+#include <asm/byteorder.h>
+#include <linux/lustre/lustre_fid.h>
 #include <linux/lustre/lustre_idl.h>
 
 #include "lustreapi_scan_backend.h"
@@ -162,6 +164,45 @@ static int scan_errcode(errcode_t err)
 
 const __u32 scan_ldiskfs_abi = LLAPI_SCAN_BACKEND_ABI;
 
+/*
+ * The FID of ROOT, read by name: its LMA, or the IGIF of its inode on a
+ * filesystem from before 2.4 that has none.  LU_ROOT_FID if there is no
+ * ROOT, as on an OST.
+ */
+static void scan_ldiskfs_root(ext2_filsys fs, struct lu_fid *fid)
+{
+	struct ext2_xattr_handle *h = NULL;
+	struct ext2_inode inode;
+	struct lustre_mdt_attrs *lma;
+	void *val = NULL;
+	size_t len = 0;
+	ext2_ino_t ino;
+	errcode_t err;
+
+	*fid = LU_ROOT_FID;
+	if (ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, "ROOT", &ino) ||
+	    ext2fs_read_inode(fs, ino, &inode))
+		return;
+
+	if (ext2fs_xattrs_open(fs, ino, &h) || ext2fs_xattrs_read(h))
+		goto out;
+	err = ext2fs_xattr_get(h, XATTR_NAME_LMA, &val, &len);
+	/* only a missing LMA means IGIF; a failed read keeps LU_ROOT_FID */
+	if (err == EXT2_ET_EA_KEY_NOT_FOUND) {
+		lu_igif_build(fid, ino, inode.i_generation);
+	} else if (err == 0 && len >= sizeof(*lma)) {
+		lma = val;
+		fid->f_seq = __le64_to_cpu(lma->lma_self_fid.f_seq);
+		fid->f_oid = __le32_to_cpu(lma->lma_self_fid.f_oid);
+		fid->f_ver = __le32_to_cpu(lma->lma_self_fid.f_ver);
+	}
+out:
+	if (val != NULL)
+		ext2fs_free_mem(&val);
+	if (h != NULL)
+		ext2fs_xattrs_close(&h);
+}
+
 int scan_ldiskfs_open(const char *device, void **tgtp,
 		      struct llapi_scan_tgt *tgt)
 {
@@ -196,6 +237,7 @@ int scan_ldiskfs_open(const char *device, void **tgtp,
 	memset(tgt, 0, sizeof(*tgt));
 	scan_ldiskfs_label(t->st_fs->super, tgt);
 	memcpy(tgt->tt_uuid, t->st_fs->super->s_uuid, sizeof(tgt->tt_uuid));
+	scan_ldiskfs_root(t->st_fs, &tgt->tt_root);
 	tgt->tt_chunks = (t->st_fs->group_desc_count +
 			  t->st_groups_per_chunk - 1) / t->st_groups_per_chunk;
 
