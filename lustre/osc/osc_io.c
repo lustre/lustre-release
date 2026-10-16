@@ -1377,6 +1377,8 @@ int osc_io_lseek_start(const struct lu_env *env,
 	struct ptlrpc_request *req;
 	struct ost_body *body;
 	struct osc_lseek_args *lsa;
+	bool lockless = oio->oi_lockless || io->ci_lockless;
+	bool no_delay = false;
 	int rc = 0;
 
 	ENTRY;
@@ -1384,11 +1386,13 @@ int osc_io_lseek_start(const struct lu_env *env,
 	/* No negative values at this point */
 	LASSERT(lsio->ls_start >= 0);
 	LASSERT(lsio->ls_whence == SEEK_HOLE || lsio->ls_whence == SEEK_DATA);
+	/* the sub-IO of EC parity can seek more than once */
+	cbargs->opc_rpc_sent = 0;
 
 	/* with IO lock taken we have object size in LVB and can check
-	 * boundaries prior sending LSEEK RPC
+	 * boundaries prior sending LSEEK RPC, but not without a lock
 	 */
-	if (lsio->ls_start >= loi->loi_lvb.lvb_size) {
+	if (!lockless && lsio->ls_start >= loi->loi_lvb.lvb_size) {
 		/* consider area beyond end of object as hole */
 		if (lsio->ls_whence == SEEK_HOLE)
 			lsio->ls_result = lsio->ls_start;
@@ -1401,11 +1405,25 @@ int osc_io_lseek_start(const struct lu_env *env,
 	 * object is data with hole after end of object
 	 */
 	if (!exp_connect_lseek(exp)) {
+		if (lockless)
+			RETURN(-EOPNOTSUPP);
 		if (lsio->ls_whence == SEEK_HOLE)
 			lsio->ls_result = loi->loi_lvb.lvb_size;
 		else
 			lsio->ls_result = lsio->ls_start;
 		RETURN(0);
+	}
+
+	/* a lockless seek of EC parity for an unavailable data stripe has
+	 * an answer without it, so fail at once rather than wait for an
+	 * OST that is not connected.  Check before allocating the request,
+	 * which reconnects an idle import, and that request still waits
+	 * for the connection it starts.
+	 */
+	if (lockless && io->ci_ndelay) {
+		if (imp_unreachable(class_exp2cliimp(exp)))
+			RETURN(-EAGAIN);
+		no_delay = true;
 	}
 
 	memset(oa, 0, sizeof(*oa));
@@ -1414,7 +1432,7 @@ int osc_io_lseek_start(const struct lu_env *env,
 	osc_set_projid_info(env, obj, oa);
 	oa->o_size = lsio->ls_start;
 	oa->o_mode = lsio->ls_whence;
-	if (oio->oi_lockless) {
+	if (lockless) {
 		oa->o_flags = OBD_FL_SRVLOCK;
 		oa->o_valid |= OBD_MD_FLFLAGS;
 	}
@@ -1429,6 +1447,8 @@ int osc_io_lseek_start(const struct lu_env *env,
 		ptlrpc_request_free(req);
 		RETURN(rc);
 	}
+	if (no_delay)
+		req->rq_no_delay = req->rq_no_resend = 1;
 
 	body = req_capsule_client_get(&req->rq_pill, &RMF_OST_BODY);
 	lustre_set_wire_obdo(&req->rq_import->imp_connect_data, &body->oa, oa);

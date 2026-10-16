@@ -354,8 +354,9 @@ static int lov_lock_enqueue(const struct lu_env *env,
 	ENTRY;
 
 	for (i = 0; i < lovlck->lls_nr; ++i) {
-		struct lov_lock_sub     *lls = &lovlck->lls_sub[i];
-		struct lov_sublock_env  *subenv;
+		struct lov_lock_sub *lls = &lovlck->lls_sub[i];
+		struct lov_stripe_md_entry *lse;
+		struct lov_sublock_env *subenv;
 
 		subenv = lov_sublock_env_get(env, lock, lls);
 		if (IS_ERR(subenv)) {
@@ -401,6 +402,25 @@ static int lov_lock_enqueue(const struct lu_env *env,
 				else
 					io->u.ci_ec.ec_unprotected_recovery =
 						true;
+				rc = 0;
+				continue;
+			}
+			/* The data of an EC stripe on an unavailable OST can be
+			 * rebuilt from parity, so lseek reports it as data
+			 * rather than fail or wait for the OST (LU-20958).
+			 */
+			lse = lov_lse(lov, lov_comp_entry(lls->sub_index));
+			if (io->ci_type == CIT_LSEEK &&
+			    lse->lsme_dstripe_count && !lsme_is_parity(lse) &&
+			    rc != -EINTR && rc != -ERESTARTSYS &&
+			    cl_object_same(io->ci_obj,
+					   lock->cll_descr.cld_obj)) {
+				CDEBUG(D_INODE,
+				       DFID " lseek lock fail sub %x: rc=%d\n",
+				       PFID(lu_object_fid(lov2lu(lov))),
+				       lls->sub_index, rc);
+				lov_lock_sub_ec_err(lov_env_io(env), lls);
+				io->ci_ec_unavail = 1;
 				rc = 0;
 				continue;
 			}

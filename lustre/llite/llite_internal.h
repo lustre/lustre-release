@@ -307,6 +307,8 @@ struct ll_inode_info {
 			__u64			 lli_attr_valid;
 			__u64			 lli_lazysize;
 			__u64			 lli_lazyblocks;
+			/* strict SOM size, valid with OBD_MD_FLSIZE */
+			__u64			 lli_som_size;
 		};
 	};
 

@@ -28,7 +28,8 @@ char usage[] =
 "	where options are:\n"
 "	--hole|-l seek first hole offset after given offset\n"
 "	--data|-d seek first data offset after given offset\n"
-"	--mirror-id|-m <id> seek on designated mirror (requires O_DIRECT)\n";
+"	--mirror-id|-m <id> seek on designated mirror (requires O_DIRECT)\n"
+"	--read|-r <bytes> read bytes from offset 0 before the seek\n";
 
 int main(int argc, char **argv)
 {
@@ -38,10 +39,12 @@ int main(int argc, char **argv)
 		{ .name = "data", .has_arg = no_argument, .val = 'd' },
 		{ .name = "mirror-id", .has_arg = required_argument,
 		  .val = 'm' },
+		{ .name = "read", .has_arg = required_argument, .val = 'r' },
 		{ .name = NULL },
 	};
 	int opt = SEEK_HOLE;
 	unsigned int mirror_id = 0;
+	size_t read_bytes = 0;
 	int fd;
 	int rc;
 	off_t cur_off;
@@ -49,7 +52,7 @@ int main(int argc, char **argv)
 	char *fname;
 
 	optind = 0;
-	while ((c = getopt_long(argc, argv, "ldm:", long_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "ldm:r:", long_opts, NULL)) != -1) {
 		switch (c) {
 		case 'l':
 			opt = SEEK_HOLE;
@@ -59,6 +62,9 @@ int main(int argc, char **argv)
 			break;
 		case 'm':
 			mirror_id = atoi(optarg);
+			break;
+		case 'r':
+			read_bytes = strtoul(optarg, NULL, 0);
 			break;
 		default:
 			fprintf(stderr, "error: %s: unknown option '%s'\n",
@@ -93,6 +99,25 @@ int main(int argc, char **argv)
 			close(fd);
 			return -1;
 		}
+	}
+
+	if (read_bytes > 0) {
+		char *buf = malloc(read_bytes);
+
+		if (!buf) {
+			fprintf(stderr, "cannot allocate %zu bytes\n",
+				read_bytes);
+			close(fd);
+			return -1;
+		}
+		if (pread(fd, buf, read_bytes, 0) < 0) {
+			fprintf(stderr, "cannot read %s: %s\n", fname,
+				strerror(errno));
+			free(buf);
+			close(fd);
+			return -1;
+		}
+		free(buf);
 	}
 
 	ret_off = lseek(fd, cur_off, opt);

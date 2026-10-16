@@ -2008,6 +2008,24 @@ static int vvp_io_lseek_lock(const struct lu_env *env,
 			       lock_start, lock_end);
 }
 
+/* EOF for an lseek: the parity EOF, the strict SOM size from the MDS if an
+ * EC stripe could not be locked, see ll_lseek(), or i_size
+ */
+static loff_t vvp_io_lseek_eof(struct cl_io *io, struct inode *inode)
+{
+	if (io->ci_parity_io)
+		return io->ci_parity_eof;
+	if (io->u.ci_lseek.ls_som_eof) {
+		loff_t size = READ_ONCE(ll_i2info(inode)->lli_som_size);
+
+		/* as ll_merge_attr() rounds i_size up without the key */
+		if (IS_ENCRYPTED(inode) && !ll_has_encryption_key(inode))
+			size = round_up(size, LUSTRE_ENCRYPTION_UNIT_SIZE);
+		return size;
+	}
+	return i_size_read(inode);
+}
+
 static int vvp_io_lseek_start(const struct lu_env *env,
 			      const struct cl_io_slice *ios)
 {
@@ -2022,10 +2040,21 @@ static int vvp_io_lseek_start(const struct lu_env *env,
 	/*
 	 * Merge attrs under DLM locks. Data lseek uses i_size (refreshed
 	 * from stripe LVBs). Designated parity lseek uses ci_parity_eof
-	 * from lov_io_mirror_init() after glimpse of data size.
+	 * from lov_io_mirror_init() after glimpse of data size.  A stripe
+	 * that could not be locked has no LVB, so then use the strict SOM
+	 * size from the MDS, which a read within KMS can shrink i_size below.
 	 */
-	ll_merge_attr(env, inode);
-	eof = io->ci_parity_io ? io->ci_parity_eof : i_size_read(inode);
+	if (!io->ci_ec_unavail) {
+		ll_merge_attr(env, inode);
+	} else if (READ_ONCE(ll_i2info(inode)->lli_attr_valid) &
+		   OBD_MD_FLSIZE) {
+		/* pairs with smp_wmb() in ll_update_inode() */
+		smp_rmb();
+		lsio->ls_som_eof = true;
+	}
+	/* the same EOF for vvp_io_lseek_end() */
+	eof = vvp_io_lseek_eof(io, inode);
+	lsio->ls_eof = eof;
 	if (lsio->ls_start >= eof) {
 		lsio->ls_result = -ENXIO;
 		return -ENXIO;
@@ -2040,9 +2069,18 @@ static void vvp_io_lseek_end(const struct lu_env *env,
 	struct inode *inode = vvp_object_inode(io->ci_obj);
 	loff_t eof;
 
-	eof = (io->ci_parity_io) ? io->ci_parity_eof : i_size_read(inode);
-	if (io->u.ci_lseek.ls_result > eof)
+	eof = io->u.ci_lseek.ls_eof;
+	/* An unavailable EC stripe reports data up to its end, and no hole
+	 * there, so SEEK_DATA may find data at or past EOF, and SEEK_HOLE
+	 * nothing before it.  ls_start < EOF, so there is a hole at EOF.
+	 */
+	if (io->u.ci_lseek.ls_whence == SEEK_HOLE) {
+		if (io->u.ci_lseek.ls_result > eof ||
+		    io->u.ci_lseek.ls_result == -ENXIO)
+			io->u.ci_lseek.ls_result = eof;
+	} else if (io->u.ci_lseek.ls_result >= eof) {
 		io->u.ci_lseek.ls_result = -ENXIO;
+	}
 
 	inode_unlock(inode);
 }

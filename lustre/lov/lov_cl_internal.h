@@ -586,7 +586,9 @@ struct lov_io_sub {
 	/* environment's refcheck. (cl_env_get()) */
 	__u16			sub_refcheck;
 	/* CIT_EC_RD: this IO holds no granted sub-lock on the stripe or
-	 * failed to read it, so the stripe must be rebuilt from parity
+	 * failed to read it, so the stripe must be rebuilt from parity.
+	 * CIT_LSEEK: the stripe could not be locked, so its holes are taken
+	 * from parity, or it is reported as data
 	 */
 	bool			sub_ec_err;
 };
@@ -641,6 +643,8 @@ struct lov_io {
 	 */
 	loff_t			lis_endpos;
 	int			lis_nr_subios;
+	/* CIT_LSEEK: lov_io_lseek_start() started every available stripe */
+	bool			lis_lseek_started;
 
 	/* the index of ls_single_subio in ls_subios array */
 	int			lis_single_subio_index;

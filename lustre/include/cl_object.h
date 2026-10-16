@@ -2003,6 +2003,10 @@ struct cl_io {
 			int			 ls_whence;
 			/* SEEK_HOLE result may still have parity data */
 			bool			 ls_unconfirmed;
+			/* EOF was the strict SOM size, see ll_lseek() */
+			bool			 ls_som_eof;
+			/* EOF of this lseek, from vvp_io_lseek_start() */
+			loff_t			 ls_eof;
 		} ci_lseek;
 		struct cl_misc_io {
 			time64_t		 lm_next_rpc_time;
@@ -2138,7 +2142,11 @@ struct cl_io {
 	 */
 			     ci_cross_ec:1,
 	/* ci_designated_stripe is valid (0 is a valid index) */
-			     ci_designated_stripe_set:1;
+			     ci_designated_stripe_set:1,
+	/* CIT_LSEEK could not lock an EC stripe, so the stripe attributes
+	 * do not give the file size
+	 */
+			     ci_ec_unavail:1;
 	/**
 	 * EOF for parity components, calculated based on RAID geometry.
 	 * Valid only when ci_parity_io is set.

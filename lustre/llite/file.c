@@ -5669,6 +5669,9 @@ out_state:
 	}
 }
 
+static int ll_inode_revalidate(struct dentry *dentry,
+			       enum ldlm_intent_flags op);
+
 static loff_t ll_lseek(struct file *file, loff_t offset, int whence)
 {
 	struct inode *inode = file_inode(file);
@@ -5680,6 +5683,7 @@ static loff_t ll_lseek(struct file *file, loff_t offset, int whence)
 	int rc;
 	loff_t retval;
 	bool glimpsed = false;
+	bool revalidated = false;
 
 	ENTRY;
 	env = cl_env_get(&refcheck);
@@ -5691,12 +5695,20 @@ static loff_t ll_lseek(struct file *file, loff_t offset, int whence)
 	ll_io_scope_snapshot(file, &ios);
 	ll_io_scope_init(io, file, &ios);
 
+	/* fail over to another mirror, or report an unavailable EC stripe
+	 * as data, rather than wait for an unavailable OST
+	 */
+	if (!io->ci_designated_mirror)
+		io->ci_ndelay = 1;
+
 	lsio = &io->u.ci_lseek;
 	lsio->ls_start = offset;
 	lsio->ls_whence = whence;
 	lsio->ls_result = -ENXIO;
 
 again:
+	io->ci_ec_unavail = 0;
+	lsio->ls_som_eof = false;
 	rc = cl_io_init(env, io, CIT_LSEEK, io->ci_obj);
 	if (!rc) {
 		struct vvp_io *vio = vvp_env_io(env);
@@ -5726,6 +5738,38 @@ again:
 	cl_io_fini(env, io);
 	if (unlikely(io->ci_need_restart))
 		goto again;
+	/* An unavailable EC stripe left its size out of the merged stripe
+	 * attributes, and nothing else gives it, so unless the lseek used a
+	 * strict SOM size from the MDS as EOF, wait for the OST rather than
+	 * miss data past a smaller EOF.  Other errors do not depend on EOF.
+	 */
+	if (io->ci_ec_unavail && !lsio->ls_som_eof &&
+	    (rc == 0 || rc == -ENXIO)) {
+		/* a strict SOM size is dropped with the UPDATE lock, fetch it
+		 * again, as stat() does
+		 */
+		if (!revalidated) {
+			int rc2;
+
+			revalidated = true;
+			rc2 = ll_inode_revalidate(file_dentry(file),
+						  IT_GETATTR);
+			if (!rc2 &&
+			    ll_i2info(inode)->lli_attr_valid & OBD_MD_FLSIZE)
+				goto again;
+		}
+		if (io->ci_ndelay) {
+			io->ci_ndelay = 0;
+			goto again;
+		}
+		/* still unavailable, e.g. deactivated: EOF is not known */
+		retval = -EIO;
+	}
+	/* every mirror has been tried: wait for the OSTs */
+	if (rc == -EIO && io->ci_ndelay && io->ci_tried_all_mirrors) {
+		io->ci_ndelay = 0;
+		goto again;
+	}
 
 	/*
 	 * Confirm a parity SEEK_HOLE result that LOV left unconfirmed.

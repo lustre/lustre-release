@@ -3433,6 +3433,12 @@ int ll_update_inode(struct inode *inode, struct lustre_md *md)
 
 	LASSERT(fid_seq(&lli->lli_fid) != 0);
 
+	if (body->mbo_valid & OBD_MD_FLSIZE) {
+		WRITE_ONCE(lli->lli_som_size, body->mbo_size);
+		/* pairs with smp_rmb() in vvp_io_lseek_start() */
+		smp_wmb();
+	}
+
 	/* In case of encrypted file without the key, please do not lose
 	 * clear text size stored into lli_lazysize in ll_merge_attr(),
 	 * we will need it in ll_prepare_close().

@@ -13745,6 +13745,223 @@ test_306() {
 }
 run_test 306 "EC read ending before the raid set of the next component"
 
+test_307a() {
+	# ZFS lseek does not report holes of dirty data, see test_12b
+	[[ "$ost1_FSTYPE" != "zfs" ]] || skip "ZFS lseek holes (LU-14217)"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local mb=$((1024 * 1024))
+	# stripe 1 in the next row, and EOF half way through it
+	local next=$(((EC_DSTRIPE + 1) * mb))
+	local eof=$((next + mb / 2))
+	local ost off facet
+
+	# one raid set, data only in stripe 1: [1M, 2M), and half of its
+	# chunk in the next row, so EOF is inside the stripe's last chunk
+	$LFS setstripe -E eof -S 1M -c $EC_DSTRIPE $EC_ARG $tf ||
+		error "setstripe $EC_ARG $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 seek=1 conv=notrunc ||
+		error "dd [1M, 2M) failed"
+	dd if=/dev/urandom of=$tf bs=512K count=1 seek=$((next / (mb / 2))) \
+		conv=notrunc || error "dd [$next, $eof) failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	ost=$($LFS getstripe $tf | awk '/l_ost_idx:/ { print $5 }' |
+		sed -n 2p | tr -d ',')
+	facet=ost$((ost + 1))
+
+	# stop the OST of stripe 1, as for an OSS failover
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	stack_trap "facet_up $facet || \
+		start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+	# without the MDS UPDATE lock, the strict SOM size must be fetched
+	# again for the EOF
+	cancel_lru_locks mdc
+
+	# the stopped stripe is reported as data, other stripes as holes,
+	# without waiting for the OST
+	local begin=$SECONDS
+
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -d 0 $tf) ||
+		error "SEEK_DATA from 0 failed"
+	(( off == mb )) || error "SEEK_DATA from 0 = $off, want $mb"
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -d $((2 * mb)) $tf) ||
+		error "SEEK_DATA from 2M failed"
+	(( off == next )) || error "SEEK_DATA from 2M = $off, want $next"
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -l 0 $tf) ||
+		error "SEEK_HOLE from 0 failed"
+	(( off == 0 )) || error "SEEK_HOLE from 0 = $off, want 0"
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -l $mb $tf) ||
+		error "SEEK_HOLE from 1M failed"
+	(( off == 2 * mb )) || error "SEEK_HOLE from 1M = $off, want 2M"
+	# EOF in the stopped stripe's chunk is still a hole
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -l $next $tf) ||
+		error "SEEK_HOLE from $next failed"
+	(( off == eof )) || error "SEEK_HOLE from $next = $off, want $eof"
+	(( SECONDS - begin < 10 )) ||
+		error "lseek took $((SECONDS - begin))s"
+
+	start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS ||
+		error "start $facet failed"
+	wait_recovery_complete $facet
+}
+run_test 307a "lseek reports a stopped EC data stripe as data"
+
+test_307b() {
+	# ZFS lseek does not report holes of dirty data, see test_12b
+	[[ "$ost1_FSTYPE" != "zfs" ]] || skip "ZFS lseek holes (LU-14217)"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local mb=$((1024 * 1024))
+	local row=$((EC_DSTRIPE * mb))
+	local ost off facet
+
+	# one raid set: data in stripe 0 of row 0 and stripe 1 of row 2,
+	# row 1 is a hole in every stripe, so in the parity too
+	$LFS setstripe -E eof -S 1M -c $EC_DSTRIPE $EC_ARG $tf ||
+		error "setstripe $EC_ARG $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 conv=notrunc ||
+		error "dd [0, 1M) failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 \
+		seek=$((2 * EC_DSTRIPE + 1)) conv=notrunc ||
+		error "dd stripe 1 of row 2 failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	ost=$($LFS getstripe $tf | awk '/l_ost_idx:/ { print $5 }' |
+		sed -n 2p | tr -d ',')
+	facet=ost$((ost + 1))
+	stack_trap "facet_up $facet || \
+		start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS"
+
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+
+	# the parity hole in row 1 is a hole in the stopped stripe
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -d $row $tf) ||
+		error "SEEK_DATA from $row failed"
+	(( off == 2 * row + mb )) ||
+		error "SEEK_DATA from $row = $off, want $((2 * row + mb))"
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -l $((row + mb)) $tf) ||
+		error "SEEK_HOLE from $((row + mb)) failed"
+	(( off == row + mb )) ||
+		error "SEEK_HOLE from $((row + mb)) = $off, want $((row + mb))"
+	# parity has data in row 0, so the stopped stripe may have data
+	# there, but must not skip its data in row 2
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -d $mb $tf) ||
+		error "SEEK_DATA from $mb failed"
+	(( off >= mb && off <= 2 * row + mb )) ||
+		error "SEEK_DATA from $mb = $off > $((2 * row + mb))"
+
+	# with no parity stripe to ask, the stripe is all data again
+	local data_osts parity_osts safe_osts pf
+
+	ec_classify_osts $tf
+	for pf in ${parity_osts[@]}; do
+		(( pf != ost )) || error "parity on stopped OST $ost"
+		stop ost$((pf + 1)) || error "stop ost$((pf + 1)) failed"
+		stack_trap "facet_up ost$((pf + 1)) || \
+			start ost$((pf + 1)) $(ostdevname $((pf + 1))) \
+			$OST_MOUNT_OPTS"
+		wait_osc_import_state client ost$((pf + 1)) \
+			"\(DISCONN\|IDLE\)"
+	done
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -d $row $tf) ||
+		error "SEEK_DATA from $row without parity failed"
+	(( off >= row && off <= 2 * row + mb )) ||
+		error "no parity: SEEK_DATA $row = $off > $((2 * row + mb))"
+
+	for pf in ${parity_osts[@]}; do
+		start ost$((pf + 1)) $(ostdevname $((pf + 1))) \
+			$OST_MOUNT_OPTS || error "start ost$((pf + 1)) failed"
+	done
+	start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS ||
+		error "start $facet failed"
+	wait_recovery_complete $facet
+}
+run_test 307b "lseek finds holes of a stopped EC stripe from parity"
+
+test_307c() {
+	# ZFS lseek does not report holes of dirty data, see test_12b
+	[[ "$ost1_FSTYPE" != "zfs" ]] || skip "ZFS lseek holes (LU-14217)"
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local mb=$((1024 * 1024))
+	local ost off facet
+
+	# the last row [4M, 6M) of the EC component has no chunk of stripe 2,
+	# but its parity has data from stripe 0 there
+	$LFS setstripe -E 6M -S 1M -c 4 --ec 4+2 -E eof $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 seek=4 conv=notrunc ||
+		error "dd [4M, 5M) failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	ost=$($LFS getstripe -I1 $tf | awk '/l_ost_idx:/ { print $5 }' |
+		sed -n 3p | tr -d ',')
+	facet=ost$((ost + 1))
+	stack_trap "facet_up $facet || \
+		start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS"
+
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -d 0 $tf) ||
+		error "SEEK_DATA from 0 failed"
+	(( off == 4 * mb )) ||
+		error "SEEK_DATA from 0 = $off, want $((4 * mb))"
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -l $((4 * mb)) $tf) ||
+		error "SEEK_HOLE from 4M failed"
+	(( off == 5 * mb )) ||
+		error "SEEK_HOLE from 4M = $off, want $((5 * mb))"
+
+	start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS ||
+		error "start $facet failed"
+	wait_recovery_complete $facet
+}
+run_test 307c "lseek of a stopped EC stripe with no chunk in the last row"
+
+test_307d() {
+	# ZFS lseek does not report holes of dirty data, see test_12b
+	[[ "$ost1_FSTYPE" != "zfs" ]] || skip "ZFS lseek holes (LU-14217)"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local mb=$((1024 * 1024))
+	local ost off facet
+
+	# data in stripes 0 and 1, EOF at the end of stripe 1
+	$LFS setstripe -E eof -S 1M -c $EC_DSTRIPE $EC_ARG $tf ||
+		error "setstripe $EC_ARG $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=2 conv=notrunc ||
+		error "dd [0, 2M) failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	ost=$($LFS getstripe $tf | awk '/l_ost_idx:/ { print $5 }' |
+		sed -n 2p | tr -d ',')
+	facet=ost$((ost + 1))
+
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	stack_trap "facet_up $facet || \
+		start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+
+	# a read in stripe 0 sets i_size to its KMS, 1MiB, below the strict
+	# SOM size, which the lseek of the stopped stripe 1 needs as EOF
+	off=$(timeout 30 $LUSTRE/tests/lseek_test -r 4096 -d $mb $tf) ||
+		error "SEEK_DATA from 1M after a read failed"
+	(( off == mb )) || error "SEEK_DATA from 1M = $off, want $mb"
+
+	start $facet $(ostdevname $((ost + 1))) $OST_MOUNT_OPTS ||
+		error "start $facet failed"
+	wait_recovery_complete $facet
+}
+run_test 307d "lseek of a stopped EC stripe uses the SOM size after a read"
+
 test_310() {
 	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs"
 	[[ -z "$(filefrag -l 2>&1 | grep "invalid option")" ]] ||

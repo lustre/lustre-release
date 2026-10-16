@@ -1453,6 +1453,7 @@ static int lov_io_slice_init(const struct lu_env *env, struct lov_io *lio,
 	io->ci_result = 0;
 	lio->lis_object = obj;
 	lio->lis_cached_entry = LIS_CACHE_ENTRY_NONE;
+	lio->lis_lseek_started = false;
 
 	rdonly = lsm_is_rdonly(obj->lo_lsm);
 	switch (io->ci_type) {
@@ -4931,6 +4932,175 @@ static void lov_io_lseek_slot_end(struct lov_stripe_md *lsm,
 	}
 }
 
+/* LSEEK does not start a sub-IO whose stripe could not be locked */
+static int lov_io_lseek_start(const struct lu_env *env,
+			      const struct cl_io_slice *ios)
+{
+	struct lov_io *lio = cl2lov_io(env, ios);
+	struct cl_io *parent = lio->lis_cl.cis_io;
+	struct lov_io_sub *sub;
+	int rc = 0;
+
+	ENTRY;
+	list_for_each_entry(sub, &lio->lis_active, sub_linkage) {
+		if (sub->sub_ec_err)
+			continue;
+
+		rc = cl_io_start(sub->sub_env, &sub->sub_io);
+		if (rc)
+			break;
+
+		if (parent->ci_result == 0)
+			parent->ci_result = sub->sub_io.ci_result;
+	}
+	lio->lis_lseek_started = rc == 0;
+	RETURN(rc);
+}
+
+/**
+ * lov_io_lseek_parity() - SEEK_DATA/SEEK_HOLE of an unavailable EC stripe
+ * @env: execution environment
+ * @lio: LOV IO of the lseek
+ * @dsub: sub-IO of the EC data stripe that could not be locked
+ *
+ * Resync writes parity only where a data stripe of the raid set has data,
+ * page aligned, and punches the rest, so a hole in an in-sync parity
+ * stripe is a hole in every data stripe of its raid set.  Seek a parity
+ * stripe of the raid set from the offset matching @dsub's start instead.
+ * Each row of the raid set holds one stripe_size chunk in every data and
+ * parity object, so offsets in the two objects advance together.  The
+ * result can report data where only another stripe of the raid set has
+ * data, but never a hole where the stripe may have data.
+ *
+ * Return: 0 with @dsub's ls_result set, or a negative errno if no parity
+ * stripe can answer, and the stripe is then reported as data
+ */
+static int lov_io_lseek_parity(const struct lu_env *env, struct lov_io *lio,
+			       struct lov_io_sub *dsub)
+{
+	struct lov_object *lov = lio->lis_object;
+	struct lov_stripe_md *lsm = lov->lo_lsm;
+	struct cl_lseek_io *dls = &dsub->sub_io.u.ci_lseek;
+	int dindex = lov_comp_entry(dsub->sub_subio_index);
+	int dstripe = lov_comp_stripe(dsub->sub_subio_index);
+	struct lov_stripe_md_entry *dlsme = lsm->lsm_entries[dindex];
+	struct lov_stripe_md_entry *plsme;
+	struct lov_layout_entry *plle;
+	struct ec_parity_geom g;
+	u64 ss = dlsme->lsme_stripe_size;
+	u64 file_off;
+	loff_t pstart;
+	u64 poff;
+	int pcount = dlsme->lsme_cstripe_count;
+	int pmirror;
+	int pindex;
+	int base;
+	int rc = -ENODATA;
+	int pi;
+
+	ENTRY;
+	if (!dlsme->lsme_dstripe_count || !pcount)
+		RETURN(-EINVAL);
+
+	pmirror = lov_parity_mirror_index_from_data(lio, lio->lis_mirror_index);
+	if (pmirror < 0)
+		RETURN(pmirror);
+
+	/* the file offset of the first byte of the stripe from the start */
+	file_off = lov_stripe_size(lsm, dindex, dls->ls_start + 1, dstripe) - 1;
+	pindex = lov_io_layout_at_mirror(lio, file_off, pmirror);
+	if (pindex < 0)
+		RETURN(pindex);
+	plle = lov_entry(lov, pindex);
+	plsme = plle->lle_lsme;
+	if (!lsm_entry_inited(lsm, pindex) || !plle->lle_valid ||
+	    !(plsme->lsme_flags & LCME_FL_PARITY) ||
+	    plsme->lsme_flags & LCME_FL_STALE ||
+	    plsme->lsme_stripe_size != ss ||
+	    plsme->lsme_extent.e_start != dlsme->lsme_extent.e_start)
+		RETURN(-ESTALE);
+
+	/* the parity stripes of the raid set, as lov_io_ec_rd_start() finds
+	 * them, each with one stripe_size per data row
+	 */
+	if (lov_parity_geom_init(dlsme, plsme, &g))
+		RETURN(-EINVAL);
+	ec_data_to_parity(&g, file_off, &poff);
+	base = lov_stripe_number(lsm, pindex, poff);
+	lov_stripe_offset(lsm, pindex, poff, base, &pstart);
+
+	for (pi = 0; pi < pcount; pi++) {
+		struct lov_layout_raid0 *r0 = &plle->lle_raid0;
+		struct lov_io_sub *psub;
+		struct lu_tgt_desc *tgt;
+		struct cl_io *pio;
+		loff_t pres;
+		int pstripe = (base + pi) % r0->lo_nr;
+
+		if (!r0->lo_sub[pstripe])
+			continue;
+		tgt = lov_tgt(lov_object_dev(lov)->ld_lov,
+			      plsme->lsme_oinfo[pstripe]->loi_ost_idx);
+		if (!tgt || !tgt->ltd_active)
+			continue;
+
+		psub = lov_sub_get(env, lio, lov_comp_index(pindex, pstripe));
+		if (IS_ERR(psub))
+			continue;
+
+		/* parity is not covered by the lseek lock, use a server lock,
+		 * and do not wait for its OST
+		 */
+		pio = &psub->sub_io;
+		pio->ci_lockless = 1;
+		pio->ci_ndelay = 1;
+		pio->ci_result = 0;
+		pio->u.ci_lseek.ls_start = pstart;
+		pio->u.ci_lseek.ls_whence = dls->ls_whence;
+		pio->u.ci_lseek.ls_result = 0;
+		rc = cl_io_iter_init(psub->sub_env, pio);
+		if (!rc)
+			rc = cl_io_lock(psub->sub_env, pio);
+		if (!rc) {
+			rc = cl_io_start(psub->sub_env, pio);
+			cl_io_end(psub->sub_env, pio);
+			cl_io_unlock(psub->sub_env, pio);
+		}
+		cl_io_iter_fini(psub->sub_env, pio);
+		if (!rc)
+			rc = pio->ci_result;
+		pres = pio->u.ci_lseek.ls_result;
+		CDEBUG(D_INFO, DFID": stripe %d: parity %d SEEK_%s from %lld: %lld, rc = %d\n",
+		       PFID(lu_object_fid(lov2lu(lov))), dstripe, pstripe,
+		       dls->ls_whence == SEEK_HOLE ? "HOLE" : "DATA", pstart,
+		       pres, rc);
+		if (rc)
+			continue;
+
+		if (pres == -ENXIO) {
+			/* no parity data after pstart, so no stripe data */
+			dls->ls_result = dls->ls_whence == SEEK_HOLE ?
+					 dls->ls_start : -ENXIO;
+			RETURN(0);
+		}
+		if (pres < pstart) {
+			rc = -EINVAL;
+			continue;
+		}
+		dls->ls_result = dls->ls_start + (pres - pstart);
+		/* parity data in a partial last row where this stripe has no
+		 * chunk, so the stripe has no data from ls_start
+		 */
+		if (dls->ls_whence == SEEK_DATA &&
+		    lov_stripe_size(lsm, dindex, dls->ls_result + 1,
+				    dstripe) > dlsme->lsme_extent.e_end)
+			dls->ls_result = -ENXIO;
+		RETURN(0);
+	}
+
+	RETURN(rc);
+}
+
 static void lov_io_lseek_end(const struct lu_env *env,
 			     const struct cl_io_slice *ios)
 {
@@ -4943,6 +5113,7 @@ static void lov_io_lseek_end(const struct lu_env *env,
 	__u64 hole_off = 0;
 	bool seek_hole = io->u.ci_lseek.ls_whence == SEEK_HOLE;
 	bool unconfirmed = false;
+	bool skipped = false;
 
 	ENTRY;
 
@@ -4956,8 +5127,24 @@ static void lov_io_lseek_end(const struct lu_env *env,
 
 		lov_io_end_wrapper(sub->sub_env, subio);
 
-		if (io->ci_result == 0)
+		/* An unavailable EC stripe has holes where its raid set's
+		 * parity does, otherwise it is all data, from where this IO
+		 * starts in it, and has no hole before its end.  Do not ask
+		 * the parity OSTs if the seek already failed, or never reached
+		 * the stripes, e.g. -ENXIO from vvp_io_lseek_start().
+		 */
+		if (sub->sub_ec_err &&
+		    (!lio->lis_lseek_started || io->ci_result ||
+		     lov_io_lseek_parity(env, lio, sub) < 0)) {
+			if (seek_hole) {
+				skipped = true;
+				continue;
+			}
+			subio->u.ci_lseek.ls_result =
+				subio->u.ci_lseek.ls_start;
+		} else if (!sub->sub_ec_err && io->ci_result == 0) {
 			io->ci_result = sub->sub_io.ci_result;
+		}
 
 		if (io->ci_result)
 			continue;
@@ -5024,8 +5211,10 @@ static void lov_io_lseek_end(const struct lu_env *env,
 	}
 	lov_io_lseek_slot_end(lsm, &sl, seek_hole, &offset, &unconfirmed,
 			      &hole_off);
-	/* no result but some component returns hole as component end */
-	if (seek_hole && offset == -ENXIO && hole_off > 0)
+	/* no result but some component returns hole as component end, unless
+	 * a skipped stripe may have data after it, then the hole is at EOF
+	 */
+	if (seek_hole && offset == -ENXIO && hole_off > 0 && !skipped)
 		offset = hole_off;
 
 	io->u.ci_lseek.ls_result = offset;
@@ -5113,7 +5302,7 @@ static const struct cl_io_operations lov_io_ops = {
 			.cio_iter_fini = lov_io_iter_fini,
 			.cio_lock      = lov_io_lock,
 			.cio_unlock    = lov_io_unlock,
-			.cio_start     = lov_io_start,
+			.cio_start     = lov_io_lseek_start,
 			.cio_end       = lov_io_lseek_end
 		},
 		[CIT_GLIMPSE] = {
