@@ -532,14 +532,12 @@ kiblnd_del_peer_locked(struct kib_peer_ni *peer_ni)
 	struct kib_conn *cnxt;
 	struct kib_conn	*conn;
 
-	if (list_empty(&peer_ni->ibp_conns)) {
+	list_for_each_entry_safe(conn, cnxt, &peer_ni->ibp_conns, ibc_list)
+		kiblnd_close_conn_locked(conn, 0);
+
+	/* close_conn_locked() keeps a connecting peer_ni linked */
+	if (kiblnd_peer_active(peer_ni))
 		kiblnd_unlink_peer_locked(peer_ni);
-	} else {
-		list_for_each_entry_safe(conn, cnxt, &peer_ni->ibp_conns,
-					 ibc_list)
-			kiblnd_close_conn_locked(conn, 0);
-		/* NB closing peer_ni's last conn unlinked it. */
-	}
 	/* NB peer_ni now unlinked; might even be freed if the peer_ni table
 	 * had the last ref on it.
 	 */

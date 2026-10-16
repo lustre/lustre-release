@@ -2318,8 +2318,13 @@ kiblnd_close_conn_locked(struct kib_conn *conn, int error)
 	list_del(&conn->ibc_list);
 	/* connd (see below) takes over ibc_list's ref */
 
+	/* A pending connect, active or passive, needs the peer_ni in the
+	 * table. kiblnd_peer_connect_failed() unlinks it if that connect
+	 * fails.
+	 */
 	if (list_empty(&peer_ni->ibp_conns) &&    /* no more conns */
-		kiblnd_peer_active(peer_ni)) {    /* still in peer_ni table */
+	    !kiblnd_peer_connecting(peer_ni) &&
+	    kiblnd_peer_active(peer_ni)) {        /* still in peer_ni table */
 		kiblnd_unlink_peer_locked(peer_ni);
 
 		/* set/clear error on last conn */
