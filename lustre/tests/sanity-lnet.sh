@@ -6171,6 +6171,34 @@ test_241() {
 }
 run_test 241 "Check setting LND timeout value via lnetctl updates tunables"
 
+test_243() {
+	setup_health_test false || return $?
+
+	# LNet loaded with the default transaction_timeout, so the monitor
+	# thread planned its next response check far in the future.
+	do_lnetctl set transaction_timeout 10 ||
+		error "Failed to set transaction_timeout"
+
+	# Lose the REPLY to the ping
+	add_drop_rule -s ${RNIDS[0]} -d ${LNIDS[0]} -m REPLY -r 1
+
+	local start=$SECONDS
+
+	do_lnetctl ping ${RNIDS[0]} &&
+		error "ping passed with a lost REPLY"
+
+	local elapsed=$((SECONDS - start))
+
+	echo "ping failed after ${elapsed}s"
+	$LCTL net_drop_del -a
+	cleanup_health_test || return $?
+
+	# The check runs every transaction_timeout / 2 seconds
+	((elapsed <= 20)) ||
+		error "Lost REPLY expired after ${elapsed}s, expected <= 20s"
+}
+run_test 243 "Lower transaction_timeout applies to pending responses"
+
 test_245() {
 	reinit_dlc || return $?
 

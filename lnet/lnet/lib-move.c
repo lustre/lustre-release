@@ -3909,7 +3909,7 @@ lnet_health_update_console(struct lnet_nid *lnids, unsigned int nnis,
 static int
 lnet_monitor_thread(void *arg)
 {
-	time64_t rsp_timeout = 0;
+	time64_t rsp_checked = 0;
 	time64_t now;
 	unsigned int nnis;
 	unsigned int nlpnis;
@@ -3938,9 +3938,12 @@ lnet_monitor_thread(void *arg)
 
 		lnet_resend_pending_msgs();
 
-		if (now >= rsp_timeout) {
+		/* Read lnet_transaction_timeout on each pass. A cached
+		 * deadline ignores a lower value until the deadline expires.
+		 */
+		if (now >= rsp_checked + lnet_transaction_timeout / 2) {
 			lnet_finalize_expired_responses();
-			rsp_timeout = now + (lnet_transaction_timeout / 2);
+			rsp_checked = now;
 		}
 
 		nnis = lnet_recover_local_nis(local_nids, LNET_MAX_NNIDS);
