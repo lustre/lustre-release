@@ -1,0 +1,121 @@
+# ---
+# jira: LU-10499
+# keywords: [pcc, llite]
+# modifies: [fail_loc, tunables]
+# subtests:
+#   112a: Asynchronous manual attach for PCC-RO
+#   112b: Asynchronous manual attach with auto open attach for PCC-RO
+# ...
+
+test_112a() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local opts
+	local mode
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "mkdir $hsm_root failed"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file bs=1M count=20 ||
+		error "write $file failed"
+	stack_trap "rm -f $file"
+
+	for opts in "-i $HSM_ARCHIVE_NUMBER -A" "-A"; do
+		# pause the copy so the attach is seen in progress
+		#define OBD_FAIL_LLITE_PCC_COPYDATA_PAUSE	0x141d
+		do_facet $SINGLEAGT $LCTL set_param fail_loc=0x8000141d \
+			fail_val=5
+		do_facet $SINGLEAGT $LFS pcc attach $opts $file ||
+			error "attach $opts $file failed"
+		do_facet $SINGLEAGT $LFS pcc state $file |
+			grep 'flags: attaching' ||
+			error "attach $opts $file is not asynchronous"
+		wait_readonly_attach_fini $file
+		do_facet $SINGLEAGT cmp $file \
+			$(lpcc_fid2path $hsm_root $file) ||
+			error "PCC copy of $file differs"
+		do_facet $SINGLEAGT $LFS pcc detach $file ||
+			error "detach $file failed"
+	done
+
+	echo "the PCC copy belongs to the user who started the attach"
+	chown $RUNAS_ID:$RUNAS_GID $file || error "chown $file failed"
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=0x8000141d fail_val=5
+	do_facet $SINGLEAGT $RUNAS $LFS pcc attach -A $file ||
+		error "attach -A $file as $RUNAS_ID failed"
+	do_facet $SINGLEAGT $LFS pcc state $file | grep 'flags: attaching' ||
+		error "attach -A $file as $RUNAS_ID is not asynchronous"
+	wait_readonly_attach_fini $file
+	check_lpcc_state $file "readonly"
+	# pdsh would expand "%u" in "stat -c %u:%g", so use ls
+	local owner=$(do_facet $SINGLEAGT ls -ldn \
+		$(lpcc_fid2path $hsm_root $file) | awk '{ print $3":"$4 }')
+	[[ "$owner" == "$RUNAS_ID:$RUNAS_GID" ]] ||
+		error "PCC copy owner $owner != $RUNAS_ID:$RUNAS_GID"
+	do_facet $SINGLEAGT $LFS pcc detach $file || error "detach $file failed"
+
+	echo "pcc_mode lets a user who can only read the file attach it"
+	mode=$(do_facet $SINGLEAGT $LCTL get_param -n llite.*.pcc_mode |
+	       head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param llite.*.pcc_mode=$mode"
+	do_facet $SINGLEAGT $LCTL set_param llite.*.pcc_mode=0444
+	chown 0:0 $file || error "chown $file failed"
+	chmod 0644 $file || error "chmod $file failed"
+	for opts in "" "-A"; do
+		do_facet $SINGLEAGT $RUNAS $LFS pcc attach $opts $file ||
+			error "attach $opts $file as $RUNAS_ID failed"
+		wait_readonly_attach_fini $file
+		check_lpcc_state $file "readonly"
+		do_facet $SINGLEAGT $LFS pcc detach $file ||
+			error "detach $file failed"
+	done
+
+	do_facet $SINGLEAGT $LFS pcc attach -w -A $file &&
+		error "attach -w -A $file should fail"
+	return 0
+}
+
+test_112b() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local param=llite.*.pcc_async_threshold
+	local old
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n $param | head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param $param=$old"
+	do_facet $SINGLEAGT $LCTL set_param $param=10M
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "mkdir $hsm_root failed"
+	# all files match, so the open in "lfs pcc attach" starts an attach
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={0}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file bs=1M count=20 ||
+		error "write $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT $LFS pcc detach $file
+
+	#define OBD_FAIL_LLITE_PCC_COPYDATA_PAUSE	0x141d
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=0x8000141d fail_val=5
+	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -A $file ||
+		error "attach -A $file failed"
+	do_facet $SINGLEAGT $LFS pcc state $file |
+		grep 'flags: attaching' ||
+		error "attach -A $file is not asynchronous"
+	wait_readonly_attach_fini $file
+	do_facet $SINGLEAGT cmp $file $(lpcc_fid2path $hsm_root $file) ||
+		error "PCC copy of $file differs"
+}

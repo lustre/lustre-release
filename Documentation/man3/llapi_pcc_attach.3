@@ -1,4 +1,4 @@
-.TH LLAPI_PCC_ATTACH 3 2024-08-28 "Lustre User API" "Lustre Library Functions"
+.TH LLAPI_PCC_ATTACH 3 2026-10-17 "Lustre User API" "Lustre Library Functions"
 .SH NAME
 llapi_pcc_attach, llapi_pcc_attach_fid, llapi_pcc_attach_fid_str \- attach a file into PCC
 .SH SYNOPSIS
@@ -52,6 +52,17 @@ means RW-PCC mode.
 .TP
 LU_PCC_READONLY
 means RO-PCC mode.
+.PP
+For RO-PCC mode,
+.B LU_PCC_FL_ASYNC
+may be OR'd into
+.I type
+to return before the file data is copied into PCC.  The copy is done by a
+background thread, unless the
+.BR llite.pcc_attach_thread_max (4)
+limit is reached, and reads go to Lustre until the copy is finished.
+Errors in the background copy are not returned, and leave the file
+unattached.  RW-PCC mode takes no flags.
 .SH RETURN VALUES
 .B llapi_pcc_attach()
 return 0 on success or a negative errno value on failure.

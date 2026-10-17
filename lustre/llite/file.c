@@ -5603,7 +5603,8 @@ out_ladvise:
 		 */
 		if (IS_ENCRYPTED(inode) &&
 		    (!llcrypt_has_encryption_key(inode) ||
-		     attach->pcca_type != LU_PCC_READONLY))
+		     (attach->pcca_type & LU_PCC_TYPE_MASK) !=
+		     LU_PCC_READONLY))
 			GOTO(out_pcc, rc = -EOPNOTSUPP);
 
 		rc = pcc_ioctl_attach(file, inode, attach);

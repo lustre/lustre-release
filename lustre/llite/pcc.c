@@ -1898,6 +1898,7 @@ pcc_attach_context_alloc(struct file *file, struct inode *inode, __u32 id)
 
 	pccx->pccx_file = get_file(file);
 	pccx->pccx_inode = inode;
+	pccx->pccx_cred = get_current_cred();
 	pccx->pccx_attach_id = id;
 	atomic_inc(&super->pccs_attach_thread);
 
@@ -1911,6 +1912,7 @@ static inline void pcc_attach_context_free(struct pcc_attach_context *pccx)
 	atomic_dec(&super->pccs_attach_thread);
 	LASSERT(pccx->pccx_file != NULL);
 	fput(pccx->pccx_file);
+	put_cred(pccx->pccx_cred);
 	OBD_FREE_PTR(pccx);
 }
 
@@ -1950,9 +1952,16 @@ static int pcc_readonly_attach_thread(void *arg)
 {
 	struct pcc_attach_context *pccx = (struct pcc_attach_context *)arg;
 	struct file *file = pccx->pccx_file;
+	const struct cred *old_cred;
 	int rc;
 
 	ENTRY;
+
+	/*
+	 * Attach as the process that started it, as the sync attach does,
+	 * so that the PCC copy has its owner and quota.
+	 */
+	old_cred = override_creds(pccx->pccx_cred);
 
 	/*
 	 * For asynchronous open attach, it can not reuse the Lustre file
@@ -1971,6 +1980,7 @@ static int pcc_readonly_attach_thread(void *arg)
 				 pccx->pccx_attach_id);
 	fput(file);
 out:
+	revert_creds(old_cred);
 	pcc_readonly_attach_fini(pccx->pccx_inode);
 	CDEBUG(D_CACHE, "PCC-RO attach in background for %pd "DFID" rc = %d\n",
 	       file_dentry(pccx->pccx_file),
@@ -4154,6 +4164,8 @@ static ssize_t pcc_copy_data(struct file *src, struct file *dst,
 	loff_t size = pcc_attach_size(inode);
 	ssize_t rc;
 
+	CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_PCC_COPYDATA_PAUSE, cfs_fail_val);
+
 	/*
 	 * Use DIO for files of at least pccs_dio_attach_threshold bytes.
 	 * Encrypted files are copied in the kernel so that the PCC copy
@@ -4439,8 +4451,17 @@ repeat:
 
 
 	if (!clt.cl_is_rdonly) {
+		const struct cred *old_cred;
+
+		/*
+		 * The MDS checks write permission for the layout change, but
+		 * pcc_mode allows a user who can only read the file to attach
+		 * it, so set the PCC-RO layout as the PCC super user.
+		 */
+		old_cred = override_creds(pcc_super_cred(inode->i_sb));
 		rc = ll_layout_write_intent(inode, LAYOUT_INTENT_PCCRO_SET,
 					    &ext);
+		revert_creds(old_cred);
 		if (rc == -EOPNOTSUPP)
 			set_bit(LLIF_PCC_RO_REFUSED, &lli->lli_flags);
 		if (rc)
@@ -4605,19 +4626,47 @@ static int pcc_readonly_attach_sync(struct file *file,
 int pcc_ioctl_attach(struct file *file, struct inode *inode,
 		     struct lu_pcc_attach *attach)
 {
+	struct pcc_super *super = ll_i2pccs(inode);
 	int rc = 0;
 
 	ENTRY;
 
-	switch (attach->pcca_type) {
+	if (attach->pcca_type & ~(LU_PCC_TYPE_MASK | LU_PCC_FL_ASYNC))
+		RETURN(-EINVAL);
+
+	switch (attach->pcca_type & LU_PCC_TYPE_MASK) {
 	case LU_PCC_READWRITE:
 		rc = -EOPNOTSUPP;
 		break;
 	case LU_PCC_READONLY:
 		rc = pcc_type_check(ll_i2pccs(inode), LU_PCC_READONLY);
-		if (!rc)
-			rc = pcc_readonly_attach_sync(file, inode,
-						      attach->pcca_id);
+		if (rc)
+			break;
+		/* copy in the background unless over the attach thread limit */
+		if (attach->pcca_type & LU_PCC_FL_ASYNC &&
+		    atomic_read(&super->pccs_attach_thread) <
+		    super->pccs_attach_thread_max) {
+			struct pcc_dataset *dataset;
+
+			/* return config errors, the attach thread cannot */
+			if (!test_bit(LL_SBI_LAYOUT_LOCK,
+				      ll_i2sbi(inode)->ll_flags))
+				RETURN(-EOPNOTSUPP);
+			dataset = pcc_dataset_get(super, LU_PCC_READONLY,
+						  attach->pcca_id);
+			if (!dataset)
+				RETURN(-ENOENT);
+			pcc_dataset_put(dataset);
+
+			rc = pcc_readonly_attach_async(file, inode,
+						       attach->pcca_id);
+			/* already attached, or attach already in progress */
+			if (rc == -EEXIST || rc == -EINPROGRESS)
+				rc = 0;
+			if (!rc)
+				break;
+		}
+		rc = pcc_readonly_attach_sync(file, inode, attach->pcca_id);
 		break;
 	default:
 		rc = -EINVAL;

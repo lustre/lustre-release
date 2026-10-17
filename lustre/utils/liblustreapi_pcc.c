@@ -100,13 +100,13 @@ static int llapi_pcc_attach_rw(const char *path, __u32 archive_id)
 	return rc;
 }
 
-static int llapi_pcc_attach_ro_fd(int fd, __u32 roid)
+static int llapi_pcc_attach_ro_fd(int fd, __u32 roid, enum lu_pcc_type type)
 {
 	struct lu_pcc_attach attach;
 	int rc;
 
 	attach.pcca_id = roid;
-	attach.pcca_type = LU_PCC_READONLY;
+	attach.pcca_type = type;
 	rc = ioctl(fd, LL_IOC_PCC_ATTACH, &attach);
 	if (rc) {
 		rc = -errno;
@@ -118,7 +118,8 @@ static int llapi_pcc_attach_ro_fd(int fd, __u32 roid)
 	return rc;
 }
 
-static int llapi_pcc_attach_ro(const char *path, __u32 roid)
+static int llapi_pcc_attach_ro(const char *path, __u32 roid,
+			       enum lu_pcc_type type)
 {
 	int fd;
 	int rc;
@@ -138,7 +139,7 @@ static int llapi_pcc_attach_ro(const char *path, __u32 roid)
 		return rc;
 	}
 
-	rc = llapi_pcc_attach_ro_fd(fd, roid);
+	rc = llapi_pcc_attach_ro_fd(fd, roid, type);
 
 	close(fd);
 	return rc;
@@ -150,10 +151,14 @@ int llapi_pcc_attach(const char *path, __u32 id, enum lu_pcc_type type)
 
 	switch (type & LU_PCC_TYPE_MASK) {
 	case LU_PCC_READWRITE:
-		rc = llapi_pcc_attach_rw(path, id);
+		/* RW attach has no flags, e.g. LU_PCC_FL_ASYNC */
+		if (type != LU_PCC_READWRITE)
+			rc = -EINVAL;
+		else
+			rc = llapi_pcc_attach_rw(path, id);
 		break;
 	case LU_PCC_READONLY:
-		rc = llapi_pcc_attach_ro(path, id);
+		rc = llapi_pcc_attach_ro(path, id, type);
 		break;
 	default:
 		rc = -EINVAL;
@@ -185,8 +190,8 @@ static int llapi_pcc_attach_rw_fid(const char *mntpath,
 }
 
 static int llapi_pcc_attach_ro_fid(const char *mntpath,
-				   const struct lu_fid *fid,
-				   __u32 roid)
+				   const struct lu_fid *fid, __u32 roid,
+				   enum lu_pcc_type type)
 {
 	int rc;
 	int fd;
@@ -200,7 +205,7 @@ static int llapi_pcc_attach_ro_fid(const char *mntpath,
 		return rc;
 	}
 
-	rc = llapi_pcc_attach_ro_fd(fd, roid);
+	rc = llapi_pcc_attach_ro_fd(fd, roid, type);
 
 	close(fd);
 	return rc;
@@ -213,10 +218,14 @@ int llapi_pcc_attach_fid(const char *mntpath, const struct lu_fid *fid,
 
 	switch (type & LU_PCC_TYPE_MASK) {
 	case LU_PCC_READWRITE:
-		rc = llapi_pcc_attach_rw_fid(mntpath, fid, id);
+		/* RW attach has no flags, e.g. LU_PCC_FL_ASYNC */
+		if (type != LU_PCC_READWRITE)
+			rc = -EINVAL;
+		else
+			rc = llapi_pcc_attach_rw_fid(mntpath, fid, id);
 		break;
 	case LU_PCC_READONLY:
-		rc = llapi_pcc_attach_ro_fid(mntpath, fid, id);
+		rc = llapi_pcc_attach_ro_fid(mntpath, fid, id, type);
 		break;
 	default:
 		rc = -EINVAL;

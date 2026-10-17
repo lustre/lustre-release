@@ -238,6 +238,8 @@ struct pcc_vma {
 struct pcc_attach_context {
 	struct file		*pccx_file;
 	struct inode		*pccx_inode;
+	/* credentials of the attaching process, for the attach thread */
+	const struct cred	*pccx_cred;
 	__u32			 pccx_attach_id;
 };
 

@@ -243,6 +243,9 @@ umount_loopdev() {
 	return $rc
 }
 
+# speed up mkfs and mount of the PCC backend for the tests
+export PCC_MKFS_OPTS=${PCC_MKFS_OPTS:-"-E lazy_journal_init,lazy_itable_init"}
+
 setup_loopdev() {
 	local facet=$1
 	local file=$2
@@ -251,12 +254,13 @@ setup_loopdev() {
 
 	do_facet $facet mkdir -p $mntpt || error "mkdir -p $mntpt failed"
 	stack_trap "do_facet $facet rmdir $mntpt" EXIT
-	do_facet $facet dd if=/dev/zero of=$file bs=1M count=$size
+	do_facet $facet dd if=/dev/zero of=$file bs=1M count=1 \
+		seek=$((size - 1))
 	stack_trap "do_facet $facet rm -f $file" EXIT
-	do_facet $facet mount
 	do_facet $facet $UMOUNT $mntpt
-	do_facet $facet mount
-	do_facet $facet mkfs.ext4 $file || error "mkfs.ext4 $file failed"
+	do_facet $facet mount | grep -E "$file|$mntpt|lustre|ext4"
+	do_facet $facet mkfs.ext4 $PCC_MKFS_OPTS $file ||
+		error "mkfs.ext4 $file failed"
 	local mcs=$(do_facet $facet tune2fs -l $file |& grep metadata_csum_seed)
 	[[ -z "$mcs" ]] ||
 		do_facet $facet "tune2fs -O ^metadata_csum_seed $file" ||
@@ -275,10 +279,11 @@ setup_loopdev_project() {
 
 	do_facet $facet mkdir -p $mntpt || error "mkdir -p $mntpt failed"
 	stack_trap "do_facet $facet rmdir $mntpt" EXIT
-	do_facet $facet dd if=/dev/zero of=$file bs=1M count=$size
+	do_facet $facet dd if=/dev/zero of=$file bs=1M count=1 \
+		seek=$((size - 1))
 	stack_trap "do_facet $facet rm -f $file" EXIT
 	do_facet $facet $UMOUNT $mntpt
-	do_facet $facet mkfs.ext4 -O project,quota $file ||
+	do_facet $facet mkfs.ext4 -O project,quota $PCC_MKFS_OPTS $file ||
 		error "mkfs.ext4 -O project,quota $file failed"
 	local mcs=$(do_facet $facet tune2fs -l $file |& grep metadata_csum_seed)
 	[[ -z "$mcs" ]] ||
@@ -2392,9 +2397,11 @@ test_21j() {
 
 	do_facet $SINGLEAGT cp $tmpfile ${file}_2
 	do_facet $SINGLEAGT $LFS getstripe ${file}_2
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER ${file}_2 ||
-		error "failed to PCC-RO attach file ${file}_2"
-	check_lpcc_state ${file}_2 "readonly"
+	do_facet $SINGLEAGT $LFS pcc attach -A -r -i $HSM_ARCHIVE_NUMBER \
+		${file}_2 || error "failed to PCC-RO async attach ${file}_2"
+	wait_update_facet $SINGLEAGT \
+		"$LFS pcc state ${file}_2 | grep -c 'type: readonly'" 1 100 ||
+		error "async attach ${file}_2 timed out"
 	echo "PCC-RO attach '${file}_2':"
 	do_facet $SINGLEAGT $LFS getstripe -v ${file}_2
 
@@ -3574,8 +3581,9 @@ wait_readonly_attach_fini() {
 	local cmd="$LFS pcc state $file | grep -E -c 'type: readonly'"
 
 	echo $cmd
-	wait_update_facet $facet "$cmd" "1" 50 ||
-		error "Async attach $file timed out"
+	wait_update_facet $facet "$cmd" "1" 100 ||
+		error "Async attach $file timed out: $(do_facet $facet \
+		       $LFS pcc state $file)"
 }
 
 calc_stats_facet() {

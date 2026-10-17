@@ -1,13 +1,13 @@
-.TH LFS-PCC-ATTACH 1 2026-10-16 "Lustre" "Lustre User Utilities"
+.TH LFS-PCC-ATTACH 1 2026-10-17 "Lustre" "Lustre User Utilities"
 .SH NAME
 lfs-pcc-attach \- attach file to local cache filesystem
 .SH SYNOPSIS
 .SY "lfs pcc attach"
-.RB [ -rw "] [" --id | -i
+.RB [ -Arw "] [" --id | -i
 .IR ID ]
 .IR FILE \ [...]
 .SY "lfs pcc attach_fid"
-.RB [ -rw "] [" --id | -i
+.RB [ -Arw "] [" --id | -i
 .IR ID ]
 .RB { --mnt | -m
 .IR MNTPATH }
@@ -19,6 +19,14 @@ Attach and copy the specified files into the persistent client cache. Use
 to remove the cached files from PCC either manually, or through automatic
 mechanisms for the purpose of the cache space management.
 .SH OPTIONS
+.TP
+.BR -A ", " --async
+For a read-only attach, return without waiting for the file data to be
+copied into the cache.  The data is copied by a background thread, and
+reads go to Lustre until the copy is finished.  Use
+.B lfs pcc state
+to see if the file is still being attached.  If the background copy fails,
+the file is left unattached.
 .TP
 .BR -i ", " --id
 The ARCHIVE
@@ -53,6 +61,15 @@ to cache device. Reads from the Lustre file will direct to the PCC-RO copy:
 .EX
 .RS
 .B $ lfs pcc attach -i 1 /mnt/lustre/file
+.RE
+.EE
+.PP
+Read-only attach an existing file into PCC with archive ID 2 and copy the data
+in the background.  Reads go to Lustre until the copy is finished,
+and to the PCC-RO copy after that:
+.EX
+.RS
+.B $ lfs pcc attach -r -i 2 -A /mnt/lustre/file
 .RE
 .EE
 .PP
