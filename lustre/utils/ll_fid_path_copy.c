@@ -5,6 +5,7 @@
  * This is the usermode helper that the kernel runs to copy a file into
  * PCC with direct I/O and multiple threads during attach, since DIO cannot
  * be done from kernel buffers.  The destination file must already exist.
+ * With DIO, an encrypted file is copied as ciphertext, as PCC keeps it.
  */
 
 #include <errno.h>
@@ -24,6 +25,7 @@
 #include <sys/types.h>
 #include <libcfs/util/string.h>
 #include <lustre/lustreapi.h>
+#include "lustreapi_internal.h"
 
 #define IOSIZE_ALIGN	(1UL << 20)	/* 1 MiB */
 #define IOSIZE_MAX	(1UL << 30)	/* 1 GiB */
@@ -222,7 +224,12 @@ static int fid_path_copy(const char *lustre_path, const struct lu_fid *fid,
 	int src_fd;
 	int rc = 0;
 
-	src_fd = llapi_open_by_fid(lustre_path, fid, O_RDONLY | open_flags);
+	/*
+	 * DIO with O_CIPHERTEXT reads the ciphertext of an encrypted file
+	 * whether the key is loaded or not.
+	 */
+	src_fd = llapi_open_by_fid(lustre_path, fid, O_RDONLY | open_flags |
+				   (open_flags & O_DIRECT ? O_CIPHERTEXT : 0));
 	if (src_fd < 0) {
 		rc = src_fd;
 		errlog("cannot open '%s' FID "DFID": %s\n", lustre_path,
@@ -294,7 +301,10 @@ static int fid_path_copy(const char *lustre_path, const struct lu_fid *fid,
 	}
 	free(chunks);
 
-	if (!rc && copied != st.st_size) {
+	/* a ciphertext read reaches the end of the last encryption unit */
+	if (!rc && copied != st.st_size &&
+	    copied != ((st.st_size + LUSTRE_ENCRYPTION_UNIT_SIZE - 1) &
+		       LUSTRE_ENCRYPTION_MASK)) {
 		errlog("incomplete copy of "DFID": %jd of %jd bytes\n",
 		       PFID(fid), (intmax_t)copied, (intmax_t)st.st_size);
 		rc = -EIO;

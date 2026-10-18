@@ -4129,13 +4129,30 @@ static ssize_t pcc_copy_data_dio(struct inode *inode, struct file *dst,
 	       ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
 	       pdc->pdc_pcc_pathname, pdc->pdc_iosize, pdc->pdc_threads);
 
-	/* the helper truncated the PCC file to the size it copied */
+	/*
+	 * The helper truncated the PCC file to the size it copied.  The
+	 * ciphertext of an encrypted file reaches the end of its last
+	 * encryption unit, as with the kernel copy.
+	 */
 	rc = i_size_read(file_inode(dst));
-	if (rc != size) {
+	if (rc != size &&
+	    !(IS_ENCRYPTED(inode) &&
+	      rc == round_up(size, LUSTRE_ENCRYPTION_UNIT_SIZE))) {
 		CWARN("%s: DIO copy of "DFID" to PCC file %s has %zd of %lld bytes, use buffered copy\n",
 		      ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
 		      pdc->pdc_pcc_pathname, rc, size);
-		rc = -EIO;
+		GOTO(out_put, rc = -EIO);
+	}
+
+	/*
+	 * pcc_file_read_iter() decrypts the PCC page cache pages in place,
+	 * so they must be clean, as the kernel copy ensures with O_SYNC.
+	 */
+	if (IS_ENCRYPTED(inode)) {
+		int rc2 = vfs_fsync(dst, 0);
+
+		if (rc2 < 0)
+			rc = rc2;
 	}
 out_put:
 	pcc_dio_copy_put(pdc);
@@ -4166,12 +4183,8 @@ static ssize_t pcc_copy_data(struct file *src, struct file *dst,
 
 	CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_PCC_COPYDATA_PAUSE, cfs_fail_val);
 
-	/*
-	 * Use DIO for files of at least pccs_dio_attach_threshold bytes.
-	 * Encrypted files are copied in the kernel so that the PCC copy
-	 * keeps the ciphertext, see S_PCCCOPY.
-	 */
-	if (!dataset->pccd_lu_pathname || IS_ENCRYPTED(inode) ||
+	/* Use DIO for files of at least pccs_dio_attach_threshold bytes. */
+	if (!dataset->pccd_lu_pathname ||
 	    !READ_ONCE(super->pccs_dio_attach_iosize) || size == 0 ||
 	    size < READ_ONCE(super->pccs_dio_attach_threshold))
 		return pcc_copy_data_buffered(src, dst);

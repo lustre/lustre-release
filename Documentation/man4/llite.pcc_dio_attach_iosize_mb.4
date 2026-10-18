@@ -1,4 +1,4 @@
-.TH LLITE.PCC_DIO_ATTACH_IOSIZE_MB 4 2026-10-28 "Lustre" "Lustre Kernel Interfaces"
+.TH LLITE.PCC_DIO_ATTACH_IOSIZE_MB 4 2026-11-20 "Lustre" "Lustre Kernel Interfaces"
 .SH NAME
 llite.pcc_dio_attach_iosize_mb \- I/O size of the PCC attach DIO copy
 .SH SYNOPSIS
@@ -49,7 +49,7 @@ in size.  Larger I/O is faster but uses more memory for each copy thread.
 Setting it to
 .B 0
 disables the DIO copy, and all files are copied by the kernel with
-buffered I/O.  The DIO copy is not used for encrypted files, or if the
+buffered I/O.  The DIO copy is not used if the
 PCC backend was not added with
 .BR lctl-pcc (8),
 which gives the client the mountpoint for the helper.

@@ -1,4 +1,4 @@
-.TH LL_FID_PATH_COPY 8 2026-10-28 Lustre "Lustre Configuration Utilities"
+.TH LL_FID_PATH_COPY 8 2026-11-20 Lustre "Lustre Configuration Utilities"
 .SH NAME
 ll_fid_path_copy \- copy a Lustre file given by FID to a local file
 .SH SYNOPSIS
@@ -53,6 +53,10 @@ since the helper run by the client has no standard error.
 .TP
 .BR -d ", " --direct-io
 Use direct I/O to read the source and write the destination.
+An encrypted file is copied as its ciphertext, as PCC keeps it,
+whether the encryption key is loaded or not.
+The copy can then be up to one encryption unit (4096 bytes) larger than
+the source file, since it ends with the whole last encryption unit.
 .TP
 .BR -F ", " --src-fid " \fIFID"
 FID of the source file.

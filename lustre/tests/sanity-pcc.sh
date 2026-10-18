@@ -4414,6 +4414,80 @@ test_50c() {
 }
 run_test 50c "Parallel PCC attach with DIO copy"
 
+test_50d() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local tmpfile=$TMP/$tfile.src
+	local file=$DIR/$tdir/$tfile
+	local param=llite.*.pcc_dio_attach
+	local lpcc_path
+	local size
+	local old
+	local log
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+	# the kernel runs the helper from this path only
+	do_facet $SINGLEAGT test -x /usr/sbin/ll_fid_path_copy ||
+		skip_env "/usr/sbin/ll_fid_path_copy not installed"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	stack_trap cleanup_for_enc_tests EXIT
+	setup_for_enc_tests
+	do_facet $SINGLEAGT mkdir $hsm_root || error "mkdir $hsm_root failed"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	do_facet $SINGLEAGT $LCTL get_param -n debug | grep -qw cache ||
+		stack_trap "do_facet $SINGLEAGT $LCTL set_param debug=-cache"
+
+	old=$(do_facet $SINGLEAGT $LCTL get_param -n ${param}_threshold |
+	      head -n 1)
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param ${param}_threshold=$old"
+	do_facet $SINGLEAGT $LCTL set_param ${param}_threshold=1M
+
+	for size in 2102152 4194304; do
+		echo "DIO attach $size byte encrypted file"
+		do_facet $SINGLEAGT "head -c $size /dev/urandom > $tmpfile"
+		do_facet $SINGLEAGT cp $tmpfile $file
+		do_facet $SINGLEAGT $LCTL clear
+		do_facet $SINGLEAGT $LCTL set_param debug=+cache
+		do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+			$file || error "attach $file failed"
+		check_lpcc_state $file "readonly"
+		log=$(do_facet $SINGLEAGT $LCTL dk)
+		grep "DIO copied" <<< "$log" ||
+			error "$file not copied with DIO"
+		# the DIO copy is logged before its size is checked
+		! grep "use buffered copy" <<< "$log" ||
+			error "$file DIO copy fell back to a buffered copy"
+
+		lpcc_path=$(lpcc_fid2path $hsm_root $file \
+			    $(do_facet $SINGLEAGT $LFS path2fid $file |
+			      tr -d '[]'))
+		# the PCC copy holds the ciphertext of whole encryption units
+		do_facet $SINGLEAGT cmp -s $tmpfile $lpcc_path &&
+			error "PCC copy $lpcc_path is not encrypted"
+		size=$(( (size + 4095) / 4096 * 4096 ))
+		(( $(do_facet $SINGLEAGT stat -c %s $lpcc_path) == size )) ||
+			error "PCC copy $lpcc_path size is not $size"
+		cancel_lru_locks osc
+		do_facet $SINGLEAGT "echo 3 > /proc/sys/vm/drop_caches"
+		do_facet $SINGLEAGT cmp $tmpfile $file ||
+			error "$file differs when read from PCC"
+		do_facet $SINGLEAGT $LFS pcc detach $file ||
+			error "detach $file failed"
+		do_facet $SINGLEAGT cmp $tmpfile $file ||
+			error "$file differs after detach"
+	done
+	do_facet $SINGLEAGT rm -f $tmpfile
+}
+run_test 50d "PCC-RO DIO attach of encrypted file keeps the ciphertext"
+
 test_96() {
 	local loopfile="$TMP/$tfile"
 	local mntpt="/mnt/pcc.$tdir"
