@@ -2508,13 +2508,14 @@ static int ll_io_zero_page(struct inode *inode, pgoff_t index, pgoff_t offset,
 	else
 		holdinglock = true;
 
-	/* grab page */
+	/* grab page, waiting for it if locked by another thread */
 again:
-	folio = get_folio_nowait(inode->i_mapping, index,
-				 FGP_LOCK | FGP_CREAT | FGP_NOFS | FGP_NOWAIT,
-				 mapping_gfp_mask(inode->i_mapping));
+	folio = get_folio_create(inode->i_mapping, index,
+				 FGP_LOCK | FGP_CREAT | FGP_NOFS,
+				 mapping_gfp_mask(inode->i_mapping) &
+				 ~__GFP_FS);
 	if (IS_ERR_OR_NULL(folio))
-		GOTO(rellock, rc = -EOPNOTSUPP);
+		GOTO(rellock, rc = -ENOMEM);
 
 	/* the lock covers one page, so do not read a large folio */
 	if (folio_nr_pages(folio) > 1 && !folio_test_uptodate(folio) &&
