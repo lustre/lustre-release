@@ -55,10 +55,14 @@ command_t pcc_cmdlist[] = {
 		"\tparam:   Setting parameters for PCC backend.\n" },
 	{ .pc_name = "del", .pc_func = jt_pcc_del,
 	  .pc_help = "Delete the specified PCC backend on a client.\n"
-		"usage: lctl pcc del <mntpath> <pccpath>\n" },
+		"usage: lctl pcc del [--keep-data|-k] [--verbose|-v] [--wait|-w] <mntpath> <pccpath>\n"
+		"\t-k: keep the PCC copies in the cache\n"
+		"\t-w: wait for in-progress attaches to finish\n" },
 	{ .pc_name = "clear", .pc_func = jt_pcc_clear,
 	  .pc_help = "Remove all PCC backend on a client.\n"
-		"usage: lctl pcc clear <mntpath>\n" },
+		"usage: lctl pcc clear [--keep-data|-k] [--verbose|-v] [--wait|-w] <mntpath>\n"
+		"\t-k: keep the PCC copies in the cache\n"
+		"\t-w: wait for in-progress attaches to finish\n" },
 	{ .pc_name = "list", .pc_func = jt_pcc_list,
 	  .pc_help = "List all PCC backends on a client.\n"
 		"usage: lctl pcc list <mntpath>\n" },

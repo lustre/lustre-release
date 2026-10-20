@@ -115,6 +115,7 @@ int pcc_super_init(struct pcc_super *super)
 	/* Never override disk quota limits or use reserved space */
 	cap_lower(cred->cap_effective, CAP_SYS_RESOURCE);
 	init_rwsem(&super->pccs_rw_sem);
+	init_waitqueue_head(&super->pccs_attach_waitq);
 	INIT_LIST_HEAD(&super->pccs_datasets);
 	super->pccs_generation = 1;
 	super->pccs_async_threshold = PCC_DEFAULT_ASYNC_THRESHOLD;
@@ -1144,6 +1145,8 @@ pcc_dataset_add(struct pcc_super *super, struct pcc_cmd *cmd)
 	dataset->pccd_flags = cmd->u.pccc_add.pccc_flags;
 	dataset->pccd_hsmtool_type = cmd->u.pccc_add.pccc_hsmtool_type;
 	kref_init(&dataset->pccd_refcount);
+	atomic_set(&dataset->pccd_attach_count, 0);
+	init_waitqueue_head(&dataset->pccd_attach_waitq);
 
 	rc = pcc_dataset_rule_init(&dataset->pccd_rule, cmd);
 	if (rc) {
@@ -1174,8 +1177,10 @@ pcc_dataset_add(struct pcc_super *super, struct pcc_cmd *cmd)
 	return rc;
 }
 
+/* Get a dataset to attach a file, see pcc_dataset_attach_put() */
 static struct pcc_dataset *
-pcc_dataset_get(struct pcc_super *super, enum lu_pcc_type type, __u32 id)
+pcc_dataset_attach_get(struct pcc_super *super, enum lu_pcc_type type,
+		       __u32 id)
 {
 	struct pcc_dataset *dataset;
 	struct pcc_dataset *selected = NULL;
@@ -1196,6 +1201,7 @@ pcc_dataset_get(struct pcc_super *super, enum lu_pcc_type type, __u32 id)
 		     !(dataset->pccd_flags & PCC_DATASET_PCCRO)))
 			continue;
 		kref_get(&dataset->pccd_refcount);
+		atomic_inc(&dataset->pccd_attach_count);
 		selected = dataset;
 		break;
 	}
@@ -1223,25 +1229,48 @@ pcc_dataset_put(struct pcc_dataset *dataset)
 	kref_put(&dataset->pccd_refcount, pcc_dataset_free);
 }
 
-static int
-pcc_dataset_del(struct pcc_super *super, char *pathname)
+static void pcc_dataset_attach_put(struct pcc_dataset *dataset)
 {
-	struct list_head *l, *tmp;
+	if (atomic_dec_and_test(&dataset->pccd_attach_count))
+		wake_up_all(&dataset->pccd_attach_waitq);
+	pcc_dataset_put(dataset);
+}
+
+/*
+ * Wait for the attaches using a dataset that was removed from the list,
+ * so that the PCC backend is no longer busy and can be unmounted.  The
+ * PCC copies remain in use until they are detached.
+ */
+static int pcc_dataset_attach_wait(struct pcc_dataset *dataset)
+{
+	return l_wait_event_abortable(dataset->pccd_attach_waitq,
+			atomic_read(&dataset->pccd_attach_count) == 0);
+}
+
+static int
+pcc_dataset_del(struct pcc_super *super, char *pathname, bool wait)
+{
 	struct pcc_dataset *dataset;
-	int rc = -ENOENT;
+	bool found = false;
+	int rc = 0;
 
 	down_write(&super->pccs_rw_sem);
-	list_for_each_safe(l, tmp, &super->pccs_datasets) {
-		dataset = list_entry(l, struct pcc_dataset, pccd_linkage);
+	list_for_each_entry(dataset, &super->pccs_datasets, pccd_linkage) {
 		if (strcmp(dataset->pccd_pathname, pathname) == 0) {
 			list_del_init(&dataset->pccd_linkage);
-			pcc_dataset_put(dataset);
 			super->pccs_generation++;
-			rc = 0;
+			found = true;
 			break;
 		}
 	}
 	up_write(&super->pccs_rw_sem);
+	if (!found)
+		return -ENOENT;
+
+	if (wait)
+		rc = pcc_dataset_attach_wait(dataset);
+	pcc_dataset_put(dataset);
+
 	return rc;
 }
 
@@ -1278,24 +1307,41 @@ pcc_super_dump(struct pcc_super *super, struct seq_file *m)
 	return 0;
 }
 
-static void pcc_remove_datasets(struct pcc_super *super)
+static int pcc_remove_datasets(struct pcc_super *super, bool wait)
 {
 	struct pcc_dataset *dataset, *tmp;
+	LIST_HEAD(removed);
+	int rc = 0;
 
 	down_write(&super->pccs_rw_sem);
-	list_for_each_entry_safe(dataset, tmp,
-				 &super->pccs_datasets, pccd_linkage) {
-		list_del(&dataset->pccd_linkage);
-		pcc_dataset_put(dataset);
-	}
+	list_splice_init(&super->pccs_datasets, &removed);
 	super->pccs_generation++;
 	up_write(&super->pccs_rw_sem);
+
+	list_for_each_entry_safe(dataset, tmp, &removed, pccd_linkage) {
+		list_del_init(&dataset->pccd_linkage);
+		/* stop waiting if interrupted, but remove all datasets */
+		if (wait && !rc)
+			rc = pcc_dataset_attach_wait(dataset);
+		pcc_dataset_put(dataset);
+	}
+
+	return rc;
 }
 
 void pcc_super_fini(struct pcc_super *super)
 {
-	pcc_remove_datasets(super);
+	pcc_remove_datasets(super, true);
 	put_cred(super->pccs_cred);
+}
+
+/*
+ * Older kernels ignore the "wait" after "clear" and "del PCCPATH", so
+ * they remove the PCC backend without waiting.
+ */
+static bool pcc_cmd_wait(char *val)
+{
+	return val && strcmp(strim(val), PCC_CMDNAME_WAIT) == 0;
 }
 
 static struct pcc_cmd *
@@ -1310,10 +1356,12 @@ pcc_cmd_parse(char *buffer, unsigned long count)
 	if (cmd == NULL)
 		GOTO(out, rc = -ENOMEM);
 
-	/* clear all setting */
+	/* clear all setting, "clear [wait]" */
 	if (strncmp(buffer, PCC_CMDNAME_CLEAR,
 		    strlen(PCC_CMDNAME_CLEAR)) == 0) {
 		cmd->pccc_cmd = PCC_CLEAR_ALL;
+		cmd->u.pccc_del.pccc_wait =
+			pcc_cmd_wait(buffer + strlen(PCC_CMDNAME_CLEAR));
 		GOTO(out, rc = 0);
 	}
 
@@ -1341,6 +1389,10 @@ pcc_cmd_parse(char *buffer, unsigned long count)
 			GOTO(out_free_cmd, rc = -EINVAL);
 		cmd->pccc_pathname = token;
 	}
+
+	/* "del PCCPATH [wait]" */
+	if (cmd->pccc_cmd == PCC_DEL_DATASET)
+		cmd->u.pccc_del.pccc_wait = pcc_cmd_wait(val);
 
 	if (cmd->pccc_cmd == PCC_ADD_DATASET) {
 		/* List of ID */
@@ -1395,10 +1447,11 @@ int pcc_cmd_handle(char *buffer, unsigned long count,
 		rc = pcc_dataset_add(super, cmd);
 		break;
 	case PCC_DEL_DATASET:
-		rc = pcc_dataset_del(super, cmd->pccc_pathname);
+		rc = pcc_dataset_del(super, cmd->pccc_pathname,
+				     cmd->u.pccc_del.pccc_wait);
 		break;
 	case PCC_CLEAR_ALL:
-		pcc_remove_datasets(super);
+		rc = pcc_remove_datasets(super, cmd->u.pccc_del.pccc_wait);
 		break;
 	default:
 		rc = -EINVAL;
@@ -1939,6 +1992,8 @@ static inline void pcc_readonly_attach_fini(struct inode *inode)
 	pcc_inode_lock(inode);
 	ll_i2info(inode)->lli_pcc_state &= ~PCC_STATE_FL_ATTACHING;
 	pcc_inode_unlock(inode);
+	/* wake "lfs pcc detach --wait", see pcc_ioctl_detach() */
+	wake_up_all(&ll_i2pccs(inode)->pccs_attach_waitq);
 }
 
 static int pcc_readonly_attach(struct file *file, struct inode *inode,
@@ -4465,8 +4520,8 @@ int pcc_readwrite_attach(struct file *file, struct inode *inode,
 	if (rc)
 		RETURN(rc);
 
-	dataset = pcc_dataset_get(&ll_i2sbi(inode)->ll_pcc_super,
-				  LU_PCC_READWRITE, archive_id);
+	dataset = pcc_dataset_attach_get(&ll_i2sbi(inode)->ll_pcc_super,
+					 LU_PCC_READWRITE, archive_id);
 	if (dataset == NULL)
 		RETURN(-ENOENT);
 
@@ -4502,7 +4557,7 @@ out_unlock:
 				   inode->i_size);
 	}
 out_dataset_put:
-	pcc_dataset_put(dataset);
+	pcc_dataset_attach_put(dataset);
 	RETURN(rc);
 }
 
@@ -4563,6 +4618,8 @@ out_put:
 out_unlock:
 	lli->lli_pcc_state &= ~PCC_STATE_FL_ATTACHING;
 	pcc_inode_unlock(inode);
+	/* wake "lfs pcc detach --wait", see pcc_ioctl_detach() */
+	wake_up_all(&ll_i2pccs(inode)->pccs_attach_waitq);
 	revert_creds(old_cred);
 	RETURN(rc);
 }
@@ -4681,8 +4738,8 @@ static int pcc_readonly_attach(struct file *file,
 	if (rc)
 		RETURN(rc);
 
-	dataset = pcc_dataset_get(&ll_s2sbi(inode->i_sb)->ll_pcc_super,
-				  LU_PCC_READONLY, roid);
+	dataset = pcc_dataset_attach_get(&ll_s2sbi(inode->i_sb)->ll_pcc_super,
+					 LU_PCC_READONLY, roid);
 	if (dataset == NULL)
 		RETURN(-ENOENT);
 
@@ -4752,7 +4809,7 @@ out_put_unlock:
 	revert_creds(old_cred);
 	pcc_inode_unlock(inode);
 out_dataset_put:
-	pcc_dataset_put(dataset);
+	pcc_dataset_attach_put(dataset);
 
 	RETURN(rc);
 }
@@ -4816,11 +4873,11 @@ int pcc_ioctl_attach(struct file *file, struct inode *inode,
 			if (!test_bit(LL_SBI_LAYOUT_LOCK,
 				      ll_i2sbi(inode)->ll_flags))
 				RETURN(-EOPNOTSUPP);
-			dataset = pcc_dataset_get(super, LU_PCC_READONLY,
-						  attach->pcca_id);
+			dataset = pcc_dataset_attach_get(super, LU_PCC_READONLY,
+							 attach->pcca_id);
 			if (!dataset)
 				RETURN(-ENOENT);
-			pcc_dataset_put(dataset);
+			pcc_dataset_attach_put(dataset);
 
 			rc = pcc_readonly_attach_async(file, inode,
 						       attach->pcca_id);
@@ -4886,6 +4943,7 @@ static int pcc_hsm_remove(struct inode *inode)
 
 int pcc_ioctl_detach(struct inode *inode, __u32 *flags)
 {
+	struct pcc_super *super = ll_i2pccs(inode);
 	struct ll_inode_info *lli = ll_i2info(inode);
 	struct pcc_inode *pcci;
 	const struct cred *old_cred;
@@ -4894,9 +4952,19 @@ int pcc_ioctl_detach(struct inode *inode, __u32 *flags)
 
 	ENTRY;
 
+repeat:
 	pcc_inode_lock(inode);
 	pcci = ll_i2pcci(inode);
 	if (lli->lli_pcc_state & PCC_STATE_FL_ATTACHING) {
+		if (*flags & PCC_DETACH_FL_ATTACHING_WAIT) {
+			pcc_inode_unlock(inode);
+			rc = wait_event_killable(super->pccs_attach_waitq,
+					!(READ_ONCE(lli->lli_pcc_state) &
+					  PCC_STATE_FL_ATTACHING));
+			if (rc)
+				RETURN(rc);
+			goto repeat;
+		}
 		*flags |= PCC_DETACH_FL_ATTACHING;
 		GOTO(out_unlock, rc = 0);
 	}

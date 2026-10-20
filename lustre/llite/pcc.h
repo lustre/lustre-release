@@ -135,6 +135,8 @@ struct pcc_dataset {
 	struct list_head	pccd_linkage;  /* Linked to pccs_datasets */
 	struct kref		pccd_refcount; /* Reference count */
 	enum hsmtool_type	pccd_hsmtool_type; /* HSM copytool type */
+	atomic_t		pccd_attach_count; /* attaches in progress */
+	wait_queue_head_t	pccd_attach_waitq; /* wait for attaches */
 };
 
 #define PCC_DEFAULT_ASYNC_THRESHOLD	(256 << 20)
@@ -192,6 +194,8 @@ struct pcc_super {
 	umode_t			 pccs_mode;
 	atomic_t		 pccs_attach_thread;
 	unsigned int		 pccs_attach_thread_max;
+	/* Wait for PCC_STATE_FL_ATTACHING to be cleared on an inode */
+	wait_queue_head_t	 pccs_attach_waitq;
 };
 
 struct pcc_inode {
@@ -284,7 +288,8 @@ struct pcc_cmd {
 			enum hsmtool_type	 pccc_hsmtool_type;
 		} pccc_add;
 		struct pcc_cmd_del {
-			__u32			 pccc_pad;
+			/* wait for in-progress attaches to finish */
+			bool			 pccc_wait;
 		} pccc_del;
 	} u;
 };

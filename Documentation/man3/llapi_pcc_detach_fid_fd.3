@@ -1,4 +1,4 @@
-.TH LLAPI_PCC_DETACH_FID_FD 3 2024-08-28 "Lustre User API" "Lustre Library Functions"
+.TH LLAPI_PCC_DETACH_FID_FD 3 2026-10-19 "Lustre User API" "Lustre Library Functions"
 .SH NAME
 llapi_pcc_detach_fid_fd, llapi_pcc_detach_fid, llapi_pcc_detach_fid_str, llapi_pcc_detach_file \- detach the given file from PCC
 .SH SYNOPSIS
@@ -44,6 +44,8 @@ data structure, which contains the following values:
 	PCC_DETACH_FL_KNOWN_READWRITE	= 0x02,
 	PCC_DETACH_FL_KNOWN_READONLY	= 0x04,
 	PCC_DETACH_FL_CACHE_REMOVED	= 0x08,
+	PCC_DETACH_FL_ATTACHING		= 0x10,
+	PCC_DETACH_FL_ATTACHING_WAIT	= 0x20,
 .fi
 .TP
 PCC_DETACH_FL_NONE
@@ -61,6 +63,12 @@ means that it is known that the file was once cached as PCC-RO.
 PCC_DETACH_FL_CACHE_REMOVED
 indicates that PCC cached copy is removed. It is used to tell the user space
 caller that the file is detached and the corresponding PCC copy is removed.
+.TP
+PCC_DETACH_FL_ATTACHING
+indicates that the file is being attached, so it was not detached.
+.TP
+PCC_DETACH_FL_ATTACHING_WAIT
+waits for an in-progress attach of the file to finish, then detaches it.
 .SH RETURN VALUES
 .BR llapi_pcc_detach_fid_fd() ,
 .BR llapi_pcc_detach_fid() ,

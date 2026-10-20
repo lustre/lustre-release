@@ -7471,6 +7471,7 @@ int jt_pcc_del(int argc, char **argv)
 	static struct option long_opts[] = {
 	{ .val = 'k',	.name = "keep-data",	.has_arg = no_argument },
 	{ .val = 'v',	.name = "verbose",	.has_arg = no_argument },
+	{ .val = 'w',	.name = "wait",		.has_arg = no_argument },
 	{ .name = NULL } };
 	char fsname[PATH_MAX];
 	const char *mntpath;
@@ -7480,13 +7481,16 @@ int jt_pcc_del(int argc, char **argv)
 	int rc;
 	int c;
 
-	while ((c = getopt_long(argc, argv, "kv", long_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "kvw", long_opts, NULL)) != -1) {
 		switch (c) {
 		case 'k':
-			flags = PCC_CLEANUP_FL_KEEP_DATA;
+			flags |= PCC_CLEANUP_FL_KEEP_DATA;
 			break;
 		case 'v':
 			verbose++;
+			break;
+		case 'w':
+			flags |= PCC_CLEANUP_FL_WAIT;
 			break;
 		case '?':
 			return CMD_HELP;
@@ -7528,6 +7532,7 @@ int jt_pcc_clear(int argc, char **argv)
 	static struct option long_opts[] = {
 	{ .val = 'k',	.name = "keep-data",	.has_arg = no_argument },
 	{ .val = 'v',	.name = "verbose",	.has_arg = no_argument },
+	{ .val = 'w',	.name = "wait",		.has_arg = no_argument },
 	{ .name = NULL } };
 	char fsname[PATH_MAX];
 	const char *mntpath;
@@ -7536,13 +7541,16 @@ int jt_pcc_clear(int argc, char **argv)
 	int rc;
 	int c;
 
-	while ((c = getopt_long(argc, argv, "kv", long_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "kvw", long_opts, NULL)) != -1) {
 		switch (c) {
 		case 'k':
-			flags = PCC_CLEANUP_FL_KEEP_DATA;
+			flags |= PCC_CLEANUP_FL_KEEP_DATA;
 			break;
 		case 'v':
 			verbose++;
+			break;
+		case 'w':
+			flags |= PCC_CLEANUP_FL_WAIT;
 			break;
 		case '?':
 			return CMD_HELP;

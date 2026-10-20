@@ -1,12 +1,14 @@
-.TH LFS-PCC-DETACH 1 2026-03-19 "Lustre" "Lustre User Utilities"
+.TH LFS-PCC-DETACH 1 2026-10-19 "Lustre" "Lustre User Utilities"
 .SH NAME
 lfs-pcc-detach, lfs-pcc-detach_fid \- Detach given files from PCC
 .SH SYNOPSIS
 .SY "lfs pcc detach"
 .RB [ --keep | -k ]
+.RB [ --wait | -w ]
 .IR FILE \ [...]
 .SY "lfs pcc detach_fid"
 .RB [ --keep | -k ]
+.RB [ --wait | -w ]
 .RB { --mnt | -m
 .IR MNTPATH }
 .IR FID \ [...]
@@ -31,6 +33,10 @@ automatically at next open if the cached copy of the file is still valid.
 Specify the Lustre client mountpoint for the file
 .I FID
 to be detached.
+.TP
+.BR -w ", " --wait
+If the file is being attached, wait for the attach to finish and then
+detach it.  Otherwise a file that is being attached is not detached.
 .SH EXAMPLES
 Detach the file permanently from PCC. The cached file on PCC will be removed
 after detach. IO to the file will come to Lustre OSTs after this command:

@@ -209,7 +209,8 @@ cleanup_pcc_mapping() {
 	local facet=${1:-$SINGLEAGT}
 
 	echo "Cleanup PCC backend on $MOUNT"
-	do_facet $facet $LCTL pcc clear $MOUNT
+	# wait for attaches so that the PCC backend can be unmounted
+	do_facet $facet $LCTL pcc clear --wait $MOUNT
 }
 
 setup_pcc_mapping() {

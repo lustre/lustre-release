@@ -24,6 +24,7 @@ struct hsm_scan_control {
 	hsm_scan_func_t		 hsc_func;
 	int			 hsc_errnum;
 	int			 hsc_mntfd;
+	__u32			 hsc_flags;	/* extra lu_pcc_detach_flags */
 };
 
 int hsm_scan_process(struct hsm_scan_control *hsc);

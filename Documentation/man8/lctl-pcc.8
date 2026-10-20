@@ -1,4 +1,4 @@
-.TH LCTL-PCC 8 2026-10-16 Lustre "Lustre Configuration Utilities"
+.TH LCTL-PCC 8 2026-11-20 Lustre "Lustre Configuration Utilities"
 .SH NAME
 lctl-pcc \- commands used to interact with PCC features
 .SH SYNOPSIS
@@ -8,10 +8,15 @@ lctl-pcc \- commands used to interact with PCC features
 .RB [ --param | -p
 .IR PARAM ]
 .SY "lctl pcc del"
-.RB [ --keep | -k ]
+.RB [ --keep-data | -k ]
+.RB [ --verbose | -v ]
+.RB [ --wait | -w ]
 .I MNTPATH
 .I PCCPATH
-.SY "lctl pcc clear" [ --keep | -k ]
+.SY "lctl pcc clear"
+.RB [ --keep-data | -k ]
+.RB [ --verbose | -v ]
+.RB [ --wait | -w ]
 .I MNTPATH
 .SY "lctl pcc list"
 .I MNTPATH
@@ -60,13 +65,13 @@ to the client as "mntpath", which is needed to copy large files with
 .BR ll_fid_path_copy (8)
 during attach.
 .TP
-.BR "lctl pcc del " [ --keep | -k ] \ \fIMNTPATH\ PCCPATH
+.BR "lctl pcc del " "[\fIOPTIONS\fR] " \fIMNTPATH\ PCCPATH
 Delete a PCC backend specified by path
 .IR pccpath
 on a Lustre client referenced by the mount point of
 .IR mntpath .
 .TP
-.BR "lctl pcc clear " [ --keep | -k ] \ \fIMNTPATH
+.BR "lctl pcc clear " "[\fIOPTIONS\fR] " \fIMNTPATH
 Remove all PCC backend on a Lustre client referenced by the mount point of
 .IR mntpath .
 .TP
@@ -78,15 +83,25 @@ List all PCC backends on a Lustre client referenced by the mount point of
 .BR -p ", " --param
 Specifies the configuration parameters for a PCC backend.
 .TP
-.BR -k ", " --keep
+.BR -k ", " --keep-data
 By default, when remove a PCC backend from a client,
 the action is to scan the PCC backend fs,
 and then uncache (detach and remove) all scanned PCC copies from PCC by FIDs.
-With the option "--keep|-k", the "lctl pcc del|clear" command
+With the option "--keep-data|-k", the "lctl pcc del|clear" command
 just removes the PCC backend from the Lustre client,
 and retains the data on the cache. In this way,
 the PCC-RW backend falls back as a traditional HSM storage solution
 since the copytool is still running at this client.
+.TP
+.BR -v ", " --verbose
+Print the PCC copies as they are detached and removed.
+.TP
+.BR -w ", " --wait
+Wait for the files being attached to the PCC backend to finish copying
+before removing the backend, and before detaching each of them.
+Without this option, files that are being attached are skipped, and
+the PCC backend filesystem may still be in use, and fail to unmount,
+until their attach finishes.
 .SH AVAILABILITY
 .B lctl pcc
 is part of the
