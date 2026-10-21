@@ -669,20 +669,20 @@ out:
 EXPORT_SYMBOL(osc_ldlm_glimpse_ast);
 
 static bool weigh_cb(const struct lu_env *env, struct cl_io *io,
+		     loff_t start, loff_t end,
 		     void **pvec, int count, void *cbdata)
 {
 	int i;
 
 	for (i = 0; i < count; i++) {
 		struct osc_page *ops = pvec[i];
-		struct cl_page *page = ops->ops_cl.cpl_page;
+		struct cl_page *cl_page = ops->ops_cl.cpl_page;
+		struct folio *folio = cl_page->cp_folio;
 
-		if (folio_test_locked(page->cp_folio) ||
-		    folio_test_dirty(page->cp_folio) ||
-		    folio_test_writeback(page->cp_folio))
+		if (folio_test_locked(folio) ||
+		    folio_test_dirty(folio) ||
+		    folio_test_writeback(folio))
 			return false;
-
-		*(pgoff_t *)cbdata = osc_index(ops) + 1;
 	}
 	return true;
 }
@@ -693,7 +693,6 @@ static unsigned long osc_lock_weight(const struct lu_env *env,
 {
 	struct cl_io *io = osc_env_new_io(env);
 	struct cl_object *obj = cl_object_top(&oscobj->oo_cl);
-	pgoff_t page_index;
 	int result;
 
 	ENTRY;
@@ -704,11 +703,7 @@ static unsigned long osc_lock_weight(const struct lu_env *env,
 	if (result != 0)
 		RETURN(1);
 
-	page_index = start >> PAGE_SHIFT;
-
-	if (!osc_page_gang_lookup(env, io, oscobj,
-				  page_index, end >> PAGE_SHIFT,
-				  weigh_cb, (void *)&page_index))
+	if (!osc_page_gang_lookup(env, io, oscobj, start, end, weigh_cb, NULL))
 		result = 1;
 	cl_io_fini(env, io);
 

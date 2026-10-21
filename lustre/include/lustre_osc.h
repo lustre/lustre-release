@@ -49,13 +49,12 @@ enum oap_async_flags {
 /* add explicit padding to keep fields aligned despite "packed",
  * which is needed to pack with following field in osc_page
  */
-#define OAP_PAD_BITS (16 - OBD_BRW_WRITE - OAP_ASYNC_BITS)
+#define OAP_PAD_BITS (32 - OBD_BRW_WRITE - OAP_ASYNC_BITS)
 struct osc_async_page {
-	unsigned short		oap_page_off /* :PAGE_SHIFT */;
+	unsigned int		oap_page_off;
 	unsigned int		oap_cmd:OBD_BRW_WRITE;
 	enum oap_async_flags	oap_async_flags:OAP_ASYNC_BITS;
 	unsigned int		oap_padding1:OAP_PAD_BITS;	/* unused */
-	unsigned int		oap_padding2;			/* unused */
 
 	struct list_head	oap_pending_item;
 	struct list_head	oap_rpc_item;
@@ -64,16 +63,13 @@ struct osc_async_page {
 
 	struct osc_object	*oap_obj;
 
-	struct brw_page		oap_brw_page;
+	struct brw_ext		oap_brw;
 } __attribute__((packed));
 
-#define oap_count	oap_brw_page.bp_count
-#define oap_brw_flags	oap_brw_page.bp_flag
-
-static inline struct osc_async_page *brw_page2oap(struct brw_page *pga)
+static inline struct osc_async_page *brw_ext2oap(struct brw_ext *pga)
 {
 	BUILD_BUG_ON(OAP_ASYNC_MAX - 1 >= (1 << OAP_ASYNC_BITS));
-	return container_of(pga, struct osc_async_page, oap_brw_page);
+	return container_of(pga, struct osc_async_page, oap_brw);
 }
 
 struct osc_device {
@@ -106,7 +102,9 @@ struct osc_io {
 	/** true if this io has CAP_SYS_RESOURCE */
 			   oi_cap_sys_resource:1,
 	/** true if this io issued by readahead */
-			   oi_is_readahead:1;
+			   oi_is_readahead:1,
+	/** true if cached folios were zeroed for a punch */
+			   oi_punched:1;
 	/** how many LRU pages are reserved for this IO */
 	unsigned long	   oi_lru_reserved;
 
@@ -461,26 +459,26 @@ static inline int osc_lock_is_lockless(const struct osc_lock *ols)
  * Page state private for osc layer.
  */
 struct osc_page {
-	struct cl_page_slice  ops_cl;
+	struct cl_page_slice	ops_cl;
 	/**
 	 * Page queues used by osc to detect when RPC can be formed.
 	 */
-	struct osc_async_page ops_oap;
+	struct osc_async_page	ops_oap;
 	/**
 	 * An offset within page from which next transfer starts. This is used
 	 * by cl_page_clip() to submit partial page transfers.
 	 */
-	unsigned int		ops_from:PAGE_SHIFT,
+	unsigned int		ops_from;
 	/**
 	 * An offset within page at which next transfer ends(inclusive).
 	 *
 	 * \see osc_page::ops_from.
 	 */
-				ops_to:PAGE_SHIFT,
+	unsigned int		ops_to;
 	/**
 	 * Boolean, true iff page is under transfer. Used for sanity checking.
 	 */
-				ops_transfer_pinned:1,
+	unsigned int		ops_transfer_pinned:1,
 	/**
 	 * in LRU?
 	 */
@@ -507,10 +505,12 @@ struct osc_brw_async_args {
 	struct obdo		*aa_oa;
 	int			 aa_requested_nob;
 	int			 aa_nio_count;
-	u32			 aa_page_count;
+	u32			 aa_brw_count;
+	u32			 aa_npgs;
 	s32			 aa_resends;
 	ktime_t			 aa_start_time;
-	struct brw_page		**aa_ppga;
+	struct brw_ext	       **aa_ppga;
+	struct folio	       **aa_pa;
 	struct client_obd	*aa_cli;
 	struct list_head	 aa_oaps;
 	struct list_head	 aa_exts;
@@ -549,10 +549,10 @@ int osc_prep_async_page(struct osc_object *osc, struct osc_page *ops,
 			struct cl_page *page, loff_t offset);
 int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 		       struct osc_object *osc, struct osc_page *ops,
-		       cl_commit_cbt cb);
+		       cl_commit_cbt cb, struct cl_page_batch *cl_batch);
 int osc_page_cache_add(const struct lu_env *env, struct osc_object *osc,
 		       struct osc_page *opg, struct cl_io *io,
-		       cl_commit_cbt cb);
+		       cl_commit_cbt cb, struct cl_page_batch *cl_batch);
 int osc_teardown_async_page(const struct lu_env *env, struct osc_object *obj,
 			    struct osc_page *ops);
 int osc_queue_dio_pages(const struct lu_env *env, struct cl_io *io,
@@ -592,11 +592,12 @@ static inline void osc_io_unplug(const struct lu_env *env,
 }
 
 typedef bool (*osc_page_gang_cbt)(const struct lu_env *, struct cl_io *,
-				  void**, int, void *);
+				  loff_t, loff_t, void**, int, void *);
 bool osc_page_gang_lookup(const struct lu_env *env, struct cl_io *io,
-			  struct osc_object *osc, pgoff_t start, pgoff_t end,
+			  struct osc_object *osc, loff_t start, loff_t end,
 			  osc_page_gang_cbt cb, void *cbdata);
 bool osc_discard_cb(const struct lu_env *env, struct cl_io *io,
+		    loff_t start, loff_t end,
 		    void **pvec, int count, void *cbdata);
 
 /* osc_object.c */
@@ -938,10 +939,12 @@ struct osc_extent {
 	 *  for reading extents and sync write extents.
 	 */
 	unsigned int		oe_grants;
-	/** # of dirty pages in this extent */
-	unsigned int		oe_nr_pages;
+	/** # of PAGE_SIZE chunks in this extent */
+	unsigned int		oe_npgs;
+	/** # of oap_pages (brw_ext) in this extent */
+	unsigned int		oe_nr_oap;
 	/** list of pending oap pages. Pages in this list are NOT sorted. */
-	struct list_head	oe_pages;
+	struct list_head	oe_oap;
 	struct cl_sub_dio	*oe_csd;
 	/** start and end index of this extent, include start and end
 	 * themselves. Page offset here is the page index of osc_pages.

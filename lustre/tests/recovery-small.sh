@@ -2219,6 +2219,10 @@ test_108() {
 
 	wait $dd_pid
 
+	# if dd finished first, the next RPC discovers the eviction, and
+	# lfs df may be answered from the statfs cache
+	$LCTL set_param osc.$FSNAME-OST0000-osc-[^M]*.ping=1 &> /dev/null
+	wait_osc_import_ready client ost1
 	client_up || error "reconnect failed"
 	rm -f $DIR/$tdir/$tfile
 }

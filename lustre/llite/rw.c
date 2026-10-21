@@ -173,6 +173,31 @@ enum ll_ra_page_hint {
 	WILLNEED /* this page is gurateed to be needed */
 };
 
+/* pages to skip for a folio at @index that could not be locked */
+static unsigned int ll_ra_busy_npgs(struct address_space *mapping,
+				    pgoff_t index)
+{
+	unsigned int npgs = 1;
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+	struct folio *folio = filemap_get_folio(mapping, index);
+
+	if (!IS_ERR_OR_NULL(folio)) {
+		if (folio->index <= index &&
+		    index < folio->index + folio_nr_pages(folio))
+			npgs = folio->index + folio_nr_pages(folio) - index;
+		folio_put(folio);
+	}
+#endif
+	return npgs;
+}
+
+static inline bool ll_ra_base_pages(const struct lu_env *env)
+{
+	struct ll_file_data *lfd = vvp_env_io(env)->vui_fd;
+
+	return lfd && lfd->fd_written;
+}
+
 /**
  * ll_read_ahead_page() - Initiates read-ahead of a page with given index.
  *
@@ -180,40 +205,56 @@ enum ll_ra_page_hint {
  * @io: struct (cl_io) responsible for IO operation
  * @queue: struct cl_page_list (list of pages (memory) used for read ahead IO)
  * @index: offset withing page to read ahead
+ * @end_idx: last page index covered by a DLM lock
  * @hint: see ll_ra_page_hint
+ * @max_npgs: largest folio, in pages, a MAYNEED read ahead may create
+ * @nr_pages: set to the pages from @index to the end of the folio
+ * @ra_pages: set to the pages a MAYNEED read ahead queued, else 0
  *
  * Returns:
  * * %0 if page was added into @queue for read ahead or <0 if page was not
  * added to @queue for read ahead or >0 if page was already uptodate so it will
- * be skipped from being added
+ * be skipped from being added. -ERANGE means the folio was dropped from the
+ * cache, and the caller skips its @nr_pages.
  */
 static int ll_read_ahead_page(const struct lu_env *env, struct cl_io *io,
 			      struct cl_page_list *queue, pgoff_t index,
-			      enum ll_ra_page_hint hint)
+			      pgoff_t end_idx, enum ll_ra_page_hint hint,
+			      unsigned int max_npgs, unsigned int *nr_pages,
+			      unsigned int *ra_pages)
 {
 	struct cl_object *clob  = io->ci_obj;
 	struct inode *inode = vvp_object_inode(clob);
 	struct folio *folio = NULL;
 	struct cl_page *cp;
 	enum ra_stat which = _NR_RA_STAT; /* keep gcc happy */
+	unsigned int fgp;
 	int rc = 0;
 	const char *msg = NULL;
 
 	ENTRY;
 
+again:
+	*nr_pages = 1;
+	*ra_pages = 0;
 	switch (hint) {
 	case MAYNEED:
+		fgp = FGP_LOCK | FGP_CREAT | FGP_NOFS | FGP_NOWAIT;
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+		if (max_npgs > 1 && ll_large_folios_allowed(inode) &&
+		    !ll_ra_base_pages(env))
+			fgp |= fgf_set_order((size_t)max_npgs << PAGE_SHIFT);
+#endif
 		/*
 		 * We need __GFP_NORETRY here for read-ahead page, otherwise
 		 * the process will fail with OOM killed due to memcg limit.
 		 * See @readahead_gfp_mask for an example.
 		 */
-		folio = get_folio_cache(inode->i_mapping, index,
-					FGP_LOCK | FGP_CREAT |
-					FGP_NOFS | FGP_NOWAIT,
+		folio = get_folio_cache(inode->i_mapping, index, fgp,
 					mapping_gfp_mask(inode->i_mapping) |
 					__GFP_NORETRY | __GFP_NOWARN);
 		if (IS_ERR_OR_NULL(folio)) {
+			*nr_pages = ll_ra_busy_npgs(inode->i_mapping, index);
 			which = RA_STAT_FAILED_GRAB_PAGE;
 			msg   = "g_c_p_n failed";
 			GOTO(out, rc = -EBUSY);
@@ -238,11 +279,39 @@ static int ll_read_ahead_page(const struct lu_env *env, struct cl_io *io,
 		GOTO(out, rc = -EBUSY);
 	}
 
-	cp = cl_page_find(env, clob, index, folio, 0, CPT_CACHEABLE);
+	*nr_pages = folio->index + folio_nr_pages(folio) - index;
+
+	/* the lock was only checked from @index to @end_idx */
+	if (folio->index < index ||
+	    folio->index + folio_nr_pages(folio) - 1 > end_idx)
+		GOTO(out, rc = -EBUSY);
+
+	cp = cl_page_find(env, clob, folio->index, folio, 0, CPT_CACHEABLE);
 	if (IS_ERR(cp)) {
+		if (PTR_ERR(cp) == -ERANGE) {
+			cfs_folio_delete_from_cache(folio);
+			if (hint == MAYNEED && max_npgs > 1 &&
+			    folio->index == index) {
+				folio_unlock(folio);
+				folio_put(folio);
+				max_npgs = 1;
+				goto again;
+			}
+		}
 		which = RA_STAT_FAILED_GRAB_PAGE;
 		msg   = "cl_page_find failed";
 		GOTO(out, rc = PTR_ERR(cp));
+	}
+
+	/* still queued for another reader's completed read */
+	if (!list_empty(&cp->cp_batch)) {
+		cl_page_put(env, cp);
+		GOTO(out, rc = -EBUSY);
+	}
+
+	if (cp->cp_npgs != cl_page_npgs_used(cp)) {
+		cp->cp_off = (index - folio->index) << PAGE_SHIFT;
+		cp->cp_len = folio_size(folio) - cp->cp_off;
 	}
 
 	cl_page_assume(env, io, cp);
@@ -251,6 +320,8 @@ static int ll_read_ahead_page(const struct lu_env *env, struct cl_io *io,
 		if (hint == MAYNEED) {
 			cp->cp_defer_uptodate = 1;
 			cp->cp_ra_used = 0;
+			/* returned by vvp_page_complete_read() */
+			*ra_pages = folio_nr_pages(folio);
 		}
 
 		cl_page_list_add(queue, cp, true);
@@ -409,11 +480,36 @@ static bool ras_inside_ra_window(pgoff_t idx, struct ra_io_arg *ria)
 	return false;
 }
 
+/* largest folio read ahead may create at @idx, so that it stays inside the
+ * lock, stripe, RPC, reserved pages and window, and before @skip_index
+ */
+static unsigned int ll_ra_folio_npgs(struct ra_io_arg *ria,
+				     struct cl_read_ahead *ra, pgoff_t idx,
+				     pgoff_t skip_index)
+{
+	pgoff_t end = min(ra->cra_end_idx, ria->ria_end_idx);
+	unsigned long npgs;
+
+	/* a stride gap must not be read */
+	if (ria->ria_length != 0 && ria->ria_length != ria->ria_bytes)
+		return 1;
+
+	if (skip_index > idx)
+		end = min(end, skip_index - 1);
+	npgs = end - idx + 1;
+	npgs = min3(npgs, ria->ria_reserved, ra->cra_rpc_pages);
+	npgs = min_t(unsigned long, npgs, CL_PAGE_FOLIO_MAX_SIZE >> PAGE_SHIFT);
+
+	return max_t(unsigned long, npgs, 1);
+}
+
 static unsigned long
 ll_read_ahead_pages(const struct lu_env *env, struct cl_io *io,
 		    struct cl_page_list *queue, struct ll_readahead_state *ras,
-		    struct ra_io_arg *ria, pgoff_t *ra_end, pgoff_t skip_index)
+		    struct ra_io_arg *ria, pgoff_t *ra_end, pgoff_t skip_index,
+		    unsigned int skip_npgs)
 {
+	struct ll_ra_info *rai;
 	struct cl_read_ahead *ra = NULL;
 	/* busy page count is per stride */
 	int busy_page_count = 0;
@@ -422,14 +518,19 @@ ll_read_ahead_pages(const struct lu_env *env, struct cl_io *io,
 	int rc = 0;
 
 	RIA_DEBUG(ria);
+	rai = &ll_i2sbi(vvp_object_inode(io->ci_obj))->ll_ra_info;
 
 	for (page_idx = ria->ria_start_idx;
 	     page_idx <= ria->ria_end_idx;
 	     page_idx++) {
-		if (skip_index && page_idx == skip_index)
+		if (skip_index && page_idx >= skip_index &&
+		    page_idx < skip_index + skip_npgs)
 			continue;
 		/* if the page is in the window, proceed to do readahead */
 		if (ras_inside_ra_window(page_idx, ria)) {
+			unsigned int nr_pages;
+			unsigned int ra_pages;
+
 			/* if we haven't checked lock coverage yet or if we're
 			 * outside the current lock, we must call in to
 			 * cl_io_read_ahead to check for a lock and ensure we're
@@ -481,8 +582,13 @@ ll_read_ahead_pages(const struct lu_env *env, struct cl_io *io,
 				break;
 
 			rc = ll_read_ahead_page(env, io, queue, page_idx,
-						MAYNEED);
-			if (rc < 0 && rc != -EBUSY)
+						ra->cra_end_idx, MAYNEED,
+						ll_ra_folio_npgs(ria, ra,
+								 page_idx,
+								 skip_index),
+						&nr_pages, &ra_pages);
+			/* -ERANGE: the folio was dropped, skip its range */
+			if (rc < 0 && rc != -EBUSY && rc != -ERANGE)
 				break;
 			if (rc == -EBUSY) {
 				busy_page_count++;
@@ -498,13 +604,20 @@ ll_read_ahead_pages(const struct lu_env *env, struct cl_io *io,
 					break;
 			}
 
+			page_idx += nr_pages - 1;
 			*ra_end = page_idx;
 			/* Only subtract from reserve & count the page if we
 			 * really did readahead on that page.
 			 */
 			if (rc == 0) {
-				count++;
-				ria->ria_reserved--;
+				count += nr_pages;
+				if (ra_pages >= ria->ria_reserved) {
+					atomic_add(ra_pages - ria->ria_reserved,
+						   &rai->ra_cur_pages);
+					ria->ria_reserved = 0;
+				} else {
+					ria->ria_reserved -= ra_pages;
+				}
 				/* no more reserved pages */
 				if (ria->ria_reserved == 0)
 					break;
@@ -691,13 +804,13 @@ static void ll_readahead_handle_work(struct work_struct *wq)
 	cl_2queue_init(queue);
 
 	rc = ll_read_ahead_pages(env, io, &queue->c2_qin, ras, ria,
-				 &ra_end_idx, 0);
+				 &ra_end_idx, 0, 0);
 	if (ria->ria_reserved != 0) {
 		ll_ra_count_put(ll_i2sbi(inode), ria->ria_reserved);
 		ria->ria_reserved = 0;
 	}
-	if (queue->c2_qin.pl_nr > 0) {
-		int count = queue->c2_qin.pl_nr;
+	if (queue->c2_qin.pl_brw_pgs > 0) {
+		int count = queue->c2_qin.pl_brw_pgs;
 
 		rc = cl_io_submit_rw(env, io, CRT_READ, queue);
 		if (rc == 0)
@@ -738,7 +851,7 @@ static int ll_readahead(const struct lu_env *env, struct cl_io *io,
 			struct cl_page_list *queue, struct ra_io_arg *ria,
 			struct ll_readahead_state *ras, bool hit,
 			struct file *file, pgoff_t skip_index,
-			pgoff_t *start_idx)
+			unsigned int skip_npgs, pgoff_t *start_idx)
 {
 	struct vvp_io *vio = vvp_env_io(env);
 	unsigned long pages, pages_min = 0;
@@ -874,7 +987,7 @@ static int ll_readahead(const struct lu_env *env, struct cl_io *io,
 	       ll_i2sbi(inode)->ll_ra_info.ra_max_pages);
 
 	ret = ll_read_ahead_pages(env, io, queue, ras, ria, &ra_end_idx,
-				  skip_index);
+				  skip_index, skip_npgs);
 	if (ria->ria_reserved != 0)
 		ll_ra_count_put(ll_i2sbi(inode), ria->ria_reserved);
 
@@ -904,6 +1017,7 @@ static int ll_readpages(const struct lu_env *env, struct cl_io *io,
 			struct cl_page_list *queue,
 			pgoff_t start, pgoff_t end)
 {
+	pgoff_t lock_end = end;
 	int ret = 0;
 	__u64 kms;
 	pgoff_t page_idx;
@@ -927,12 +1041,16 @@ static int ll_readpages(const struct lu_env *env, struct cl_io *io,
 	}
 
 	for (page_idx = start; page_idx <= end; page_idx++) {
-		ret = ll_read_ahead_page(env, io, queue, page_idx,
-					WILLNEED);
+		unsigned int nr_pages;
+		unsigned int ra_pages;
+
+		ret = ll_read_ahead_page(env, io, queue, page_idx, lock_end,
+					 WILLNEED, 1, &nr_pages, &ra_pages);
 		if (ret < 0)
 			break;
 		else if (ret == 0) /* ret 1 is already uptodate */
-			count++;
+			count += nr_pages;
+		page_idx += nr_pages - 1;
 	}
 
 	if (count)
@@ -943,14 +1061,15 @@ static int ll_readpages(const struct lu_env *env, struct cl_io *io,
 }
 
 /* called with the ras_lock held or from places where it doesn't matter */
-static void ras_reset(struct ll_readahead_state *ras, pgoff_t index)
+static void ras_reset(struct ll_readahead_state *ras, pgoff_t index, int npgs)
 {
+	pgoff_t end = index + npgs;
+
 	ras->ras_consecutive_requests = 0;
 	ras->ras_consecutive_bytes = 0;
 	ras->ras_window_pages = 0;
 	ras->ras_window_start_idx = ras_align(ras, index);
-	ras->ras_next_readahead_idx = max(ras->ras_window_start_idx, index + 1);
-
+	ras->ras_next_readahead_idx = max(ras->ras_window_start_idx, end);
 	RAS_CDEBUG(ras);
 }
 
@@ -967,7 +1086,7 @@ void ll_readahead_init(struct inode *inode, struct ll_readahead_state *ras)
 {
 	spin_lock_init(&ras->ras_lock);
 	ras->ras_rpc_pages = PTLRPC_MAX_BRW_PAGES;
-	ras_reset(ras, 0);
+	ras_reset(ras, 0, 1);
 	ras->ras_last_read_end_bytes = 0;
 	ras->ras_requests = 0;
 	ras->ras_range_min_start_idx = 0;
@@ -1193,6 +1312,7 @@ static void ras_detect_read_pattern(struct ll_readahead_state *ras,
 {
 	bool stride_detect = false;
 	pgoff_t index = pos >> PAGE_SHIFT;
+	int npgs = (bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
 	RAS_CDEBUG(ras);
 	/*
@@ -1210,7 +1330,7 @@ static void ras_detect_read_pattern(struct ll_readahead_state *ras,
 			else
 				ras_stride_reset(ras);
 			ras->ras_consecutive_bytes = 0;
-			ras_reset(ras, index);
+			ras_reset(ras, index, npgs);
 		} else {
 			ras->ras_consecutive_bytes = 0;
 			ras->ras_consecutive_requests = 0;
@@ -1236,12 +1356,18 @@ static void ras_detect_read_pattern(struct ll_readahead_state *ras,
 	ras->ras_consecutive_bytes += bytes;
 	if (mmap) {
 		pgoff_t idx = ras->ras_consecutive_bytes >> PAGE_SHIFT;
-		unsigned long ra_range_pages =
-				max_t(unsigned long, RA_MIN_MMAP_RANGE_PAGES,
-				      sbi->ll_ra_info.ra_range_pages);
+		pgoff_t prev = (ras->ras_consecutive_bytes - bytes) >>
+			       PAGE_SHIFT;
+		unsigned long ra_range_pages;
+		unsigned long ra_min = max_t(unsigned long, npgs,
+					     RA_MIN_MMAP_RANGE_PAGES);
 
+		ra_range_pages = max_t(unsigned long, ra_min,
+				       sbi->ll_ra_info.ra_range_pages);
+		/* a folio may step over a multiple of ra_range_pages */
 		if ((idx >= ra_range_pages &&
-		     idx % ra_range_pages == 0) || stride_detect)
+		     prev / ra_range_pages != idx / ra_range_pages) ||
+		    stride_detect)
 			ras->ras_need_increase_window = true;
 	} else if ((ras->ras_consecutive_requests > 1 || stride_detect)) {
 		ras->ras_need_increase_window = true;
@@ -1336,7 +1462,7 @@ static bool index_in_stride_window(struct ll_readahead_state *ras,
  * window accordingly
  */
 static void ras_update(struct ll_sb_info *sbi, struct inode *inode,
-		       struct ll_readahead_state *ras, pgoff_t index,
+		       struct ll_readahead_state *ras, pgoff_t index, int npgs,
 		       enum ras_update_flags flags, struct cl_io *io)
 {
 	struct ll_ra_info *ra = &sbi->ll_ra_info;
@@ -1348,8 +1474,8 @@ static void ras_update(struct ll_sb_info *sbi, struct inode *inode,
 	RAS_CDEBUG(ras);
 
 	if (!hit)
-		CDEBUG(D_READA|D_IOTRACE, DFID " pages at %lu miss.\n",
-		       PFID(ll_inode2fid(inode)), index);
+		CDEBUG(D_READA|D_IOTRACE, DFID " %d pages at %lu miss.\n",
+		       PFID(ll_inode2fid(inode)), npgs, index);
 	ll_ra_stats_inc_sbi(sbi, hit ? RA_STAT_HIT : RA_STAT_MISS);
 
 	/*
@@ -1374,21 +1500,22 @@ static void ras_update(struct ll_sb_info *sbi, struct inode *inode,
 	}
 
 	if (flags & LL_RAS_MMAP) {
+		unsigned long ra_min = max_t(unsigned long, npgs,
+					     RA_MIN_MMAP_RANGE_PAGES);
 		unsigned long ra_pages;
 
 		ras_detect_cluster_range(ras, sbi, index << PAGE_SHIFT,
-					 PAGE_SIZE);
+					 npgs << PAGE_SHIFT);
 		ras_detect_read_pattern(ras, sbi, (loff_t)index << PAGE_SHIFT,
-					PAGE_SIZE, true);
+					npgs << PAGE_SHIFT, true);
 
 		/* we did not detect anything but we could prefetch */
 		if (!ras->ras_need_increase_window &&
 		    ras->ras_window_pages <= sbi->ll_ra_info.ra_range_pages &&
 		    ras->ras_range_requests >= 2) {
 			if (!hit) {
-				ra_pages = max_t(unsigned long,
-					RA_MIN_MMAP_RANGE_PAGES,
-					ras->ras_last_range_pages);
+				ra_pages = max_t(unsigned long, ra_min,
+						 ras->ras_last_range_pages);
 				if (index < ra_pages / 2)
 					index = 0;
 				else
@@ -1416,7 +1543,7 @@ static void ras_update(struct ll_sb_info *sbi, struct inode *inode,
 			 * if (index != ras->ras_last_readpage + 1)
 			 *	ras->ras_consecutive_pages = 0;
 			 */
-			ras_reset(ras, index);
+			ras_reset(ras, index, npgs);
 
 			/*
 			 * If stride-RA hit cache miss, the stride
@@ -1434,7 +1561,7 @@ static void ras_update(struct ll_sb_info *sbi, struct inode *inode,
 			 * Reset both stride window and normal RA
 			 * window.
 			 */
-			ras_reset(ras, index);
+			ras_reset(ras, index, npgs);
 			/* ras->ras_consecutive_pages++; */
 			ras->ras_consecutive_bytes = 0;
 			ras_stride_reset(ras);
@@ -1459,7 +1586,7 @@ skip_miss_checking:
 		if (ras->ras_next_readahead_idx < ras->ras_window_start_idx)
 			ras->ras_next_readahead_idx = ras->ras_window_start_idx;
 		if (!hit)
-			ras->ras_next_readahead_idx = index + 1;
+			ras->ras_next_readahead_idx = index + npgs;
 	}
 
 	if (ras->ras_need_increase_window) {
@@ -1621,13 +1748,14 @@ int ll_io_read_page(const struct lu_env *env, struct cl_io *io,
 	uptodate = page->cp_defer_uptodate;
 
 	if (ll_readahead_enabled(sbi) && !page->cp_ra_updated && ras) {
+		pgoff_t index = page->cp_folio->index;
 		enum ras_update_flags flags = 0;
 
 		if (uptodate)
 			flags |= LL_RAS_HIT;
 		if (mmap)
 			flags |= LL_RAS_MMAP;
-		ras_update(sbi, inode, ras, cl_page_index(page), flags, io);
+		ras_update(sbi, inode, ras, index, page->cp_npgs, flags, io);
 	}
 
 	cl_2queue_init(queue);
@@ -1651,8 +1779,8 @@ int ll_io_read_page(const struct lu_env *env, struct cl_io *io,
 		io_end_index = (io->u.ci_rw.crw_pos +
 				io->u.ci_rw.crw_bytes - 1) >> PAGE_SHIFT;
 	} else {
-		io_start_index = cl_page_index(page);
-		io_end_index = cl_page_index(page);
+		io_start_index = page->cp_folio->index;
+		io_end_index = io_start_index + page->cp_npgs - 1;
 	}
 
 	if (ll_readahead_enabled(sbi) && ras && !io->ci_rand_read) {
@@ -1661,20 +1789,27 @@ int ll_io_read_page(const struct lu_env *env, struct cl_io *io,
 		ria = &ll_env_info(env)->lti_ria;
 		memset(ria, 0, sizeof(*ria));
 		INIT_LIST_HEAD(&ria->ria_cl_ra_list);
-		if (ras->ras_next_readahead_idx < cl_page_index(page))
-			skip_index = cl_page_index(page);
+		if (ras->ras_next_readahead_idx < page->cp_folio->index +
+		    folio_nr_pages(page->cp_folio))
+			skip_index = page->cp_folio->index;
 		rc2 = ll_readahead(env, io, &queue->c2_qin, ria, ras,
 				   uptodate, file, skip_index,
+				   folio_nr_pages(page->cp_folio),
 				   &ra_start_index);
 		/* Keep iotrace clean. Print only on actual page read */
 		CDEBUG(D_READA | (rc2 ? D_IOTRACE : 0),
 		       DFID " %d pages read ahead at %lu, triggered by user read at %lu, stride offset %lld, stride length %lld, stride bytes %lld\n",
 		       PFID(ll_inode2fid(inode)), rc2, ra_start_index,
-		       cl_page_index(page), ras->ras_stride_offset,
+		       page->cp_folio->index, ras->ras_stride_offset,
 		       ras->ras_stride_length, ras->ras_stride_bytes);
 
-	} else if (cl_page_index(page) == io_start_index &&
+	} else if (io_start_index >= page->cp_folio->index &&
+		   io_start_index < page->cp_folio->index +
+				    folio_nr_pages(page->cp_folio) &&
 		   io_end_index - io_start_index > 0) {
+		pgoff_t start = page->cp_folio->index +
+				folio_nr_pages(page->cp_folio);
+
 		/* CIT_EC_RD can meet stripes without a DLM lock, so only
 		 * read on up to where locks are available.  ll_readahead()
 		 * bounds itself through cl_io_read_ahead_prep(), so this is
@@ -1694,17 +1829,17 @@ int ll_io_read_page(const struct lu_env *env, struct cl_io *io,
 				cl_read_ahead_release(env, &ra);
 			rc2 = 0;
 		}
-		if (io_end_index - io_start_index > 0) {
+		if (start <= io_end_index) {
 			rc2 = ll_readpages(env, io, &queue->c2_qin,
-					   io_start_index + 1, io_end_index);
+					   start, io_end_index);
 			CDEBUG(D_READA, DFID " %d pages read at %lu\n",
 			       PFID(ll_inode2fid(inode)), rc2,
 			       cl_page_index(page));
 		}
 	}
 
-	if (queue->c2_qin.pl_nr > 0) {
-		int count = queue->c2_qin.pl_nr;
+	if (queue->c2_qin.pl_brw_pgs > 0) {
+		int count = queue->c2_qin.pl_brw_pgs;
 
 		rc = cl_io_submit_rw(env, io, CRT_READ, queue);
 		if (rc == 0)
@@ -1822,8 +1957,8 @@ static int kickoff_async_readahead(struct file *file, unsigned long pages)
  * the case, we can't do fast IO because we will need
  * a cl_io to issue the RPC.
  */
-static bool ll_use_fast_io(struct file *file,
-			   struct ll_readahead_state *ras, pgoff_t index)
+static bool ll_use_fast_io(struct file *file, struct ll_readahead_state *ras,
+			   pgoff_t index)
 {
 	unsigned long fast_read_pages =
 		max(RA_REMAIN_WINDOW_MIN, ras->ras_rpc_pages);
@@ -1852,6 +1987,42 @@ static bool ll_use_fast_io(struct file *file,
 	return false;
 }
 
+/* lock references are added to @ra_list and held until after the read */
+static int do_ra_pages(const struct lu_env *env, struct cl_io *io,
+		       struct ll_cl_context *lcc, pgoff_t index, int npgs,
+		       struct list_head *ra_list)
+{
+	struct cl_read_ahead *ra = NULL;
+	pgoff_t idx;
+	int rc;
+
+	for (idx = index; idx < index + npgs; idx++) {
+		if (io->ci_type != CIT_EC_RD && idx >= lcc->lcc_start_index &&
+		    idx < lcc->lcc_end_index)
+			continue;
+		if (ra && idx <= ra->cra_end_idx)
+			continue;
+
+		CDEBUG(D_VFSTRACE, "pgno:%ld, beyond read end_index:%ld\n",
+		       idx, lcc->lcc_end_index);
+
+		OBD_ALLOC_PTR(ra);
+		if (!ra)
+			GOTO(out, rc = -ENOMEM);
+
+		INIT_LIST_HEAD(&ra->cra_linkage);
+		list_add_tail(&ra->cra_linkage, ra_list);
+		rc = cl_io_read_ahead_prep(env, io, idx, ra);
+		if (rc < 0 || idx > ra->cra_end_idx)
+			GOTO(out, rc = AOP_TRUNCATED_PAGE);
+	}
+
+	return 0;
+out:
+	ll_readahead_locks_release(env, ra_list);
+	return rc;
+}
+
 static int do_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = file_inode(file);
@@ -1859,7 +2030,6 @@ static int do_read_folio(struct file *file, struct folio *folio)
 	struct ll_sb_info *sbi = ll_i2sbi(inode);
 	struct super_block *sb = inode->i_sb;
 	const struct lu_env *env = NULL;
-	struct cl_read_ahead ra = { 0 };
 	struct ll_cl_context *lcc;
 	struct cl_io *io = NULL;
 	pgoff_t index = folio->index;
@@ -1867,6 +2037,8 @@ static int do_read_folio(struct file *file, struct folio *folio)
 	struct cl_page *cl_page;
 	struct vvp_io *vio;
 	int result;
+	int npgs = folio_nr_pages(folio);
+	LIST_HEAD(ra_list);
 
 	ENTRY;
 	if (CFS_FAIL_PRECHECK(OBD_FAIL_LLITE_READPAGE_PAUSE)) {
@@ -1919,7 +2091,7 @@ static int do_read_folio(struct file *file, struct folio *folio)
 	}
 
 	lcc = ll_cl_find(inode);
-	if (lcc != NULL) {
+	if (lcc) {
 		env = lcc->lcc_env;
 		io  = lcc->lcc_io;
 	}
@@ -1928,7 +2100,7 @@ static int do_read_folio(struct file *file, struct folio *folio)
 		struct inode *inode = file_inode(file);
 		struct ll_file_data *lfd = file->private_data;
 		struct ll_readahead_state *ras = &lfd->fd_ras;
-		struct lu_env  *local_env = NULL;
+		struct lu_env *local_env = NULL;
 
 		CDEBUG(D_VFSTRACE, "fast read pgno: %ld\n", index);
 
@@ -1956,12 +2128,11 @@ static int do_read_folio(struct file *file, struct folio *folio)
 			 * if the page is hit in cache because non cache page
 			 * case will be handled by slow read later.
 			 */
-			ras_update(sbi, inode, ras, cl_page_index(cl_page),
-				   flags, io);
+			ras_update(sbi, inode, ras, index, npgs, flags, io);
 			/* avoid duplicate ras_update() call */
 			cl_page->cp_ra_updated = 1;
 
-			if (ll_use_fast_io(file, ras, cl_page_index(cl_page)))
+			if (ll_use_fast_io(file, ras, index))
 				result = 0;
 		}
 
@@ -2024,7 +2195,9 @@ static int do_read_folio(struct file *file, struct folio *folio)
 		 * This should never occur except in kernels with the bug
 		 * mentioned above.
 		 */
-		if (lcc->lcc_end_index > 0 && index >= lcc->lcc_end_index) {
+		if (lcc->lcc_end_index > 0 &&
+		    (index < lcc->lcc_start_index ||
+		     index + npgs > lcc->lcc_end_index)) {
 			CDEBUG(D_VFSTRACE,
 			       "pgno:%ld, beyond read end_index:%ld\n",
 			       index, lcc->lcc_end_index);
@@ -2041,36 +2214,31 @@ static int do_read_folio(struct file *file, struct folio *folio)
 				RETURN(-EIO);
 			}
 
-			result = cl_io_read_ahead_prep(env, io, index, &ra);
-			if (result < 0 || index > ra.cra_end_idx) {
-				cl_read_ahead_release(env, &ra);
+			result = do_ra_pages(env, io, lcc, index, npgs,
+					     &ra_list);
+			/* no lock may ever cover the rest of a large folio,
+			 * so drop it and let the kernel read base pages
+			 */
+			if (result == AOP_TRUNCATED_PAGE && npgs > 1) {
+				folio_get(folio);
+				cfs_folio_delete_from_cache(folio);
 				folio_unlock(folio);
-				RETURN(AOP_TRUNCATED_PAGE);
+				folio_put(folio);
+				RETURN(result);
+			}
+			if (result) {
+				folio_unlock(folio);
+				RETURN(result);
 			}
 		}
 
-		/* For EC recovery, verify DLM lock coverage for every page.
-		 * During generic_file_read_iter() in vvp_io_ec_rd_end(),
-		 * pages on good stripes need to be read from OSTs and have
-		 * locks.  Pages on deactivated stripes should already be in
-		 * the page cache from EC reconstruction.  If a page without
-		 * lock coverage reaches here, it maps to a failed stripe --
-		 * return -EIO to prevent LBUG in osc_req_attr_set().
-		 */
 		if (io->ci_type == CIT_EC_RD) {
-			result = cl_io_read_ahead_prep(env, io, index, &ra);
-			if (result < 0 || index > ra.cra_end_idx) {
-				if (result >= 0)
-					cl_read_ahead_release(env, &ra);
+			result = do_ra_pages(env, io, lcc, index, npgs,
+					     &ra_list);
+			if (result) {
 				folio_unlock(folio);
 				RETURN(folio_test_uptodate(folio) ? 0 : -EIO);
 			}
-			cl_read_ahead_release(env, &ra);
-			/* The cra_release helper does not clear cra_release;
-			 * the out: path below would call it again on the same
-			 * @ra and underflow the DLM lock readers count.
-			 */
-			ra.cra_release = NULL;
 		}
 	}
 
@@ -2079,18 +2247,27 @@ static int do_read_folio(struct file *file, struct folio *folio)
 	 * truly disabled
 	 */
 	if (lcc && lcc->lcc_type == LCC_MMAP &&
-	    io->u.ci_fault.ft_index != index) {
-		if (!(vio->u.fault.ft_vma->vm_flags & VM_HUGEPAGE)) {
-			CERROR("%s: ft_index %lu, folio index %lu\n",
-			       sbi->ll_fsname, io->u.ci_fault.ft_index, index);
-			ra_assert = true;
-		} else {
-			result = cl_io_read_ahead_prep(env, io, index, &ra);
-			if (result < 0 || index > ra.cra_end_idx) {
-				cl_read_ahead_release(env, &ra);
-				folio_unlock(folio);
-				RETURN(AOP_TRUNCATED_PAGE);
-			}
+	    (io->u.ci_fault.ft_index < index ||
+	     io->u.ci_fault.ft_index - index >= npgs) &&
+	    !(vio->u.fault.ft_vma->vm_flags & VM_HUGEPAGE)) {
+		CERROR("%s: ft_index %lu, folio index %lu npgs:%d vm_flags:%lx\n",
+		       sbi->ll_fsname, io->u.ci_fault.ft_index, index,
+		       npgs, vio->u.fault.ft_vma->vm_flags);
+		ra_assert = true;
+	} else if (lcc && lcc->lcc_type == LCC_MMAP &&
+		   (npgs > 1 || io->u.ci_fault.ft_index != index)) {
+		/* the fault lock may not cover all of the folio */
+		result = do_ra_pages(env, io, lcc, index, npgs, &ra_list);
+		if (result == AOP_TRUNCATED_PAGE && npgs > 1) {
+			folio_get(folio);
+			cfs_folio_delete_from_cache(folio);
+			folio_unlock(folio);
+			folio_put(folio);
+			RETURN(result);
+		}
+		if (result) {
+			folio_unlock(folio);
+			RETURN(result);
 		}
 	}
 
@@ -2140,15 +2317,24 @@ static int do_read_folio(struct file *file, struct folio *folio)
 		}
 		cl_page_put(env, cl_page);
 	} else {
-		folio_unlock(folio);
 		result = PTR_ERR(cl_page);
+		/* the kernel retries the read with base pages */
+		if (result == -ERANGE) {
+			/* readahead_folio() dropped the caller's reference */
+			folio_get(folio);
+			cfs_folio_delete_from_cache(folio);
+			folio_unlock(folio);
+			folio_put(folio);
+			result = AOP_TRUNCATED_PAGE;
+		} else {
+			folio_unlock(folio);
+		}
 		CDEBUG(D_CACHE, "failed to alloc page@%p index%ld: rc = %d\n",
 		       folio, index, result);
 	}
 
 out:
-	if (ra.cra_release != NULL)
-		cl_read_ahead_release(env, &ra);
+	ll_readahead_locks_release(env, &ra_list);
 
 	/* this delay gives time for the actual read of the page to finish and
 	 * unlock the page in vvp_page_completion_read before we return to our

@@ -188,11 +188,12 @@ int llcrypt_crypt_block(const struct inode *inode, llcrypt_direction_t rw,
 /**
  * llcrypt_encrypt_pagecache_blocks() - Encrypt filesystem blocks from a
  *					pagecache page
- * @folio:	The locked pagecache page containing the block(s) to encrypt
+ * @folio:	The locked cache folio containing the block(s) to encrypt
+ * @pgno:	page number offset from start of folio
  * @len:	Total size of the block(s) to encrypt.  Must be a nonzero
  *		multiple of the filesystem's block size.
- * @offs:	Byte offset within @folio of the first block to encrypt.
- *		Must be a multiple of the filesystem's block size.
+ * @offs:	Byte offset within page @pgno of @folio of the first block
+ *		to encrypt.  Must be a multiple of the filesystem's block size.
  * @gfp_flags:	Memory allocation flags
  *
  * A new bounce folio is allocated, and the specified block(s) are encrypted
@@ -253,7 +254,8 @@ EXPORT_SYMBOL(llcrypt_encrypt_pagecache_blocks);
  * @dst:       The folio which will contain the encrypted data
  * @len:       Size of block to encrypt.  Doesn't need to be a multiple of the
  *		fs block size, but must be a multiple of LL_CRYPTO_BLOCK_SIZE.
- * @offs:      Byte offset within @folio at which the block to encrypt begins
+ * @offs:      Byte offset within page @spg of @src at which the block to
+ *		encrypt begins
  * @lblk_num:  Filesystem logical block number of the block, i.e. the 0-based
  *		number of the block within the file
  * @gfp_flags: Memory allocation flags
@@ -277,11 +279,12 @@ EXPORT_SYMBOL(llcrypt_encrypt_block);
 /**
  * llcrypt_decrypt_pagecache_blocks() - Decrypt filesystem blocks in a
  *					pagecache folio
- * @folio:      The locked pagecache folio containing the block(s) to decrypt
+ * @folio:     The locked pagecache folio containing the block(s) to decrypt
+ * @pgno:      page # of the folio
  * @len:       Total size of the block(s) to decrypt.  Must be a nonzero
  *		multiple of the filesystem's block size.
- * @offs:      Byte offset within @folio of the first block to decrypt.  Must be
- *		a multiple of the filesystem's block size.
+ * @offs:      Byte offset within page @pgno of @folio of the first block to
+ *		decrypt.  Must be a multiple of the filesystem's block size.
  *
  * The specified block(s) are decrypted in-place within the pagecache folio,
  * which must still be locked and not uptodate.  Normally, blocksize ==
@@ -327,7 +330,8 @@ EXPORT_SYMBOL(llcrypt_decrypt_pagecache_blocks);
  * @dst:       The folio which will contain the plain data
  * @len:       Size of block to decrypt.  Doesn't need to be a multiple of the
  *		fs block size, but must be a multiple of LL_CRYPTO_BLOCK_SIZE.
- * @offs:      Byte offset within @folio at which the block to decrypt begins
+ * @offs:      Byte offset within page @spg of @src at which the block to
+ *		decrypt begins
  * @lblk_num:  Filesystem logical block number of the block, i.e. the 0-based
  *		number of the block within the file
  *

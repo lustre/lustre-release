@@ -95,36 +95,156 @@ struct obd_type {
 #define typ_name typ_kobj.name
 #define OBD_LU_TYPE_SETUP ((void *)0x01UL)
 
-struct brw_page {
-	u64		 bp_off;
-	struct folio	*bp_folio;
-	u32		 bp_count;
-	u32		 bp_flag;
-	/* used for encryption: difference with offset in clear text page */
-	u16		 bp_off_diff;
+/* osc internal brw_ext::bp_flag bits, never sent to the server */
+#define OBD_BRW_SYS_CACHE	0x10000000 /* client system cached folio */
+#define OBD_BRW_ENCRYPTED	0x20000000 /* encrypted data in bounce folio */
+
+struct brw_ext {
+	union {
+		struct folio	 *bp_folio;
+		struct folio	**bp_bounce;
+	};
+	u64			  bp_off;
+	/* end of data from the folio start, less the in-page offset */
+	u32			  bp_count;
+	u32			  bp_flag;
 	/* used for encryption: difference with count in clear text page */
-	u16		 bp_count_diff;
-	s32		 bp_pgno;
+	u32			  bp_count_diff;
+	s32			  bp_pgno; /* page # in folio [DIO] */
+	/* used for encryption: difference with offset in clear text page */
+	u16			  bp_off_diff;
+	u16			  bp_npgs; /* npgs in folio [BIO] */
+	u16			  bp_order:4,  /* folio order [BIO] */
+				  bp_pgoff:12; /* folio offset pgs [BIO] */
+	u16			  bp_dirty;
 } __attribute__((packed));
 
-static inline u32 brw_page_offset(struct brw_page *brwpg)
+/* number of pages mapped by this extent */
+static inline int brw_npgs(struct brw_ext *brwpg)
 {
-	return brwpg->bp_off & ~PAGE_MASK;
+	return (brwpg->bp_flag & OBD_BRW_SYS_CACHE) ? brwpg->bp_npgs : 1;
 }
 
-static inline size_t brw_pgno(struct brw_page *brwpg)
+static inline int brw_dirty(struct brw_ext *brwpg)
 {
+	return (brwpg->bp_flag & OBD_BRW_SYS_CACHE) ? brwpg->bp_dirty : 1;
+}
+
+/* is encrypted into bp_bounce */
+static inline bool brw_is_bounce_split(struct brw_ext *brwpg)
+{
+	if (brw_npgs(brwpg) == 1)
+		return false;
+	return (brwpg->bp_flag & OBD_BRW_ENCRYPTED);
+}
+
+/* current folio adjusting for encryption bounce */
+static inline struct folio *brw_folio(struct brw_ext *brwpg, int fpgno)
+{
+	/* cached folio mapped to an array of bounce folios of order 0 */
+	if (brw_is_bounce_split(brwpg))
+		return brwpg->bp_bounce[fpgno];
+
+	return brwpg->bp_folio;
+}
+
+/* partial page offset of brw_ext  */
+static inline u32 brw_offset(struct brw_ext *pg)
+{
+	return pg->bp_off & ~PAGE_MASK;
+}
+
+/* extent size based on order adjusted for offset */
+static inline int brw_bytes(struct brw_ext *pg)
+{
+	if (pg->bp_flag & OBD_BRW_SYS_CACHE) {
+		int bytes = pg->bp_count;
+		int off = (pg->bp_pgoff << PAGE_SHIFT);
+		int len = brw_npgs(pg) << PAGE_SHIFT;
+
+		LASSERTF(bytes > off, "%lu off:%d count:%d\n",
+			 brw_folio(pg, 0)->index, off, pg->bp_count);
+		bytes -= off;
+
+		return min_t(int, bytes, len);
+	}
+
+	return pg->bp_count;
+}
+
+/* original folio order adjusted for DIO (always 0) vs BIO */
+static inline int brw_order(struct brw_ext *brwpg)
+{
+	if (brwpg->bp_flag & OBD_BRW_SYS_CACHE)
+		return brwpg->bp_order;
+
+	return 0;
+}
+
+/* extent size based on order */
+static inline size_t brw_size(struct brw_ext *brwpg)
+{
+	return (size_t)1u << (brw_order(brwpg) + PAGE_SHIFT);
+}
+
+/* page offset adjusting for encryption bounce and data offset */
+static inline int brw_pgno(struct brw_ext *brwpg)
+{
+	/* bounce folios are order 0 */
+	if (brwpg->bp_flag & OBD_BRW_SYS_CACHE)
+		return (brwpg->bp_flag & OBD_BRW_ENCRYPTED) ? 0 :
+		       brwpg->bp_pgoff;
+
 	return brwpg->bp_pgno > 0 ? brwpg->bp_pgno : 0;
 }
 
-static inline void *brw_kmap_local(struct brw_page *brwpg)
+static inline void brw_clear_encrypted(struct brw_ext *brwpg)
 {
-	return kmap_local_folio(brwpg->bp_folio, brw_pgno(brwpg) << PAGE_SHIFT);
+	if (brwpg->bp_flag & OBD_BRW_SYS_CACHE)
+		brwpg->bp_flag &= ~OBD_BRW_ENCRYPTED;
+	else
+		brwpg->bp_pgno = -brwpg->bp_pgno;
 }
 
-static inline struct page *brw_folio_page(struct brw_page *brwpg)
+static inline void brw_mark_encrypted(struct brw_ext *brwpg)
 {
-	return folio_page(brwpg->bp_folio, brw_pgno(brwpg));
+	if (brwpg->bp_flag & OBD_BRW_SYS_CACHE)
+		brwpg->bp_flag |= OBD_BRW_ENCRYPTED;
+	else
+		brwpg->bp_pgno = -brwpg->bp_pgno;
+}
+
+/* the kmap nth page of an extent adj for enc bounce and data offset */
+static inline void *brw_kmap_local(struct brw_ext *brwpg, int fpgno)
+{
+	struct folio *folio = brw_folio(brwpg, fpgno);
+	size_t pgno = 0;
+
+	if (!brw_is_bounce_split(brwpg))
+		pgno = brw_pgno(brwpg) + fpgno;
+
+	return kmap_local_folio(folio, pgno << PAGE_SHIFT);
+}
+
+/* the kmap nth page of an extent adj for enc bounce and data offset */
+static inline void *brw_ll_kmap_local(struct brw_ext *brwpg, int fpgno)
+{
+	struct folio *folio = brw_folio(brwpg, fpgno);
+	size_t pgno = 0;
+
+	if (!brw_is_bounce_split(brwpg))
+		pgno = brw_pgno(brwpg) + fpgno;
+
+	return ll_kmap_local_folio(folio, pgno << PAGE_SHIFT);
+}
+
+/* the nth page of an extent adjusting for encryption bounce and data offset */
+static inline struct page *brw_folio_page(struct brw_ext *brwpg, int fpgno)
+{
+	if (brw_is_bounce_split(brwpg))
+		return folio_page(brwpg->bp_bounce[fpgno], 0);
+
+	return folio_page(brwpg->bp_folio, brw_pgno(brwpg) + fpgno);
 }
 
 struct timeout_item {

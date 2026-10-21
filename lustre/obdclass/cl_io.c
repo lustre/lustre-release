@@ -799,7 +799,7 @@ int cl_io_submit_start(const struct lu_env *env, struct cl_io *io,
 		pg->cp_sync_io = anchor;
 	}
 
-	cl_sync_io_init(anchor, queue->c2_qin.pl_nr);
+	cl_sync_io_init(anchor, queue->c2_qin.pl_entries);
 	rc = cl_io_submit_rw(env, io, iot, queue);
 	if (rc == 0) {
 		/*
@@ -1010,7 +1010,8 @@ EXPORT_SYMBOL(cl_io_slice_add);
 void cl_page_list_init(struct cl_page_list *plist)
 {
 	ENTRY;
-	plist->pl_nr = 0;
+	plist->pl_entries = 0;
+	plist->pl_brw_pgs = 0;
 	INIT_LIST_HEAD(&plist->pl_pages);
 	EXIT;
 }
@@ -1030,7 +1031,9 @@ void cl_page_list_add(struct cl_page_list *plist, struct cl_page *page,
 
 	LASSERT(list_empty(&page->cp_batch));
 	list_add_tail(&page->cp_batch, &plist->pl_pages);
-	++plist->pl_nr;
+	page->cp_batch_npgs = cl_page_npgs_used(page);
+	plist->pl_brw_pgs += page->cp_batch_npgs;
+	plist->pl_entries++;
 	if (getref)
 		cl_page_get(page);
 	EXIT;
@@ -1044,11 +1047,12 @@ void cl_page_list_del(const struct lu_env *env,
 		      struct cl_page_list *plist, struct cl_page *page,
 		      bool putref)
 {
-	LASSERT(plist->pl_nr > 0);
+	LASSERT(plist->pl_entries > 0);
 
 	ENTRY;
 	list_del_init(&page->cp_batch);
-	--plist->pl_nr;
+	plist->pl_brw_pgs -= page->cp_batch_npgs;
+	plist->pl_entries--;
 	if (putref)
 		cl_page_put(env, page);
 	EXIT;
@@ -1061,12 +1065,14 @@ EXPORT_SYMBOL(cl_page_list_del);
 void cl_page_list_move(struct cl_page_list *dst, struct cl_page_list *src,
 		       struct cl_page *page)
 {
-	LASSERT(src->pl_nr > 0);
+	LASSERT(src->pl_entries > 0);
 
 	ENTRY;
 	list_move_tail(&page->cp_batch, &dst->pl_pages);
-	--src->pl_nr;
-	++dst->pl_nr;
+	src->pl_brw_pgs -= page->cp_batch_npgs;
+	src->pl_entries--;
+	dst->pl_brw_pgs += page->cp_batch_npgs;
+	dst->pl_entries++;
 	EXIT;
 }
 EXPORT_SYMBOL(cl_page_list_move);
@@ -1077,12 +1083,14 @@ EXPORT_SYMBOL(cl_page_list_move);
 void cl_page_list_move_head(struct cl_page_list *dst, struct cl_page_list *src,
 			    struct cl_page *page)
 {
-	LASSERT(src->pl_nr > 0);
+	LASSERT(src->pl_entries > 0);
 
 	ENTRY;
 	list_move(&page->cp_batch, &dst->pl_pages);
-	--src->pl_nr;
-	++dst->pl_nr;
+	src->pl_brw_pgs -= page->cp_batch_npgs;
+	src->pl_entries--;
+	dst->pl_brw_pgs += page->cp_batch_npgs;
+	dst->pl_entries++;
 	EXIT;
 }
 EXPORT_SYMBOL(cl_page_list_move_head);
@@ -1093,10 +1101,11 @@ EXPORT_SYMBOL(cl_page_list_move_head);
 void cl_page_list_splice(struct cl_page_list *src, struct cl_page_list *dst)
 {
 	ENTRY;
-	dst->pl_nr += src->pl_nr;
-	src->pl_nr = 0;
+	dst->pl_entries += src->pl_entries;
+	dst->pl_brw_pgs += src->pl_brw_pgs;
+	src->pl_entries = 0;
+	src->pl_brw_pgs = 0;
 	list_splice_tail_init(&src->pl_pages, &dst->pl_pages);
-
 	EXIT;
 }
 EXPORT_SYMBOL(cl_page_list_splice);
@@ -1111,10 +1120,11 @@ void cl_page_list_disown(const struct lu_env *env, struct cl_page_list *plist)
 
 	ENTRY;
 	cl_page_list_for_each_safe(page, temp, plist) {
-		LASSERT(plist->pl_nr > 0);
+		LASSERT(plist->pl_entries > 0);
 
 		list_del_init(&page->cp_batch);
-		--plist->pl_nr;
+		plist->pl_brw_pgs -= page->cp_batch_npgs;
+		plist->pl_entries--;
 		/*
 		 * __cl_page_disown rather than usual cl_page_disown() is used,
 		 * because pages are possibly in CPS_FREEING state already due
@@ -1131,6 +1141,28 @@ void cl_page_list_disown(const struct lu_env *env, struct cl_page_list *plist)
 EXPORT_SYMBOL(cl_page_list_disown);
 
 /*
+ * clip first and last cl_page to fit within range [from, to)
+ */
+void cl_page_list_clip(const struct lu_env *env, struct cl_page_list *plist,
+		       int from, int to)
+{
+	struct cl_page *cl_page = cl_page_list_first(plist);
+	struct cl_page *last_page = cl_page_list_last(plist);
+
+	ENTRY;
+	if (cl_page == last_page) {
+		cl_page_clip(env, cl_page, from, to);
+		RETURN_EXIT;
+	}
+	if (from > 0)
+		cl_page_clip(env, cl_page, from, cl_page_size(cl_page));
+	if (to != cl_page_size(last_page))
+		cl_page_clip(env, last_page, 0, to);
+	EXIT;
+}
+EXPORT_SYMBOL(cl_page_list_clip);
+
+/*
  * Releases pages from queue.
  */
 void cl_page_list_fini(const struct lu_env *env, struct cl_page_list *plist)
@@ -1141,7 +1173,8 @@ void cl_page_list_fini(const struct lu_env *env, struct cl_page_list *plist)
 	ENTRY;
 	cl_page_list_for_each_safe(page, temp, plist)
 		cl_page_list_del(env, plist, page, true);
-	LASSERT(plist->pl_nr == 0);
+	LASSERT(plist->pl_entries == 0);
+	LASSERT(plist->pl_brw_pgs == 0);
 	EXIT;
 }
 EXPORT_SYMBOL(cl_page_list_fini);
@@ -2058,7 +2091,7 @@ ssize_t ll_dio_user_copy(struct cl_sub_dio *sdio)
 EXPORT_SYMBOL(ll_dio_user_copy);
 
 /*
- * Indicate that transfer of a single page completed.
+ * Indicate that transfer of a single cl_page completed.
  */
 void __cl_sync_io_note(const struct lu_env *env, struct cl_sync_io *anchor,
 		       int count, int ioret)

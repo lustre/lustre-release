@@ -1159,6 +1159,91 @@ LUSTRE_RW_ATTR(checksums);
 
 LUSTRE_ATTR(checksum_pages, 0644, checksums_show, checksums_store);
 
+static ssize_t large_folios_show(struct kobject *kobj, struct attribute *attr,
+				 char *buf)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 test_bit(LL_SBI_LARGE_FOLIOS, sbi->ll_flags));
+}
+
+static ssize_t large_folios_store(struct kobject *kobj, struct attribute *attr,
+				  const char *buffer, size_t count)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	bool val;
+	int rc;
+
+	if (!sbi->ll_dt_exp)
+		/* Not set up yet */
+		return -EAGAIN;
+
+	rc = kstrtobool(buffer, &val);
+	if (rc)
+		return rc;
+	if (val && !CL_PAGE_FOLIO_MAX_ORDER)
+		return -EOPNOTSUPP;
+	if (val)
+		set_bit(LL_SBI_LARGE_FOLIOS, sbi->ll_flags);
+	else
+		clear_bit(LL_SBI_LARGE_FOLIOS, sbi->ll_flags);
+
+	return count;
+}
+LUSTRE_RW_ATTR(large_folios);
+
+static ssize_t folio_order_min_show(struct kobject *kobj,
+				    struct attribute *attr, char *buf)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", sbi->ll_folio_min);
+}
+/* Keep order 0 until EC recovery is folio-aware (LU-19895).
+ * A writable minimum must also stay within LOV_MIN_STRIPE_SIZE because
+ * readahead and faults do not split folios at stripes.
+ */
+LUSTRE_RO_ATTR(folio_order_min);
+
+static ssize_t folio_order_max_show(struct kobject *kobj,
+				    struct attribute *attr, char *buf)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", sbi->ll_folio_max);
+}
+
+static ssize_t folio_order_max_store(struct kobject *kobj,
+				     struct attribute *attr,
+				     const char *buffer, size_t count)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	unsigned int val;
+	int rc;
+
+	if (!sbi->ll_dt_exp)
+		/* Not set up yet */
+		return -EAGAIN;
+
+	rc = kstrtouint(buffer, 0, &val);
+	if (rc)
+		return rc;
+
+	if (val > CL_PAGE_FOLIO_MAX_ORDER)
+		return -ERANGE;
+
+	sbi->ll_folio_max = val;
+
+	return count;
+}
+LUSTRE_RW_ATTR(folio_order_max);
+
 static ssize_t ll_rd_track_id(struct kobject *kobj, char *buf,
 			      enum stats_track_type type)
 {
@@ -2852,6 +2937,8 @@ static struct attribute *llite_attrs[] = {
 	&lustre_attr_client_type.attr,
 	&lustre_attr_default_easize.attr,
 	&lustre_attr_fast_read.attr,
+	&lustre_attr_folio_order_max.attr,
+	&lustre_attr_folio_order_min.attr,
 	&lustre_attr_foreign_symlink_enable.attr,
 	&lustre_attr_foreign_symlink_prefix.attr,
 	&lustre_attr_foreign_symlink_upcall.attr,
@@ -2864,6 +2951,7 @@ static struct attribute *llite_attrs[] = {
 	&lustre_attr_hybrid_io_read_threshold_bytes.attr,
 	&lustre_attr_inode_cache.attr,
 	&lustre_attr_intent_mkdir.attr,
+	&lustre_attr_large_folios.attr,
 	&lustre_attr_max_easize.attr,
 	&lustre_attr_max_read_ahead_mb.attr,
 	&lustre_attr_max_read_ahead_per_file_mb.attr,

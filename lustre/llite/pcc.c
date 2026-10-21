@@ -2329,6 +2329,29 @@ static inline void pcc_inode_mmap_get(struct inode *inode)
 	pcc_inode_unlock(inode);
 }
 
+/* the mapping is live, so its flags must be updated atomically */
+static void pcc_mapping_orders_set(struct address_space *mapping,
+				   unsigned long orders)
+{
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+	unsigned long old;
+
+	do {
+		old = READ_ONCE(mapping->flags);
+	} while (cmpxchg(&mapping->flags, old,
+			 (old & ~AS_FOLIO_ORDER_MASK) | orders) != old);
+#endif
+}
+
+static unsigned long pcc_mapping_orders(struct address_space *mapping)
+{
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+	return mapping->flags & AS_FOLIO_ORDER_MASK;
+#else
+	return 0;
+#endif
+}
+
 static inline void pcc_inode_mapping_reset(struct inode *inode)
 {
 	struct pcc_inode *pcci = ll_i2pcci(inode);
@@ -2373,6 +2396,7 @@ static inline void pcc_inode_mapping_reset(struct inode *inode)
 		      ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)));
 
 	truncate_pagecache_range(inode, 0, LUSTRE_EOF);
+	pcc_mapping_orders_set(mapping, pcci->pcci_folio_orders);
 	mapping->a_ops = &ll_aops;
 	/*
 	 * Please note the mapping host (@mapping->host) for the Lustre file is
@@ -3358,6 +3382,10 @@ static int pcc_mmap_mapping_set(struct inode *inode, struct inode *pcc_inode)
 		truncate_inode_pages(pcc_inode->i_mapping, 0);
 	}
 
+	/* the PCC backing filesystem may not read large folios */
+	pcci->pcci_folio_orders = pcc_mapping_orders(mapping);
+	pcc_mapping_orders_set(mapping,
+			       pcc_mapping_orders(pcc_inode->i_mapping));
 	mapping->a_ops = pcc_inode->i_mapping->a_ops;
 	mapping->host = pcc_inode;
 	pcc_inode->i_mapping = mapping;

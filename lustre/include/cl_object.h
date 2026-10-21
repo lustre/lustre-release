@@ -292,6 +292,7 @@ struct cl_layout {
 	bool		cl_is_released;
 	/** Whether layout is a readonly one */
 	bool		cl_is_rdonly;
+	bool		cl_has_parity;
 };
 
 struct cl_dio_pages;
@@ -331,9 +332,9 @@ struct cl_object_operations {
 				   struct cl_dio_pages *cdp,
 				   pgoff_t index);
 	/**
-	 * Limit the size of one dio page array starting at @offset, so that
-	 * it can be submitted by a single sub-object.  Called top-to-bottom
-	 * before the user pages are pinned.  Optional.
+	 * Limit the size of one dio page array or page cache folio starting
+	 * at @offset, so that it is held by a single sub-object.  Called
+	 * top-to-bottom through cl_io_max_bytes().  Optional.
 	 */
 	size_t (*coo_dio_max_bytes)(const struct lu_env *env,
 				    struct cl_object *obj, struct cl_io *io,
@@ -755,6 +756,15 @@ enum cl_page_type {
 #define	CP_TYPE_BITS	2
 #define	CP_MAX_LAYER	2
 
+#define CL_PAGE_FOLIO_MAX_BITS	20
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+# define CL_PAGE_FOLIO_MAX_ORDER	(CL_PAGE_FOLIO_MAX_BITS - PAGE_SHIFT)
+# define CL_PAGE_FOLIO_MAX_SIZE	(1u << CL_PAGE_FOLIO_MAX_BITS)
+#else
+# define CL_PAGE_FOLIO_MAX_ORDER	(0)
+# define CL_PAGE_FOLIO_MAX_SIZE	(PAGE_SIZE)
+#endif /* HAVE_MAPPING_SET_FOLIO_ORDER_RANGE */
+
 /**
  * Fields are protected by the lock on struct page, except for atomics and
  * immutables.
@@ -814,10 +824,19 @@ struct cl_page {
 	 */
 	enum cl_page_type	cp_type:CP_TYPE_BITS;
 	/**
+	 * folio # of pages, offset and length. Kept out of the cp_state word,
+	 * as they are stored without the protection cp_state has.
+	 */
+	unsigned int		cp_npgs:9,
+				cp_off:21,
+				cp_len:21,
+	/** base pages counted in the cl_page_list holding this page */
+				cp_batch_npgs:9;
+	/**
 	 * Owning IO in cl_page_state::CPS_OWNED state. Sub-page can be owned
 	 * by sub-io. Protected by a VM lock.
 	 */
-	struct cl_io            *cp_owner;
+	struct cl_io		*cp_owner;
 	/** Assigned if doing a sync_io */
 	struct cl_sync_io	*cp_sync_io;
 };
@@ -830,11 +849,6 @@ struct cl_page_batch {
 static inline void cl_page_batch_init(struct cl_page_batch *cl_batch)
 {
 	cl_batch->cl_page_count = 0;
-}
-
-static inline void cl_page_batch_reinit(struct cl_page_batch *cl_batch)
-{
-	cl_page_batch_init(cl_batch);
 }
 
 static inline unsigned int cl_page_batch_count(struct cl_page_batch *cl_batch)
@@ -1028,8 +1042,45 @@ do {                                                                          \
 
 struct cl_page *cl_page_from_folio(struct folio *folio, pgoff_t index,
 				   bool get);
+/* size of the folio (or page in the case of DIO) */
+static inline size_t cl_page_size(const struct cl_page *cl_page)
+{
+	size_t size = cl_page->cp_npgs;
 
-static inline size_t cl_folio_pgno(const struct cl_page *cl_page)
+	return size << PAGE_SHIFT;
+}
+
+static inline size_t cl_page_npgs_used(const struct cl_page *cl_page)
+{
+	size_t npgs = 0;
+	int size = cl_page->cp_len;
+
+	if (cl_page->cp_off & ~PAGE_MASK) {
+		npgs++;
+		size -= (PAGE_SIZE - (cl_page->cp_off & ~PAGE_MASK));
+	}
+	if (size > 0)
+		npgs += DIV_ROUND_UP(size, PAGE_SIZE);
+
+	return npgs;
+}
+
+/* trim the valid range by a punch of the head (@off == 0) or the tail */
+static inline void cl_page_trim_range(struct cl_page *cl_page, size_t off,
+				      size_t len)
+{
+	size_t start = cl_page->cp_off;
+	size_t end = start + cl_page->cp_len;
+
+	if (off == 0)
+		start = max(start, len);
+	else
+		end = min(end, off);
+	cl_page->cp_off = start;
+	cl_page->cp_len = end > start ? end - start : 0;
+}
+
+static inline size_t cl_page_pgno(const struct cl_page *cl_page)
 {
 	return cl_page->cp_pgno;
 }
@@ -1037,17 +1088,17 @@ static inline size_t cl_folio_pgno(const struct cl_page *cl_page)
 static inline void *cl_kmap_local(struct cl_page *cl_page)
 {
 	return kmap_local_folio(cl_page->cp_folio,
-				cl_folio_pgno(cl_page) << PAGE_SHIFT);
+				cl_page_pgno(cl_page) << PAGE_SHIFT);
 }
 
-static inline struct page *cl_folio_page(const struct cl_page *cl_page)
+static inline struct page *cl_page_folio_page(const struct cl_page *cl_page)
 {
-	return folio_page(cl_page->cp_folio, cl_folio_pgno(cl_page));
+	return folio_page(cl_page->cp_folio, cl_page_pgno(cl_page));
 }
 
 static inline pgoff_t cl_page_index(const struct cl_page *cl_page)
 {
-	return cl_page->cp_folio->index + cl_folio_pgno(cl_page);
+	return cl_page->cp_folio->index + cl_page_pgno(cl_page);
 }
 
 /**
@@ -1304,7 +1355,8 @@ do {                                                                    \
  *
  */
 struct cl_page_list {
-	unsigned int		 pl_nr;
+	unsigned int		 pl_brw_pgs;
+	unsigned int		 pl_entries;
 	struct list_head	 pl_pages;
 };
 
@@ -1837,6 +1889,7 @@ struct cl_io_rw_common {
 	size_t	crw_bytes;
 	int	crw_nonblock;
 };
+
 enum cl_setattr_subtype {
 	/** regular setattr **/
 	CL_SETATTR_REG = 1,
@@ -2160,7 +2213,10 @@ struct cl_io {
 	 * Valid only when ci_parity_io is set.
 	 */
 	loff_t		     ci_parity_eof;
-
+	/** maximum write pages */
+	u32		     ci_wr_max;
+	/** largest folio order of the file's page cache */
+	u8		     ci_folio_order;
 	/**
 	 * How many times the read has retried before this one.
 	 * Set by the top level and consumed by the LOV.
@@ -2400,6 +2456,8 @@ static inline int cl_object_refc(struct cl_object *clob)
 }
 
 
+size_t cl_io_max_bytes(const struct lu_env *env, struct cl_io *io,
+		       struct cl_object *obj, loff_t offset, size_t bytes);
 ssize_t cl_dio_pages_init(const struct lu_env *env, struct cl_io *io,
 			  struct cl_object *obj,
 			  struct cl_dio_pages *cdp, struct iov_iter *iter,
@@ -2661,13 +2719,13 @@ struct cl_io *cl_io_top(struct cl_io *io);
  */
 static inline struct cl_page *cl_page_list_last(struct cl_page_list *plist)
 {
-	LASSERT(plist->pl_nr > 0);
+	LASSERT(plist->pl_entries > 0);
 	return list_entry(plist->pl_pages.prev, struct cl_page, cp_batch);
 }
 
 static inline struct cl_page *cl_page_list_first(struct cl_page_list *plist)
 {
-	LASSERT(plist->pl_nr > 0);
+	LASSERT(plist->pl_entries > 0);
 	return list_first_entry(&plist->pl_pages, struct cl_page, cp_batch);
 }
 
@@ -2701,6 +2759,8 @@ void cl_page_list_assume(const struct lu_env *env,
 			 struct cl_io *io, struct cl_page_list *plist);
 void cl_page_list_discard(const struct lu_env *env,
 			  struct cl_io *io, struct cl_page_list *plist);
+void cl_page_list_clip(const struct lu_env *env, struct cl_page_list *plist,
+		       int from, int to);
 void cl_page_list_fini(const struct lu_env *env, struct cl_page_list *plist);
 
 void cl_2queue_init(struct cl_2queue *queue);

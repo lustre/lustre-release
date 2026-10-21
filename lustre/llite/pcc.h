@@ -222,6 +222,8 @@ struct pcc_inode {
 	atomic_t		 pcci_active_ios;
 	/* Waitq - wait for PCC I/O completion. */
 	wait_queue_head_t	 pcci_waitq;
+	/* Lustre mapping folio order range while PCC mmap uses it */
+	unsigned long		 pcci_folio_orders;
 };
 
 struct pcc_file {

@@ -1,0 +1,47 @@
+.TH DIRTY_PAGES 4 2026-10-15 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+dirty_pages \- current count of dirty pages in use by Lustre on client
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param dirty_pages"
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 444 " | " -r--r--r--
+.TP
+.B Scope
+.br
+Global
+.TP
+.B Config
+.br
+Always present
+.SH DESCRIPTION
+The
+.B dirty_pages
+parameter shows the current number of dirty pages cached by Lustre on
+this client, including pages being written to the OSTs until the write
+completes.
+The count is in PAGE_SIZE pages, so a large folio counts as the number of
+its pages that are dirty.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B dirty_pages
+.EE
+.SH EXAMPLES
+Read current number of dirty pages in use:
+.EX
+.RB client# " lctl get_param dirty_pages"
+.EE
+.SH AVAILABILITY
+.B dirty_pages
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_61
+.SH SEE ALSO
+.BR llite.large_folios (4),
+.BR lctl-get_param (8)

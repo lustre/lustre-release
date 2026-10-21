@@ -68,7 +68,7 @@ struct osc_ladvise_args {
 	void			*la_cookie;
 };
 
-static void osc_release_ppga(struct brw_page **ppga, size_t count);
+static void osc_release_ppga(struct brw_ext **ppga, size_t count);
 static int brw_interpret(const struct lu_env *env, struct ptlrpc_request *req,
 			 void *data, int rc);
 
@@ -1109,51 +1109,55 @@ void osc_init_grant(struct client_obd *cli, struct obd_connect_data *ocd)
 }
 EXPORT_SYMBOL(osc_init_grant);
 
+static u32 brw_pgoff_bytes(struct brw_ext *brwpg)
+{
+	u32 off = 0;
+
+	if (brwpg->bp_flag & OBD_BRW_SYS_CACHE)
+		off = brwpg->bp_pgoff << PAGE_SHIFT;
+
+	return off;
+}
+
 /* We assume that the reason this OSC got a short read is because it read
  * beyond the end of a stripe file; i.e. lustre is reading a sparse file
  * via the LOV, and it _knows_ it's reading inside the file, it's just that
  * this stripe never got written at or beyond this stripe offset yet.
  */
-static void handle_short_read(int nob_read, size_t page_count,
-			      struct brw_page **pga)
+static void handle_short_read(int nob_read, u32 brw_count,
+			      struct brw_ext **pga)
 {
 	void *kaddr;
 	char *ptr;
-	int i = 0;
+	u32 i = 0;
 
-	/* skip bytes read OK */
-	while (nob_read > 0) {
-		LASSERT(page_count > 0);
+	for (i = 0; i < brw_count; i++) {
+		struct brw_ext *pg = pga[i];
+		int count = brw_bytes(pg);
+		int off = brw_offset(pg);
+		int n;
 
-		if (pga[i]->bp_count > nob_read) {
-			kaddr = brw_kmap_local(pga[i]);
+		for (n = 0; n < brw_npgs(pg); n++) {
+			int len = min_t(int, PAGE_SIZE - off, count);
+
 			/* EOF inside this page */
-			ptr = kaddr + brw_page_offset(pga[i]);
-			memset(ptr + nob_read, 0, pga[i]->bp_count - nob_read);
-			kunmap_local(kaddr);
-			page_count--;
-			i++;
-			break;
+			if (len > nob_read) {
+				kaddr = brw_kmap_local(pg, n);
+				ptr = kaddr + off;
+				memset(ptr + nob_read, 0, len - nob_read);
+				kunmap_local(kaddr);
+			}
+
+			off = 0;
+			count -= len;
+			nob_read -= min_t(int, len, nob_read);
 		}
-
-		nob_read -= pga[i]->bp_count;
-		page_count--;
-		i++;
-	}
-
-	/* zero remaining pages */
-	while (page_count-- > 0) {
-		kaddr = brw_kmap_local(pga[i]);
-		ptr = kaddr + brw_page_offset(pga[i]);
-		memset(ptr, 0, pga[i]->bp_count);
-		kunmap_local(kaddr);
-		i++;
 	}
 }
 
 static int check_write_rcs(struct ptlrpc_request *req,
 			   int requested_nob, int niocount,
-			   size_t page_count, struct brw_page **pga)
+			   size_t page_count, struct brw_ext **pga)
 {
 	const char *obd_name = req->rq_import->imp_obd->obd_name;
 	__u32 *remote_rcs;
@@ -1192,17 +1196,19 @@ static int check_write_rcs(struct ptlrpc_request *req,
 	return (0);
 }
 
-static inline int can_merge_pages(struct brw_page *p1, struct brw_page *p2)
+static inline int can_merge_pages(struct brw_ext *p1, struct brw_ext *p2)
 {
-	unsigned long f1, f2;
+	u32 f1, f2;
+	u32 ignore = OBD_BRW_SOFT_SYNC | OBD_BRW_ASYNC | OBD_BRW_ENCRYPTED |
+		     OBD_BRW_SYS_CACHE;
 
-	f1 = p1->bp_flag & ~(OBD_BRW_SOFT_SYNC | OBD_BRW_ASYNC);
-	f2 = p2->bp_flag & ~(OBD_BRW_SOFT_SYNC | OBD_BRW_ASYNC);
+	f1 = p1->bp_flag & ~ignore;
+	f2 = p2->bp_flag & ~ignore;
 	if (f1 != f2) {
-		unsigned int mask = ~(OBD_BRW_FROM_GRANT | OBD_BRW_NOCACHE |
-				      OBD_BRW_SYNC       | OBD_BRW_ASYNC   |
-				      OBD_BRW_NOQUOTA    | OBD_BRW_SOFT_SYNC |
-				      OBD_BRW_SYS_RESOURCE);
+		u32 mask = ~(OBD_BRW_FROM_GRANT | OBD_BRW_NOCACHE |
+			     OBD_BRW_SYNC       | OBD_BRW_ASYNC   |
+			     OBD_BRW_NOQUOTA    | OBD_BRW_SOFT_SYNC |
+			     OBD_BRW_SYS_RESOURCE);
 
 		/* warn if combine flags that we don't know to be safe */
 		if (unlikely((p1->bp_flag & mask) != (p2->bp_flag & mask))) {
@@ -1212,12 +1218,13 @@ static inline int can_merge_pages(struct brw_page *p1, struct brw_page *p2)
 		return 0;
 	}
 
-	return (p1->bp_off + p1->bp_count == p2->bp_off);
+	return p1->bp_off + (p1->bp_pgoff << PAGE_SHIFT) + brw_bytes(p1) ==
+	       p2->bp_off + (p2->bp_pgoff << PAGE_SHIFT);
 }
 
 #if IS_ENABLED(CONFIG_CRC_T10DIF)
 static int osc_checksum_bulk_t10pi(const char *obd_name, int nob,
-				   size_t folios, struct brw_page **pga,
+				   u32 brw_count, struct brw_ext **pga,
 				   int opc, obd_dif_csum_fn *fn,
 				   int sector_size,
 				   u32 *check_sum, bool resend)
@@ -1227,16 +1234,16 @@ static int osc_checksum_bulk_t10pi(const char *obd_name, int nob,
 	unsigned char cfs_alg = cksum_obd2cfs(OBD_CKSUM_T10_TOP);
 	struct folio *__folio;
 	unsigned char *buffer;
-	__be16 *guard_start;
-	int guard_number;
-	int used_number = 0;
+	__be16 *guards;
+	int guard_no;
+	int used_no = 0;
 	int used;
 	u32 cksum;
 	unsigned int bufsize = sizeof(cksum);
 	int rc = 0, rc2;
 	int i = 0;
 
-	LASSERT(folios > 0);
+	LASSERT(brw_count > 0);
 
 	__folio = folio_alloc(GFP_KERNEL, 0);
 	if (IS_ERR_OR_NULL(__folio))
@@ -1251,71 +1258,87 @@ static int osc_checksum_bulk_t10pi(const char *obd_name, int nob,
 	}
 
 	buffer = ll_kmap_local_folio(__folio, 0);
-	guard_start = (__be16 *)buffer;
-	guard_number = PAGE_SIZE / sizeof(*guard_start);
+	guards = (__be16 *)buffer;
+	guard_no = PAGE_SIZE / sizeof(*guards);
 	CDEBUG(D_PAGE | (resend ? D_HA : 0),
-	       "GRD tags per page=%u, resend=%u, bytes=%u, folios=%zu\n",
-	       guard_number, resend, nob, folios);
-
-	while (nob > 0 && folios > 0) {
-		int off = brw_page_offset(pga[i]);
-		unsigned int count =
-			pga[i]->bp_count > nob ? nob : pga[i]->bp_count;
+	       "GRD tags per page=%u, resend=%u, bytes=%u, brw_count=%u\n",
+	       guard_no, resend, nob, brw_count);
+	for (i = 0; i < brw_count && nob > 0; i++) {
+		struct brw_ext *pg = pga[i];
+		int off = brw_offset(pg);
+		int count = min_t(int, brw_bytes(pg), nob);
 		int guards_needed = DIV_ROUND_UP(off + count, sector_size) -
 					(off / sector_size);
+		int fpgno;
 
-		if (guards_needed > guard_number - used_number) {
+		if (guards_needed > guard_no - used_no) {
 			cfs_crypto_hash_update_page(req,
 						    folio_page(__folio, 0), 0,
-					used_number * sizeof(*guard_start));
-			used_number = 0;
+						    used_no * sizeof(*guards));
+			used_no = 0;
 		}
-
 		/* corrupt the data before we compute the checksum, to
 		 * simulate an OST->client data error
 		 */
 		if (unlikely(i == 0 && opc == OST_READ &&
 			     CFS_FAIL_CHECK(OBD_FAIL_OSC_CHECKSUM_RECEIVE))) {
-			void *ptr = brw_kmap_local(pga[i]);
+			void *ptr = brw_kmap_local(pg, 0);
 
-			memcpy(ptr + off, "bad1", min_t(typeof(nob), 4, nob));
+			memcpy(ptr + off, "bad1", min_t(int, 4, nob));
 			kunmap_local(ptr);
 		}
 
-		/*
-		 * The left guard number should be able to hold checksums of a
-		 * whole page
-		 */
-		rc = obd_page_dif_generate_buffer(obd_name,
-						  pga[i]->bp_folio,
-						  pga[i]->bp_pgno,
-						  brw_page_offset(pga[i]),
-						  count,
-						  guard_start + used_number,
-						  guard_number - used_number,
-						  &used, sector_size,
-						  fn);
-		if (unlikely(resend))
-			CDEBUG(D_PAGE | D_HA,
-			       "pga[%u]: used %u off %u+%u gen checksum: %*phN\n",
-			       i, used, brw_page_offset(pga[i]), count,
-			       (int)(used * sizeof(*guard_start)),
-			       guard_start + used_number);
-		if (rc)
-			break;
+		for (fpgno = 0; fpgno < brw_npgs(pg); fpgno++) {
+			int len = min_t(int, PAGE_SIZE - off, count);
+			struct folio *folio = brw_folio(pg, fpgno);
+			s32 pgno = 0;
 
-		used_number += used;
-		nob -= pga[i]->bp_count;
-		folios--;
-		i++;
+			if (!brw_is_bounce_split(pg))
+				pgno = brw_pgno(pg) + fpgno;
+
+			/*
+			 * The left guard number should be able to hold
+			 * checksums of a whole page
+			 */
+			rc = obd_page_dif_generate_buffer(obd_name, folio, pgno,
+							  off, len,
+							  guards + used_no,
+							  guard_no - used_no,
+							  &used, sector_size,
+							  fn);
+			if (unlikely(resend))
+				CDEBUG(D_PAGE | D_HA,
+				       "pga[%u]: used %u pgno %u off %u len %u gen checksum: %*phN\n",
+				       i, used, pgno, off, len,
+				       (int)(used * sizeof(*guards)),
+				       guards + used_no);
+			if (rc)
+				GOTO(out_unmap, rc);
+
+			off = 0;
+			count -= len;
+			nob -= len;
+			used_no += used;
+
+			/* used_no increases with sector_size (512 | 4096) */
+			if (used_no > (guard_no - (PAGE_SIZE / sector_size))) {
+				cfs_crypto_hash_update_page(req,
+						    folio_page(__folio, 0), 0,
+						    used_no * sizeof(*guards));
+				used_no = 0;
+			}
+		}
 	}
+out_unmap:
 	ll_kunmap_local(buffer);
 	if (rc)
 		GOTO(out_hash, rc);
 
-	if (used_number != 0)
+	LASSERTF((used_no * sizeof(*guards)) <= folio_size(__folio),
+		 "Need space for %d guards\n", used_no);
+	if (used_no)
 		cfs_crypto_hash_update_page(req, folio_page(__folio, 0), 0,
-			used_number * sizeof(*guard_start));
+					    used_no * sizeof(*guards));
 
 out_hash:
 	rc2 = cfs_crypto_hash_final(req, (unsigned char *)&cksum, &bufsize);
@@ -1337,7 +1360,7 @@ out:
 }
 #else /* !CONFIG_CRC_T10DIF */
 static int osc_checksum_bulk_t10pi(const char *obd_name, int nob,
-				   size_t pg_count, struct brw_page **pga,
+				   u32 brw_count, struct brw_ext **pga,
 				   int opc, obd_dif_csum_fn *fn,
 				   int sector_size,
 				   u32 *check_sum, bool resend)
@@ -1346,8 +1369,8 @@ static int osc_checksum_bulk_t10pi(const char *obd_name, int nob,
 }
 #endif /* CONFIG_CRC_T10DIF */
 
-static int osc_checksum_bulk(int nob, size_t pg_count,
-			     struct brw_page **pga, int opc,
+static int osc_checksum_bulk(int nob, u32 brw_count,
+			     struct brw_ext **pga, int opc,
 			     enum cksum_types cksum_type,
 			     u32 *cksum)
 {
@@ -1356,7 +1379,7 @@ static int osc_checksum_bulk(int nob, size_t pg_count,
 	unsigned int bufsize;
 	unsigned char cfs_alg = cksum_obd2cfs(cksum_type);
 
-	LASSERT(pg_count > 0);
+	LASSERT(brw_count > 0);
 
 	req = cfs_crypto_hash_init(cfs_alg, NULL, 0);
 	if (IS_ERR(req)) {
@@ -1365,29 +1388,34 @@ static int osc_checksum_bulk(int nob, size_t pg_count,
 		return PTR_ERR(req);
 	}
 
-	while (nob > 0 && pg_count > 0) {
-		unsigned int count =
-			pga[i]->bp_count > nob ? nob : pga[i]->bp_count;
+	for (i = 0; i < brw_count; i++) {
+		struct brw_ext *pg = pga[i];
+		int count = brw_bytes(pg);
+		int off = brw_offset(pg);
+		int n;
 
-		/* corrupt the data before we compute the checksum, to
-		 * simulate an OST->client data error
-		 */
+		if (count > nob)
+			count = nob;
+
 		if (i == 0 && opc == OST_READ &&
 		    CFS_FAIL_CHECK(OBD_FAIL_OSC_CHECKSUM_RECEIVE)) {
-			void *ptr = brw_kmap_local(pga[i]);
-			int off = brw_page_offset(pga[i]);
+			void *ptr = brw_kmap_local(pg, 0);
 
-			memcpy(ptr + off, "bad1", min_t(typeof(nob), 4, nob));
+			memcpy(ptr + off, "bad1", min_t(int, 4, nob));
 			kunmap_local(ptr);
 		}
-		cfs_crypto_hash_update_page(req, brw_folio_page(pga[i]),
-					    brw_page_offset(pga[i]), count);
-		LL_CDEBUG_FOLIO(D_PAGE, pga[i]->bp_folio, "off %d\n",
-				brw_page_offset(pga[i]));
 
-		nob -= pga[i]->bp_count;
-		pg_count--;
-		i++;
+		for (n = 0; n < brw_npgs(pg); n++) {
+			int len = min_t(int, PAGE_SIZE - off, count);
+
+			cfs_crypto_hash_update_page(req, brw_folio_page(pg, n),
+						    off, len);
+			LL_CDEBUG_FOLIO(D_PAGE, brw_folio(pg, n),
+					"brw %d/%d off %d\n", i, n, off);
+			off = 0;
+			count -= len;
+			nob -= len;
+		}
 	}
 
 	bufsize = sizeof(*cksum);
@@ -1404,8 +1432,8 @@ static int osc_checksum_bulk(int nob, size_t pg_count,
 
 static int osc_checksum_bulk_rw(const char *obd_name,
 				enum cksum_types cksum_type,
-				int nob, size_t pg_count,
-				struct brw_page **pga, int opc,
+				int nob, u32 brw_count,
+				struct brw_ext **pga, int opc,
 				u32 *check_sum, bool resend)
 {
 	obd_dif_csum_fn *fn = NULL;
@@ -1416,11 +1444,11 @@ static int osc_checksum_bulk_rw(const char *obd_name,
 	obd_t10_cksum2dif(cksum_type, &fn, &sector_size);
 
 	if (fn)
-		rc = osc_checksum_bulk_t10pi(obd_name, nob, pg_count, pga,
+		rc = osc_checksum_bulk_t10pi(obd_name, nob, brw_count, pga,
 					     opc, fn, sector_size, check_sum,
 					     resend);
 	else
-		rc = osc_checksum_bulk(nob, pg_count, pga, opc, cksum_type,
+		rc = osc_checksum_bulk(nob, brw_count, pga, opc, cksum_type,
 				       check_sum);
 
 	RETURN(rc);
@@ -1508,8 +1536,10 @@ static inline void osc_finalize_bounce_page(struct folio **foliop, s32 *pgno)
 	 * to indicate the cipher folio was allocated by ourselves.
 	 * So we must not free it via llcrypt.
 	 */
-	if (unlikely(!folio || !folio_test_private_2(folio)))
-		return llcrypt_finalize_bounce_page(foliop, pgno);
+	if (unlikely(!folio || !folio_test_private_2(folio))) {
+		llcrypt_finalize_bounce_page(foliop, pgno);
+		return;
+	}
 
 	if (llcrypt_is_bounce_page(folio, *pgno)) {
 		*foliop = llcrypt_pagecache_page(folio, *pgno);
@@ -1533,44 +1563,184 @@ osc_encrypt_pagecache_blocks(const struct inode *inode, pgoff_t index,
 	llcrypt_finalize_bounce_page(folio, pgno)
 #endif
 
-static inline void osc_release_bounce_pages(struct brw_page **pga,
-					    u32 page_count)
+/*
+ * osc_release_bounce_pages() - release encrypted bounce pages from brw_ext
+ * @pga: array of brw folio descriptors
+ * @brw_count: number of entries in @pga
+ * @pa: array of bounce pages to be discarded
+ * @npgs: number of PAGE_SIZE folios described by pga
+ */
+static inline void osc_release_bounce_pages(struct brw_ext **pga, u32 brw_count,
+					    struct folio **pa, u32 npgs)
 {
 #ifdef HAVE_LUSTRE_CRYPTO
-	struct folio **pa = NULL;
-	int i, j = 0;
+	int i = 0;
 
 	if (!pga[0])
 		return;
 
-#ifdef CONFIG_LL_ENCRYPTION
-	if (folio_test_checked(pga[0]->bp_folio)) {
-		OBD_ALLOC_PTR_ARRAY_LARGE(pa, page_count);
-		if (!pa)
-			return;
-	}
-#endif
+	for (i = 0; i < brw_count; i++) {
+		struct brw_ext *brw = pga[i];
 
-	for (i = 0; i < page_count; i++) {
-		/* Bounce pages used by osc_encrypt_pagecache_blocks()
+		/* an empty RPC's placeholder brw_ext has no folio */
+		if (!brw->bp_folio)
+			continue;
+
+		/* Bounce pages used by *_encrypt_pagecache_blocks()
 		 * called from osc_brw_prep_request()
-		 * are identified thanks to the PageChecked flag.
+		 * are identified by the folio_[checked|private_2] flags:
+		 *   checked => folio is encrypted with a bounce page
+		 *   private_2 => bounce folio allocated from obd_pool_*
+		 *
+		 * When brw_is_bounce_split() is true the origin folio is a
+		 * system cache large order folio. All bounce folios will
+		 * point to the same orig_folio.
 		 */
-		if (folio_test_checked(pga[i]->bp_folio)) {
-			if (pa)
-				pa[j++] = pga[i]->bp_folio;
-			osc_finalize_bounce_page(&pga[i]->bp_folio,
-						 &pga[i]->bp_pgno);
+		if (brw_is_bounce_split(brw)) {
+			struct folio *orig_folio = NULL;
+			struct folio *folio;
+			s16 pgno;
+
+			for (pgno = 0; pgno < brw_npgs(brw); pgno++) {
+				folio = brw_folio(brw, pgno);
+
+				if (folio_test_checked(folio)) {
+					s32 tmp = 0;
+
+					osc_finalize_bounce_page(&folio, &tmp);
+					if (!orig_folio)
+						orig_folio = folio;
+				}
+			}
+			/* clear the bounce */
+			brw->bp_folio = orig_folio;
+			brw_clear_encrypted(brw);
+		} else if (folio_test_checked(brw->bp_folio)) {
+			struct folio *folio = brw->bp_folio;
+			s32 pgno = brw_pgno(brw);
+
+			/* PG_checked is also PG_swapcache, so a DIO folio
+			 * that was never bounced can get here
+			 */
+			osc_finalize_bounce_page(&brw->bp_folio, &pgno);
+			if (brw->bp_folio != folio)
+				brw_clear_encrypted(brw);
 		}
-		pga[i]->bp_count -= pga[i]->bp_count_diff;
-		pga[i]->bp_off += pga[i]->bp_off_diff;
+		brw->bp_count -= brw->bp_count_diff;
+		brw->bp_off += brw->bp_off_diff;
+		brw->bp_count_diff = 0;
+		brw->bp_off_diff = 0;
+	}
+	if (pa) {
+#ifdef CONFIG_LL_ENCRYPTION
+		obd_pool_put_folios_array(&pa[npgs], npgs);
+#endif
+		OBD_FREE_PTR_ARRAY_LARGE(pa, npgs * 2);
+	}
+#endif /* HAVE_LUSTRE_CRYPTO */
+}
+
+static inline void osc_desc_add_brw(struct ptlrpc_bulk_desc *desc,
+				    struct brw_ext *pg)
+{
+	const struct ptlrpc_bulk_frag_ops *ops = desc->bd_frag_ops;
+	int off = brw_offset(pg);
+	int count = brw_bytes(pg);
+	int n;
+
+	for (n = 0; n < brw_npgs(pg); n++) {
+		int len = min_t(int, count, PAGE_SIZE - off);
+
+		/* when brw_npgs(pg) > 1 bp_folio could be a large folio
+		 * or bp_bounce could be an array of 0 order folio
+		 */
+		ops->add_kiov_frag(desc, brw_folio_page(pg, n), off, len);
+		count -= len;
+		off = 0;
+	}
+}
+
+static inline int osc_brw_encrypt(const struct inode *inode, bool directio,
+				  struct brw_ext *brwpg, int bpno,
+				  struct folio **pa, int nunits)
+{
+	struct folio **bounce = pa + bpno; /* slice of order 0 folios */
+	struct folio *folio = NULL;
+	int fpgno;
+	int rc = 0;
+
+	LASSERT(brw_npgs(brwpg) > 0);
+
+	for (fpgno = 0; fpgno < brw_npgs(brwpg); fpgno++) {
+		struct folio *dst_folio = pa[bpno + fpgno];
+		int units = min_t(int, PAGE_SIZE, nunits);
+		int pgoff = fpgno + brw_pgno(brwpg);
+		pgoff_t index;
+
+		if (directio)
+			index = oap2cl_page(brw_ext2oap(brwpg))->cp_page_index +
+				fpgno;
+		else
+			index = brwpg->bp_folio->index + pgoff;
+
+		folio = osc_encrypt_pagecache_blocks(inode, index, directio,
+						     brwpg->bp_folio, pgoff,
+						     dst_folio, 0, units, 0,
+						     GFP_NOFS);
+		if (IS_ERR_OR_NULL(folio)) {
+			rc = folio ? PTR_ERR(folio) : -ENOMEM;
+			break;
+		}
+		/* folio is dst_folio with private_2 flag or allocated by
+		 * llcrypt_* or fscrypt_*
+		 */
+		if (folio == dst_folio)
+			LASSERT(folio_test_private_2(folio));
+		if (brw_npgs(brwpg) > 1)
+			bounce[fpgno] = folio;
+		else
+			brwpg->bp_folio = folio;
+		nunits -= units;
 	}
 
-	if (pa) {
-		obd_pool_put_folios_array(pa, j);
-		OBD_FREE_PTR_ARRAY_LARGE(pa, page_count);
+	if (rc) {
+		s16 pgno;
+
+		for (pgno = 0; pgno < fpgno; pgno++) {
+			folio = bounce[pgno];
+
+			/* pool folios stay in @pa for the retry */
+			if (folio_test_private_2(folio)) {
+				folio_clear_private_2(folio);
+				(void)folio_change_private(folio, NULL);
+				folio_clear_private(folio);
+			} else {
+				s32 dummy = 0;
+
+				osc_finalize_bounce_page(&folio, &dummy);
+				bounce[pgno] = NULL;
+			}
+		}
+	} else {
+		/* Set checked flag on bounce folio(s) for disambiguation
+		 * in osc_release_bounce_pages().
+		 * All bounce folios are 0 order, so brw_mark_encrypted()
+		 * keeps the folio offset but stops it being applied to the
+		 * bounce folio.
+		 */
+		if (brw_npgs(brwpg) > 1) {
+			for (fpgno = 0; fpgno < brw_npgs(brwpg); fpgno++)
+				folio_set_checked(bounce[fpgno]);
+			brwpg->bp_bounce = bounce;
+		} else {
+			LASSERT(folio);
+			folio_set_checked(folio);
+			brwpg->bp_folio = folio;
+		}
+		brw_mark_encrypted(brwpg); /* mark bounced */
 	}
-#endif
+
+	return rc;
 }
 
 /* Bulk MD packing changed in 2.16.60 ("LU-19180 ptlrpc: virtual 4k bulk
@@ -1587,18 +1757,20 @@ static inline void osc_release_bounce_pages(struct brw_page **pga,
  * osc_interop_md_offset() - MD0 shrink needed by a pre-2.16.60 server
  * @cli: client obd of the server import
  * @npgs: number of pages in the bulk
- * @pga: pages of the bulk, in offset order
+ * @brw_count: number of entries in @pga
+ * @pga: extents of the bulk, in offset order
  *
  * Return: number of PTLRPC_BULK_INTEROP_PAGE_SIZE pages MD0 must give up so
  * that a pre-2.16.60 server ends MD0 at the same byte this client does.  Zero
  * when the server packs MD0 the same way we do, which is the common case.
  */
 static u32 osc_interop_md_offset(struct client_obd *cli, u32 npgs,
-				 struct brw_page **pga)
+				 u32 brw_count, struct brw_ext **pga)
 {
 	struct obd_connect_data *ocd = &cli->cl_import->imp_connect_data;
 	u64 foffset = pga[0]->bp_off;
-	u32 off0, nob;
+	u32 off0, nob = 0;
+	u32 i;
 
 	/* pre-2.16 servers do not read the offset, so cannot be fixed here */
 	if (!OCD_HAS_FLAG2(ocd, UNALIGNED_DIO))
@@ -1607,15 +1779,13 @@ static u32 osc_interop_md_offset(struct client_obd *cli, u32 npgs,
 	if (ocd->ocd_version >= OSC_MD_INTEROP_FIXED_VERSION)
 		return 0;
 
-	/* fewer than 15 pages of up to 64KiB cannot reach LNET_MTU, and the
-	 * nob calculation below needs npgs >= 2
-	 */
+	/* fewer than 15 pages of up to 64KiB cannot reach LNET_MTU */
 	if (foffset == 0 || npgs < 15)
 		return 0;
 
 	off0 = foffset & (OSC_MD_INTEROP_MAX_PAGE_SIZE - 1);
-	nob = ((npgs - 2) << PAGE_SHIFT) + pga[0]->bp_count +
-	      pga[npgs - 1]->bp_count;
+	for (i = 0; i < brw_count; i++)
+		nob += brw_bytes(pga[i]);
 
 	if ((nob + off0) < LNET_MTU)
 		return 0;
@@ -1625,7 +1795,7 @@ static u32 osc_interop_md_offset(struct client_obd *cli, u32 npgs,
 
 static int
 osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
-		     u32 page_count, struct brw_page **pga,
+		     u32 brw_count, struct brw_ext **pga, u32 npgs,
 		     struct ptlrpc_request **reqp, int resend)
 {
 	struct ptlrpc_request *req;
@@ -1636,19 +1806,21 @@ osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
 	int niocount, i, requested_nob, opc, rc, short_io_size = 0;
 	struct osc_brw_async_args *aa;
 	struct req_capsule *pill;
-	struct brw_page *pg_prev;
+	struct brw_ext *pg_prev;
 	void *short_io_buf;
 	const char *obd_name = cli->cl_import->imp_obd->obd_name;
 	struct inode *inode = NULL;
 	bool directio = false;
 	bool gpu = 0;
 	bool enable_checksum = true;
+	struct folio **pa = NULL;
+	int bpno = 0;
 	struct cl_page *clpage;
 	bool ciphertext = false;
 
 	ENTRY;
 	if (pga[0]->bp_folio) {
-		clpage = oap2cl_page(brw_page2oap(pga[0]));
+		clpage = oap2cl_page(brw_ext2oap(pga[0]));
 		inode = clpage->cp_inode;
 		/* transfer the data as stored, as without the key */
 		ciphertext = clpage->cp_ciphertext;
@@ -1674,35 +1846,35 @@ osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
 
 	if (opc == OST_WRITE && inode && IS_ENCRYPTED(inode) &&
 	    llcrypt_has_encryption_key(inode) && !ciphertext) {
-		struct folio **pa = NULL;
-
-#ifdef CONFIG_LL_ENCRYPTION
-		OBD_ALLOC_PTR_ARRAY_LARGE(pa, page_count);
+		OBD_ALLOC_PTR_ARRAY_LARGE(pa, npgs * 2);
 		if (pa == NULL) {
 			ptlrpc_request_free(req);
 			RETURN(-ENOMEM);
 		}
 
-		rc = obd_pool_get_folios_array(pa, page_count);
+#ifdef CONFIG_LL_ENCRYPTION
+		rc = obd_pool_get_folios_array(pa, npgs);
 		if (rc) {
 			CDEBUG(D_SEC, "failed to allocate from enc pool: %d\n",
 			       rc);
+			OBD_FREE_PTR_ARRAY_LARGE(pa, npgs * 2);
 			ptlrpc_request_free(req);
 			RETURN(rc);
 		}
+		/* reserve a 'clean' set of pointers at the second half */
+		memcpy(&pa[npgs], pa, sizeof(*pa) * npgs);
 #endif
 
-		for (i = 0; i < page_count; i++) {
-			struct brw_page *brwpg = pga[i];
-			struct folio *folio = NULL;
+		for (i = 0; i < brw_count; i++) {
+			struct brw_ext *pg = pga[i];
+			struct folio *origin_folio = pg->bp_folio;
 			bool retried = false;
 			bool lockedbymyself;
-			u32 nunits =
-				(brwpg->bp_off & ~PAGE_MASK) + brwpg->bp_count;
-			pgoff_t index;
+			u32 nunits = min_t(u32, brw_offset(pg) + brw_bytes(pg),
+					   brw_npgs(pg) << PAGE_SHIFT);
 
-retry_encrypt:
 			nunits = round_up(nunits, LUSTRE_ENCRYPTION_UNIT_SIZE);
+retry_encrypt:
 			/* The folio can already be locked when we arrive here.
 			 * This is possible when cl_page_assume/vvp_page_assume
 			 * is stuck on wait_on_page_writeback with folio lock
@@ -1715,69 +1887,44 @@ retry_encrypt:
 			 * part of the user buffer, not the page cache.
 			 */
 			lockedbymyself = !directio &&
-					 folio_trylock(brwpg->bp_folio);
-			if (directio) {
-				clpage = oap2cl_page(brw_page2oap(brwpg));
-				index = clpage->cp_page_index;
-			} else {
-				index = brwpg->bp_folio->index +
-					max(brwpg->bp_pgno, 0);
-			}
-			folio = osc_encrypt_pagecache_blocks(inode, index,
-							     directio,
-							     brwpg->bp_folio,
-							     brwpg->bp_pgno,
-							     pa ? pa[i] : NULL,
-							     0,
-							     nunits, 0,
-							     GFP_NOFS);
+					 folio_trylock(origin_folio);
+			/* NOTE: IN: bp_folio origin OUT: bp_folio is BOUNCE */
+			rc = osc_brw_encrypt(inode, directio, pg, bpno, pa,
+					     nunits);
 			if (lockedbymyself)
-				folio_unlock(brwpg->bp_folio);
-			if (IS_ERR(folio)) {
-				rc = PTR_ERR(folio);
+				folio_unlock(origin_folio);
+			if (rc) {
 				if (rc == -ENOMEM && !retried) {
 					retried = true;
 					rc = 0;
 					goto retry_encrypt;
 				}
-				if (pa) {
-					obd_pool_put_folios_array(
-						pa + i, page_count - i);
-					OBD_FREE_PTR_ARRAY_LARGE(pa,
-								 page_count);
-				}
+				/* prep encryption failed undo bounce */
+				osc_release_bounce_pages(pga, i, pa, npgs);
 				ptlrpc_request_free(req);
 				RETURN(rc);
 			}
-			/* Set checked flag on bounce folio for disambiguation
-			 * in osc_release_bounce_pages(). folio is 0 order
-			 * so toggle the pgno to negative saved and it is not
-			 * used with the bounce folio.
-			 */
-			folio_set_checked(folio);
-			brwpg->bp_folio = folio;
-			brwpg->bp_pgno = -brwpg->bp_pgno;
-			/* there should be no gap in the middle of page array */
-			if (i == page_count - 1) {
-				struct osc_async_page *oap =
-					brw_page2oap(brwpg);
+			bpno += brw_npgs(pg); /* advance bounce page count */
 
-				oa->o_size = oap->oap_count +
-					oap->oap_obj_off + oap->oap_page_off;
+			/* there should be no gap in the middle of page array */
+			if (i == brw_count - 1) {
+				struct osc_async_page *oap = brw_ext2oap(pg);
+
+				oa->o_size = brw_bytes(&oap->oap_brw) +
+					oap->oap_obj_off + oap->oap_page_off +
+					brw_pgoff_bytes(&oap->oap_brw);
 			}
 			/* len is forced to nunits, and relative offset to 0
 			 * so store the old, clear text info
 			 */
-			brwpg->bp_count_diff = nunits - brwpg->bp_count;
-			brwpg->bp_count = nunits;
-			brwpg->bp_off_diff = brwpg->bp_off & ~PAGE_MASK;
-			brwpg->bp_off = brwpg->bp_off & PAGE_MASK;
+			pg->bp_count_diff = nunits + brw_pgoff_bytes(pg) -
+					    pg->bp_count;
+			pg->bp_count = nunits + brw_pgoff_bytes(pg);
+			pg->bp_off_diff = pg->bp_off & ~PAGE_MASK;
+			pg->bp_off = pg->bp_off & PAGE_MASK;
 		}
-
-		if (pa)
-			OBD_FREE_PTR_ARRAY_LARGE(pa, page_count);
 	} else if (opc == OST_WRITE && inode && IS_ENCRYPTED(inode)) {
-		struct osc_async_page *oap = brw_page2oap(pga[0]);
+		struct osc_async_page *oap = brw_ext2oap(pga[0]);
 		struct cl_page *clpage = oap2cl_page(oap);
 		struct cl_object *clobj = clpage->cp_obj;
 		struct cl_attr attr = { 0 };
@@ -1803,24 +1950,27 @@ retry_encrypt:
 			oa->o_size = attr.cat_size;
 	} else if (opc == OST_READ && inode && IS_ENCRYPTED(inode) &&
 		   ll_has_encryption_key(inode) && !ciphertext) {
-		for (i = 0; i < page_count; i++) {
-			struct brw_page *pg = pga[i];
-			u32 nunits = brw_page_offset(pg) + pg->bp_count;
+		for (i = 0; i < brw_count; i++) {
+			struct brw_ext *pg = pga[i];
+			u32 nunits = brw_npgs(pg) << PAGE_SHIFT;
 
+			if (!(pg->bp_flag & OBD_BRW_SYS_CACHE))
+				nunits = brw_offset(pg) + pg->bp_count;
 			nunits = round_up(nunits, LUSTRE_ENCRYPTION_UNIT_SIZE);
 			/* count/off are forced to cover the whole encryption
 			 * unit size so that all encrypted data is stored on the
 			 * OST, so adjust bp_{count,off}_diff for the size of
 			 * the clear text.
 			 */
-			pg->bp_count_diff = nunits - pg->bp_count;
-			pg->bp_count = nunits;
+			pg->bp_count_diff = nunits + brw_pgoff_bytes(pg) -
+					    pg->bp_count;
+			pg->bp_count = nunits + brw_pgoff_bytes(pg);
 			pg->bp_off_diff = pg->bp_off & ~PAGE_MASK;
 			pg->bp_off = pg->bp_off & PAGE_MASK;
 		}
 	}
 
-	for (niocount = i = 1; i < page_count; i++) {
+	for (niocount = i = 1; i < brw_count; i++) {
 		if (!can_merge_pages(pga[i - 1], pga[i]))
 			niocount++;
 	}
@@ -1830,8 +1980,8 @@ retry_encrypt:
 	req_capsule_set_size(pill, &RMF_NIOBUF_REMOTE, RCL_CLIENT,
 			     niocount * sizeof(*niobuf));
 
-	for (i = 0; i < page_count; i++) {
-		short_io_size += pga[i]->bp_count;
+	for (i = 0; i < brw_count; i++) {
+		short_io_size += brw_bytes(pga[i]);
 		if (!inode || !IS_ENCRYPTED(inode) ||
 		    !ll_has_encryption_key(inode) || ciphertext) {
 			pga[i]->bp_count_diff = 0;
@@ -1839,7 +1989,7 @@ retry_encrypt:
 		}
 	}
 
-	if (brw_page2oap(pga[0])->oap_brw_flags & OBD_BRW_RDMA_ONLY) {
+	if (brw_ext2oap(pga[0])->oap_brw.bp_flag & OBD_BRW_RDMA_ONLY) {
 		enable_checksum = false;
 		short_io_size = 0;
 		gpu = 1;
@@ -1864,6 +2014,9 @@ retry_encrypt:
 
 	rc = ptlrpc_request_pack(req, LUSTRE_OST_VERSION, opc);
 	if (rc) {
+		/* undo any encryption bounce */
+		osc_release_bounce_pages(pga, brw_count, pa, npgs);
+		pa = NULL;
 		ptlrpc_request_free(req);
 		RETURN(rc);
 	}
@@ -1881,8 +2034,7 @@ retry_encrypt:
 		goto no_bulk;
 	}
 
-	desc = ptlrpc_prep_bulk_imp(req, page_count,
-		cli->cl_import->imp_connect_data.ocd_brw_size >> LNET_MTU_BITS,
+	desc = ptlrpc_prep_bulk_imp(req, npgs, osc_max_brw_imp(cli),
 		(opc == OST_WRITE ? PTLRPC_BULK_GET_SOURCE :
 			PTLRPC_BULK_PUT_SINK),
 		OST_BULK_PORTAL,
@@ -1892,7 +2044,7 @@ retry_encrypt:
 		GOTO(out, rc = -ENOMEM);
 	/* NB request now owns desc and will free it when it gets freed */
 	desc->bd_is_rdma = gpu;
-	desc->bd_md_offset = osc_interop_md_offset(cli, page_count, pga);
+	desc->bd_md_offset = osc_interop_md_offset(cli, npgs, brw_count, pga);
 no_bulk:
 	body = osc_pack_req_body(req, oa);
 	ioobj = req_capsule_client_get(pill, &RMF_OBD_IOOBJ);
@@ -1934,53 +2086,68 @@ no_bulk:
 		}
 	}
 
-	LASSERT(page_count > 0);
+	LASSERT(brw_count > 0);
 	pg_prev = pga[0];
-	for (requested_nob = i = 0; i < page_count; i++, niobuf++) {
-		struct brw_page *pg = pga[i];
+
+	for (requested_nob = i = 0; i < brw_count; i++, niobuf++) {
+		struct brw_ext *pg = pga[i];
 		int poff = pg->bp_off & ~PAGE_MASK;
 
 		LASSERT(pg->bp_count > 0);
-		/* make sure there is no gap in the middle of page array */
-		LASSERTF(page_count == 1 ||
-			 (ergo(i == 0, poff + pg->bp_count == PAGE_SIZE) &&
-			  ergo(i > 0 && i < page_count - 1,
-			       poff == 0 && pg->bp_count == PAGE_SIZE)   &&
-			  ergo(i == page_count - 1, poff == 0)),
-			 "i: %d/%d pg: %px off: %llu, count: %u\n",
-			 i, page_count, pg, pg->bp_off, pg->bp_count);
+		/* make sure there is no gap in the middle of folio array */
+		LASSERTF(brw_count == 1 ||
+			 (ergo(i == 0, poff + pg->bp_count == brw_size(pg)) &&
+			  ergo(i > 0 && i < brw_count - 1,
+			       poff == 0 && pg->bp_count == brw_size(pg)) &&
+			  ergo(i == brw_count - 1, poff == 0)),
+			 "i:%d/%d pg:%px f:%px bp_off:%llu, bp_pgoff:%d poff:%d bp_count:%u size:%zu npgs:%d\n",
+			 i, brw_count, pg, pg->bp_folio,
+			 pg->bp_off, pg->bp_pgoff, poff,
+			 pg->bp_count, brw_size(pg), brw_npgs(pg));
 		LASSERTF(i == 0 || pg->bp_off > pg_prev->bp_off,
-			 "i %d p_c %u pg %px [pri %px ind %lu] off %llu prev_pg %px [pri %px ind %lu] off %llu\n",
-			 i, page_count,
-			 pg->bp_folio, folio_get_private(pg->bp_folio),
-			 pg->bp_folio->index, pg->bp_off,
-			 pg_prev->bp_folio,
-			 folio_get_private(pg_prev->bp_folio),
-			 pg_prev->bp_folio->index, pg_prev->bp_off);
+			 "i %d p_c %u pg %px [pri %px ind %lu] bp_off %llu prev_pg %px [pri %px ind %lu] bp_off %llu\n",
+			 i, brw_count, brw_folio(pg, 0),
+			 folio_get_private(brw_folio(pg, 0)),
+			 brw_folio(pg, 0)->index, pg->bp_off,
+			 brw_folio(pg_prev, 0),
+			 folio_get_private(brw_folio(pg_prev, 0)),
+			 brw_folio(pg_prev, 0)->index, pg_prev->bp_off);
 		LASSERT((pga[0]->bp_flag & OBD_BRW_SRVLOCK) ==
 			(pg->bp_flag & OBD_BRW_SRVLOCK));
 		if (short_io_size != 0 && opc == OST_WRITE) {
-			unsigned char *ptr = brw_kmap_local(pg);
+			int off = brw_offset(pg);
+			int count = brw_bytes(pg);
+			int at = requested_nob;
+			int n;
 
-			LASSERT(short_io_size >= requested_nob + pg->bp_count);
-			memcpy(short_io_buf + requested_nob,
-			       ptr + poff,
-			       pg->bp_count);
-			kunmap_local(ptr);
+			LASSERT(short_io_size >= requested_nob + count);
+
+			for (n = 0; n < brw_npgs(pg); n++) {
+				int len = min_t(int, PAGE_SIZE - off, count);
+				void *ptr = brw_kmap_local(pg, n);
+
+				memcpy(short_io_buf + at, ptr + off, len);
+				kunmap_local(ptr);
+
+				off = 0;
+				count -= len;
+				at += len;
+			}
 		} else if (short_io_size == 0) {
-			desc->bd_frag_ops->add_kiov_frag(desc,
-						brw_folio_page(pg),
-						poff, pg->bp_count);
+			osc_desc_add_brw(desc, pg);
 		}
-		requested_nob += pg->bp_count;
+		requested_nob += brw_bytes(pg);
 
 		if (i > 0 && can_merge_pages(pg_prev, pg)) {
 			niobuf--;
-			niobuf->rnb_len += pg->bp_count;
+			niobuf->rnb_len += brw_bytes(pg);
 		} else {
-			niobuf->rnb_offset = pg->bp_off;
-			niobuf->rnb_len    = pg->bp_count;
-			niobuf->rnb_flags  = pg->bp_flag;
+			u32 ignore = OBD_BRW_ENCRYPTED | OBD_BRW_SYS_CACHE;
+			u32 pgbytes = (pg->bp_pgoff << PAGE_SHIFT);
+
+			niobuf->rnb_offset = pg->bp_off + pgbytes;
+			niobuf->rnb_len    = brw_bytes(pg);
+			niobuf->rnb_flags  = pg->bp_flag & ~ignore;
 		}
 		pg_prev = pg;
 		if (CFS_FAIL_CHECK(OBD_FAIL_OSC_MARK_COMPRESSED))
@@ -2042,7 +2209,7 @@ no_bulk:
 			body->oa.o_valid |= OBD_MD_FLCKSUM | OBD_MD_FLFLAGS;
 
 			rc = osc_checksum_bulk_rw(obd_name, cksum_type,
-						  requested_nob, page_count,
+						  requested_nob, brw_count,
 						  pga, OST_WRITE,
 						  &body->oa.o_cksum, resend);
 			if (rc < 0) {
@@ -2089,9 +2256,11 @@ no_bulk:
 	aa->aa_oa = oa;
 	aa->aa_requested_nob = requested_nob;
 	aa->aa_nio_count = niocount;
-	aa->aa_page_count = page_count;
+	aa->aa_brw_count = brw_count;
+	aa->aa_npgs = npgs;
 	aa->aa_resends = 0;
 	aa->aa_ppga = pga;
+	aa->aa_pa = pa;
 	aa->aa_cli = cli;
 	INIT_LIST_HEAD(&aa->aa_oaps);
 
@@ -2103,17 +2272,19 @@ no_bulk:
 	RETURN(0);
 
 out:
+	/* -ENOMEM or checksum failure ... undo bounce */
+	osc_release_bounce_pages(pga, brw_count, pa, npgs);
+	pa = NULL;
 	ptlrpc_req_put(req);
 	RETURN(rc);
 }
 
-static void dump_all_bulk_pages(struct obdo *oa, __u32 page_count,
-				struct brw_page **pga, __u32 server_cksum,
+static void dump_all_bulk_pages(struct obdo *oa, __u32 brw_count,
+				struct brw_ext **pga, __u32 server_cksum,
 				__u32 client_cksum)
 {
 	char *dbgcksum_file_name;
 	struct file *filp;
-	unsigned int len;
 	int rc, i;
 	char *buf;
 
@@ -2131,8 +2302,8 @@ static void dump_all_bulk_pages(struct obdo *oa, __u32 page_count,
 		 oa->o_valid & OBD_MD_FLFID ? oa->o_parent_seq : 0ULL,
 		 oa->o_valid & OBD_MD_FLFID ? oa->o_parent_oid : 0,
 		 oa->o_valid & OBD_MD_FLFID ? oa->o_parent_ver : 0,
-		 pga[0]->bp_off,
-		 pga[page_count-1]->bp_off + pga[page_count-1]->bp_count - 1,
+		 pga[0]->bp_off + brw_pgoff_bytes(pga[0]),
+		 pga[brw_count - 1]->bp_off + pga[brw_count - 1]->bp_count - 1,
 		 client_cksum, server_cksum);
 	CWARN("%s: dumping checksum data\n", dbgcksum_file_name);
 	filp = filp_open(dbgcksum_file_name,
@@ -2149,22 +2320,32 @@ static void dump_all_bulk_pages(struct obdo *oa, __u32 page_count,
 		OBD_FREE(dbgcksum_file_name, PATH_MAX);
 		return;
 	}
+	for (rc = 0, i = 0; i < brw_count && rc >= 0; i++) {
+		struct brw_ext *pg = pga[i];
+		int count = brw_bytes(pg);
+		int fpgno;
 
-	for (i = 0; i < page_count; i++) {
-		len = pga[i]->bp_count;
-		buf = ll_kmap_local_folio(pga[i]->bp_folio,
-					  brw_pgno(pga[i]) << PAGE_SHIFT);
-		while (len != 0) {
-			rc = kernel_write(filp, buf, len, &filp->f_pos);
-			if (rc < 0) {
-				CERROR("%s: wanted to write %u but got error: rc = %d\n",
-				       dbgcksum_file_name, len, rc);
-				break;
+		for (fpgno = 0; fpgno < brw_npgs(pg); fpgno++) {
+			int len = min_t(int, PAGE_SIZE, count);
+			int off = 0;
+
+			buf = brw_ll_kmap_local(pg, fpgno);
+			while (off < len) {
+				rc = kernel_write(filp, buf + off,
+						  len - off, &filp->f_pos);
+				if (rc < 0) {
+					CERROR("%s: wanted to write %u but got error: rc = %d\n",
+					       dbgcksum_file_name, len - off,
+					       rc);
+					break;
+				}
+				off += rc;
 			}
-			len -= rc;
-			buf += rc;
+			ll_kunmap_local(buf);
+			count -= len;
+			if (rc < 0)
+				break;
 		}
-		ll_kunmap_local(buf);
 	}
 
 	rc = vfs_fsync_range(filp, 0, LLONG_MAX, 1);
@@ -2195,7 +2376,7 @@ check_write_checksum(struct obdo *oa, const struct lnet_processid *peer,
 	}
 
 	if (aa->aa_cli->cl_checksum_dump)
-		dump_all_bulk_pages(oa, aa->aa_page_count, aa->aa_ppga,
+		dump_all_bulk_pages(oa, aa->aa_brw_count, aa->aa_ppga,
 				    server_cksum, client_cksum);
 
 	cksum_type = obd_cksum_type_unpack(oa->o_valid & OBD_MD_FLFLAGS ?
@@ -2224,11 +2405,11 @@ check_write_checksum(struct obdo *oa, const struct lnet_processid *peer,
 
 	if (fn)
 		rc = osc_checksum_bulk_t10pi(obd_name, aa->aa_requested_nob,
-					     aa->aa_page_count, aa->aa_ppga,
+					     aa->aa_brw_count, aa->aa_ppga,
 					     OST_WRITE, fn, sector_size,
 					     &new_cksum, true);
 	else
-		rc = osc_checksum_bulk(aa->aa_requested_nob, aa->aa_page_count,
+		rc = osc_checksum_bulk(aa->aa_requested_nob, aa->aa_brw_count,
 				       aa->aa_ppga, OST_WRITE, cksum_type,
 				       &new_cksum);
 
@@ -2248,13 +2429,89 @@ check_write_checksum(struct obdo *oa, const struct lnet_processid *peer,
 		       oa->o_valid & OBD_MD_FLFID ? oa->o_parent_seq : (__u64)0,
 		       oa->o_valid & OBD_MD_FLFID ? oa->o_parent_oid : 0,
 		       oa->o_valid & OBD_MD_FLFID ? oa->o_parent_ver : 0,
-		       POSTID(&oa->o_oi), aa->aa_ppga[0]->bp_off,
-		       aa->aa_ppga[aa->aa_page_count - 1]->bp_off +
-		       aa->aa_ppga[aa->aa_page_count-1]->bp_count - 1,
+		       POSTID(&oa->o_oi),
+		       aa->aa_ppga[0]->bp_off +
+		       brw_pgoff_bytes(aa->aa_ppga[0]),
+		       aa->aa_ppga[aa->aa_brw_count - 1]->bp_off +
+		       aa->aa_ppga[aa->aa_brw_count - 1]->bp_count - 1,
 		       client_cksum,
 		       obd_cksum_type_unpack(aa->aa_oa->o_flags),
 		       server_cksum, cksum_type, new_cksum);
 	return 1;
+}
+
+/* decrypt a single page of a brw_ext */
+static inline int osc_brw_decrypt_lunit(struct brw_ext *pg,
+					struct cl_page *cl_page,
+					int fpgno, unsigned int offs)
+{
+	u64 lblk_num;
+	const unsigned int lunit = LUSTRE_ENCRYPTION_UNIT_SIZE;
+	int blockbits = 0;
+	unsigned int blocksize = 0;
+	int rc = 0;
+
+	if (cl_page->cp_type == CPT_TRANSIENT && cl_page->cp_inode) {
+		cl_page = oap2cl_page(brw_ext2oap(pg));
+		blockbits = cl_page->cp_inode->i_blkbits;
+		blocksize = 1u << blockbits;
+		lblk_num = ((u64)(cl_page->cp_page_index) <<
+			   (PAGE_SHIFT - blockbits)) + (offs >> blockbits);
+	}
+
+	if (blockbits) {
+		/* This is direct IO case. Directly call
+		 * decrypt function that takes inode as
+		 * input parameter. Page does not need
+		 * to be locked.
+		 */
+		unsigned int i;
+
+		for (i = offs; i < offs + lunit; i += blocksize, lblk_num++) {
+			rc = llcrypt_decrypt_block_inplace(cl_page->cp_inode,
+						brw_folio_page(pg, fpgno),
+						blocksize, i, lblk_num);
+			if (rc)
+				break;
+		}
+		return rc;
+	}
+	return llcrypt_decrypt_pagecache_blocks(brw_folio(pg, fpgno),
+						brw_pgno(pg) + fpgno, lunit,
+						offs);
+}
+
+/* decrypt a brw_ext, note PAGE_SIZE maybe 4k or 64k while
+ * LUSTRE_ENCRYPTION_UNIT_SIZE is fixed at 4k so 64k pages needs multiple
+ * passes to fully decrypt a PAGE_SIZE chunk.
+ */
+static inline int osc_brw_decrypt(struct brw_ext *pg, struct cl_page *cl_page)
+{
+	const unsigned int lunit = LUSTRE_ENCRYPTION_UNIT_SIZE;
+	bool empty = true;
+	int rc = 0;
+	int fpgno;
+
+	for (fpgno = 0; fpgno < brw_npgs(pg); fpgno++) {
+		struct folio *folio = brw_folio(pg, fpgno);
+		unsigned int offs;
+
+		for (offs = 0; offs < PAGE_SIZE; offs += lunit) {
+			/* a zero unit is a hole, leave it as 0s */
+			if (is_empty_folio(folio, brw_pgno(pg) + fpgno, offs,
+					   lunit))
+				continue;
+			empty = false;
+			rc = osc_brw_decrypt_lunit(pg, cl_page, fpgno, offs);
+			if (rc)
+				GOTO(out, rc);
+		}
+	}
+	/* tell upper layers (ex: ll_io_zero_page) that it is all a hole */
+	if (empty)
+		folio_clear_private_2(brw_folio(pg, 0));
+out:
+	return rc;
 }
 
 /* Note rc enters this function as number of bytes transferred */
@@ -2268,8 +2525,7 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 	struct ost_body *body;
 	u32 client_cksum = 0;
 	struct inode *inode = NULL;
-	unsigned int blockbits = 0, blocksize = 0;
-	struct cl_page *clpage;
+	struct cl_page *cl_page;
 
 	ENTRY;
 
@@ -2324,7 +2580,7 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 			RETURN(-EAGAIN);
 
 		rc = check_write_rcs(req, aa->aa_requested_nob,
-				     aa->aa_nio_count, aa->aa_page_count,
+				     aa->aa_nio_count, aa->aa_brw_count,
 				     aa->aa_ppga);
 		GOTO(out, rc);
 	}
@@ -2356,35 +2612,45 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 
 	if (req->rq_bulk == NULL) {
 		/* short io */
-		int nob, pg_count, i = 0;
+		int nob, brw_count, i = 0;
 		unsigned char *buf;
 
 		CDEBUG(D_CACHE, "Using short io read, size %d\n", rc);
-		pg_count = aa->aa_page_count;
+		brw_count = aa->aa_brw_count;
 		buf = req_capsule_server_sized_get(&req->rq_pill, &RMF_SHORT_IO,
 						   rc);
+		/* copy buf into brw_ext array */
 		nob = rc;
-		while (nob > 0 && pg_count > 0) {
-			unsigned char *ptr;
-			int count = aa->aa_ppga[i]->bp_count > nob ?
-				    nob : aa->aa_ppga[i]->bp_count;
+		for (i = 0; i < brw_count && nob > 0; i++) {
+			struct brw_ext *pg = aa->aa_ppga[i];
+			int count = brw_bytes(pg);
+			int off = brw_offset(pg);
+			int n;
 
-			CDEBUG(D_CACHE, "page %p count %d\n",
-			       aa->aa_ppga[i]->bp_folio, count);
-			ptr = brw_kmap_local(aa->aa_ppga[i]);
-			memcpy(ptr + (aa->aa_ppga[i]->bp_off & ~PAGE_MASK), buf,
-			       count);
-			kunmap_local((void *) ptr);
+			if (count > nob)
+				count = nob;
 
-			buf += count;
-			nob -= count;
-			i++;
-			pg_count--;
+			for (n = 0; n < brw_npgs(pg) && nob > 0; n++) {
+				int len = min_t(int, PAGE_SIZE - off, count);
+				unsigned char *ptr;
+
+				CDEBUG(D_CACHE, "page %p off %d len %d\n",
+				       brw_folio_page(pg, n), off, len);
+
+				ptr = brw_kmap_local(pg, n);
+				memcpy(ptr + off, buf, len);
+				kunmap_local((void *) ptr);
+
+				off = 0;
+				buf += len;
+				count -= len;
+				nob -= len;
+			}
 		}
 	}
 
 	if (rc < aa->aa_requested_nob)
-		handle_short_read(rc, aa->aa_page_count, aa->aa_ppga);
+		handle_short_read(rc, aa->aa_brw_count, aa->aa_ppga);
 
 	if (body->oa.o_valid & OBD_MD_FLCKSUM) {
 		u32 server_cksum = body->oa.o_cksum;
@@ -2397,7 +2663,7 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 
 		cksum_type = obd_cksum_type_unpack(o_flags);
 		rc = osc_checksum_bulk_rw(obd_name, cksum_type, nob,
-					  aa->aa_page_count, aa->aa_ppga,
+					  aa->aa_brw_count, aa->aa_ppga,
 					  OST_READ, &client_cksum, false);
 		if (rc < 0)
 			GOTO(out, rc);
@@ -2411,15 +2677,15 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 		if (server_cksum != client_cksum) {
 			struct ost_body *clbody;
 			__u32 client_cksum2;
-			u32 page_count = aa->aa_page_count;
+			u32 nbrw = aa->aa_brw_count;
 
 			osc_checksum_bulk_rw(obd_name, cksum_type, nob,
-					     page_count, aa->aa_ppga,
+					     nbrw, aa->aa_ppga,
 					     OST_READ, &client_cksum2, true);
 			clbody = req_capsule_client_get(&req->rq_pill,
 							&RMF_OST_BODY);
 			if (cli->cl_checksum_dump)
-				dump_all_bulk_pages(&clbody->oa, page_count,
+				dump_all_bulk_pages(&clbody->oa, nbrw,
 						    aa->aa_ppga, server_cksum,
 						    client_cksum);
 
@@ -2433,9 +2699,10 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 				       clbody->oa.o_valid & OBD_MD_FLFID ?
 					clbody->oa.o_parent_ver : 0,
 				       POSTID(&body->oa.o_oi),
-				       aa->aa_ppga[0]->bp_off,
-				       aa->aa_ppga[page_count-1]->bp_off +
-				       aa->aa_ppga[page_count-1]->bp_count - 1,
+				       aa->aa_ppga[0]->bp_off +
+				       brw_pgoff_bytes(aa->aa_ppga[0]),
+				       aa->aa_ppga[nbrw - 1]->bp_off +
+				       aa->aa_ppga[nbrw - 1]->bp_count - 1,
 				       client_cksum, client_cksum2,
 				       server_cksum, cksum_type);
 			aa->aa_oa->o_cksum = client_cksum;
@@ -2463,12 +2730,8 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 		GOTO(out, rc);
 
 	/* get the inode from the first cl_page */
-	clpage = oap2cl_page(brw_page2oap(aa->aa_ppga[0]));
-	inode = clpage->cp_inode;
-	if (clpage->cp_type == CPT_TRANSIENT && inode) {
-		blockbits = inode->i_blkbits;
-		blocksize = 1 << blockbits;
-	}
+	cl_page = oap2cl_page(brw_ext2oap(aa->aa_ppga[0]));
+	inode = cl_page->cp_inode;
 	if (inode && IS_ENCRYPTED(inode)) {
 		int idx;
 
@@ -2477,73 +2740,15 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 			       (u64)inode->i_ino);
 			GOTO(out, rc);
 		}
-		for (idx = 0; idx < aa->aa_page_count; idx++) {
-			struct brw_page *brwpg = aa->aa_ppga[idx];
-			unsigned int offs = 0;
-			bool empty = true;
+		for (idx = 0; idx < aa->aa_brw_count; idx++) {
+			struct cl_page *clpage;
 
-			clpage = oap2cl_page(brw_page2oap(brwpg));
+			clpage = oap2cl_page(brw_ext2oap(aa->aa_ppga[idx]));
 			if (clpage->cp_ciphertext)
 				continue;
-
-			while (offs < PAGE_SIZE) {
-				/* A zero unit is a hole: leave it as 0s and
-				 * skip it, but keep decrypting the rest of
-				 * the page.  The hole can be smaller than a
-				 * page when PAGE_SIZE is larger than
-				 * LUSTRE_ENCRYPTION_UNIT_SIZE.
-				 */
-				if (is_empty_folio(brwpg->bp_folio,
-						   brw_pgno(brwpg), offs,
-				    LUSTRE_ENCRYPTION_UNIT_SIZE)) {
-					offs += LUSTRE_ENCRYPTION_UNIT_SIZE;
-					continue;
-				}
-				empty = false;
-
-				if (blockbits) {
-					/* This is direct IO case. Directly call
-					 * decrypt function that takes inode as
-					 * input parameter. Page does not need
-					 * to be locked.
-					 */
-					u64 lblk_num;
-					unsigned int i;
-
-					lblk_num =
-						((u64)(clpage->cp_page_index) <<
-						(PAGE_SHIFT - blockbits)) +
-						(offs >> blockbits);
-					for (i = offs; i < offs +
-					     LUSTRE_ENCRYPTION_UNIT_SIZE;
-					     i += blocksize, lblk_num++) {
-						rc =
-						  llcrypt_decrypt_block_inplace(
-							  inode,
-							  brw_folio_page(brwpg),
-							  blocksize, i,
-							  lblk_num);
-						if (rc)
-							break;
-					}
-				} else {
-					rc = llcrypt_decrypt_pagecache_blocks(
-						brwpg->bp_folio, brwpg->bp_pgno,
-						LUSTRE_ENCRYPTION_UNIT_SIZE,
-						offs);
-				}
-				if (rc)
-					GOTO(out, rc);
-
-				offs += LUSTRE_ENCRYPTION_UNIT_SIZE;
-			}
-
-			/* If the whole page is empty, forward that info to
-			 * upper layers (ll_io_zero_page) by clearing
-			 * PagePrivate2.
-			 */
-			if (empty)
-				folio_clear_private_2(brwpg->bp_folio);
+			rc = osc_brw_decrypt(aa->aa_ppga[idx], cl_page);
+			if (rc)
+				GOTO(out, rc);
 		}
 	}
 
@@ -2560,6 +2765,8 @@ static int osc_brw_redo_request(struct ptlrpc_request *request,
 {
 	struct ptlrpc_request *new_req;
 	struct osc_brw_async_args *new_aa;
+	struct osc_brw_async_args *forward_args;
+	struct folio **forward_pa;
 
 	ENTRY;
 	/* The below message is checked in replay-ost-single.sh test_8ae */
@@ -2567,16 +2774,19 @@ static int osc_brw_redo_request(struct ptlrpc_request *request,
 		  "redo for recoverable error %d", rc);
 
 	rc = osc_brw_prep_request(lustre_msg_get_opc(request->rq_reqmsg) ==
-				OST_WRITE ? OBD_BRW_WRITE : OBD_BRW_READ,
-				  aa->aa_cli, aa->aa_oa, aa->aa_page_count,
-				  aa->aa_ppga, &new_req, 1);
+				  OST_WRITE ? OBD_BRW_WRITE : OBD_BRW_READ,
+				  aa->aa_cli, aa->aa_oa, aa->aa_brw_count,
+				  aa->aa_ppga, aa->aa_npgs, &new_req, 1);
 	if (rc)
 		RETURN(rc);
-
 
 	LASSERTF(request == aa->aa_request,
 		 "request %p != aa_request %p\n",
 		 request, aa->aa_request);
+	/* if new_req has allocated bounce folios it needs to be forwarded */
+	forward_args = ptlrpc_req_async_args(forward_args, new_req);
+	forward_pa = forward_args->aa_pa;
+
 	/* New request takes over pga and oaps from old request.
 	 * Note that copying a list_head doesn't work, need to move it...
 	 */
@@ -2602,6 +2812,8 @@ static int osc_brw_redo_request(struct ptlrpc_request *request,
 	INIT_LIST_HEAD(&new_aa->aa_exts);
 	list_splice_init(&aa->aa_exts, &new_aa->aa_exts);
 	new_aa->aa_resends = aa->aa_resends;
+	/* also propagate the bounce folio array for later disposal */
+	new_aa->aa_pa = forward_pa;
 
 	if (aa->aa_request) {
 		ptlrpc_req_put(aa->aa_request);
@@ -2625,10 +2837,10 @@ static int osc_brw_redo_request(struct ptlrpc_request *request,
  * insertion sort that swaps elements that are strides apart, shrinking the
  * stride down until its '1' and the array is sorted.
  */
-static void sort_brw_pages(struct brw_page **array, int num)
+static void sort_brw_exts(struct brw_ext **array, int num)
 {
 	int stride, i, j;
-	struct brw_page *tmp;
+	struct brw_ext *tmp;
 
 	if (num == 1)
 		return;
@@ -2650,7 +2862,7 @@ static void sort_brw_pages(struct brw_page **array, int num)
 	} while (stride > 1);
 }
 
-static void osc_release_ppga(struct brw_page **ppga, size_t count)
+static void osc_release_ppga(struct brw_ext **ppga, size_t count)
 {
 	LASSERT(ppga != NULL);
 	OBD_FREE_PTR_ARRAY_LARGE(ppga, count);
@@ -3042,8 +3254,9 @@ static int brw_interpret(const struct lu_env *env,
 	}
 
 	/* restore clear text pages */
-	osc_release_bounce_pages(aa->aa_ppga, aa->aa_page_count);
-
+	osc_release_bounce_pages(aa->aa_ppga, aa->aa_brw_count,
+				 aa->aa_pa, aa->aa_npgs);
+	aa->aa_pa = NULL;
 	/*
 	 * When server returns -EINPROGRESS, client should always retry
 	 * regardless of the number of times the bulk was resent already.
@@ -3070,7 +3283,7 @@ static int brw_interpret(const struct lu_env *env,
 			rc = -EIO;
 	}
 
-	last = brw_page2oap(aa->aa_ppga[aa->aa_page_count - 1]);
+	last = brw_ext2oap(aa->aa_ppga[aa->aa_brw_count - 1]);
 	obj = osc2cl(ext->oe_obj);
 	loi = cl2osc(obj)->oo_oinfo;
 	srvlock = oap2osc_page(last)->ops_srvlock;
@@ -3107,8 +3320,10 @@ static int brw_interpret(const struct lu_env *env,
 		}
 
 		if (lustre_msg_get_opc(req->rq_reqmsg) == OST_WRITE) {
-			loff_t last_off = last->oap_count + last->oap_obj_off +
-				last->oap_page_off;
+			loff_t last_off = brw_bytes(&last->oap_brw) +
+					  last->oap_obj_off +
+					  last->oap_page_off +
+					  brw_pgoff_bytes(&last->oap_brw);
 
 			/* Change file size if this is an out of quota or
 			 * direct IO write and it extends the file size
@@ -3184,7 +3399,7 @@ static int brw_interpret(const struct lu_env *env,
 		       req->rq_bulk->bd_nob_transferred);
 
 	start_time = aa->aa_start_time;
-	osc_release_ppga(aa->aa_ppga, aa->aa_page_count);
+	osc_release_ppga(aa->aa_ppga, aa->aa_brw_count);
 	ptlrpc_lprocfs_brw(req, transferred);
 
 	spin_lock(&cli->cl_loi_list_lock);
@@ -3203,7 +3418,7 @@ static int brw_interpret(const struct lu_env *env,
 		/* binary convertion, must convert to decimal for display */
 		ktime_t latency = ktime_sub(completion_time, start_time);
 		unsigned int latency_us = ktime_to_ns(latency) >> 10 ?: 1;
-		u32 page_count = aa->aa_page_count;
+		u32 npgs = aa->aa_npgs;
 		int idx;
 
 		if (lustre_msg_get_opc(req->rq_reqmsg) == OST_WRITE) {
@@ -3211,8 +3426,8 @@ static int brw_interpret(const struct lu_env *env,
 					      latency_us);
 
 			/* Update latency by size histogram */
-			if (cli->cl_write_io_latency_by_size && page_count) {
-				idx = fls(page_count) - 1;
+			if (cli->cl_write_io_latency_by_size && npgs) {
+				idx = fls(npgs) - 1;
 				lprocfs_oh_tally_log2(
 					&cli->cl_write_io_latency_by_size[idx],
 					latency_us);
@@ -3222,14 +3437,14 @@ static int brw_interpret(const struct lu_env *env,
 					      latency_us);
 
 			/* Update latency by size histogram */
-			if (cli->cl_read_io_latency_by_size && page_count) {
-				idx = fls(page_count) - 1;
+			if (cli->cl_read_io_latency_by_size && npgs) {
+				idx = fls(npgs) - 1;
 				lprocfs_oh_tally_log2(
 					&cli->cl_read_io_latency_by_size[idx],
 					latency_us);
 			}
-			if (rc == 0 && page_count)
-				osc_read_rtt_update(cli, page_count, latency);
+			if (rc == 0 && npgs)
+				osc_read_rtt_update(cli, npgs, latency);
 		}
 	}
 	osc_wake_cache_waiters(cli);
@@ -3278,7 +3493,7 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 {
 	struct ptlrpc_request *req = NULL;
 	struct osc_extent *ext;
-	struct brw_page **pga = NULL;
+	struct brw_ext **pga = NULL;
 	struct osc_brw_async_args *aa = NULL;
 	struct obdo *oa = NULL;
 	struct osc_async_page *oap;
@@ -3289,7 +3504,8 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 	/* '1' for consistency with code that checks !mpflag to restore */
 	int mpflag = 1;
 	int mem_tight = 0;
-	int page_count = 0;
+	int brw_count = 0;
+	int npgs = 0;
 	bool soft_sync = false;
 	bool ndelay = false;
 	bool soft_tmo = false;
@@ -3310,7 +3526,7 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 		LASSERT(ext->oe_state == OES_RPC);
 		mem_tight |= ext->oe_memalloc;
 		grant += ext->oe_grants;
-		page_count += ext->oe_nr_pages;
+		brw_count += ext->oe_nr_oap;
 		layout_version = max(layout_version, ext->oe_layout_version);
 		if (obj == NULL)
 			obj = ext->oe_obj;
@@ -3331,7 +3547,7 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 	if (mem_tight)
 		mpflag = memalloc_noreclaim_save();
 
-	OBD_ALLOC_PTR_ARRAY_LARGE(pga, page_count);
+	OBD_ALLOC_PTR_ARRAY_LARGE(pga, brw_count);
 	if (pga == NULL)
 		GOTO(out, rc = -ENOMEM);
 
@@ -3341,30 +3557,40 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 
 	i = 0;
 	list_for_each_entry(ext, ext_list, oe_link) {
-		list_for_each_entry(oap, &ext->oe_pages, oap_pending_item) {
+		list_for_each_entry(oap, &ext->oe_oap, oap_pending_item) {
+			loff_t data_off = oap->oap_obj_off +
+					  (oap->oap_brw.bp_pgoff << PAGE_SHIFT);
+
 			if (mem_tight)
-				oap->oap_brw_flags |= OBD_BRW_MEMALLOC;
+				oap->oap_brw.bp_flag |= OBD_BRW_MEMALLOC;
 			if (soft_sync)
-				oap->oap_brw_flags |= OBD_BRW_SOFT_SYNC;
-			pga[i] = &oap->oap_brw_page;
+				oap->oap_brw.bp_flag |= OBD_BRW_SOFT_SYNC;
+			pga[i] = &oap->oap_brw;
 			pga[i]->bp_off = oap->oap_obj_off + oap->oap_page_off;
+			npgs += brw_npgs(&oap->oap_brw);
 			i++;
 
 			list_add_tail(&oap->oap_rpc_item, &rpc_list);
 			if (starting_offset == OBD_OBJECT_EOF ||
-			    starting_offset > oap->oap_obj_off) {
-				starting_offset = oap->oap_obj_off;
+			    starting_offset > data_off) {
+				starting_offset = data_off;
 			} else {
 				CDEBUG(D_CACHE, "page i:%d, oap->oap_obj_off %llu, oap->oap_page_off %u\n",
 				       i, oap->oap_obj_off, oap->oap_page_off);
 				LASSERT(oap->oap_page_off == 0);
 			}
-			if (ending_offset < oap->oap_obj_off + oap->oap_count) {
-				ending_offset = oap->oap_obj_off +
-						oap->oap_count;
+			if (ending_offset <
+			    data_off + brw_bytes(&oap->oap_brw)) {
+				ending_offset = data_off +
+						brw_bytes(&oap->oap_brw);
 			} else {
-				LASSERT(oap->oap_page_off + oap->oap_count ==
-					PAGE_SIZE);
+				LASSERTF(oap->oap_page_off +
+					 oap->oap_brw.bp_count ==
+					 brw_size(&oap->oap_brw),
+					 "oap_page_off:%u + bp_count:%u == size:%zu\n",
+					 oap->oap_page_off,
+					 oap->oap_brw.bp_count,
+					 brw_size(&oap->oap_brw));
 			}
 		}
 		if (ext->oe_ndelay)
@@ -3397,8 +3623,8 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 		}
 	}
 
-	sort_brw_pages(pga, page_count);
-	rc = osc_brw_prep_request(cmd, cli, oa, page_count, pga, &req, 0);
+	sort_brw_exts(pga, brw_count);
+	rc = osc_brw_prep_request(cmd, cli, oa, brw_count, pga, npgs, &req, 0);
 	if (rc != 0) {
 		CERROR("%s: prep_req failed: rc = %d\n",
 		       cli->cl_import->imp_obd->obd_name, rc);
@@ -3442,16 +3668,16 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 	ending_offset >>= PAGE_SHIFT;
 	if (cmd == OBD_BRW_READ) {
 		cli->cl_r_in_flight++;
-		lprocfs_oh_tally_log2(&cli->cl_read_page_hist, page_count);
+		lprocfs_oh_tally_log2(&cli->cl_read_page_hist, npgs);
 		lprocfs_oh_tally(&cli->cl_read_rpc_hist, cli->cl_r_in_flight);
 		lprocfs_oh_tally_log2(&cli->cl_read_offset_hist,
 				      starting_offset + 1);
 		if (soft_tmo && cli->cl_slow_read_pct)
 			req->rq_soft_budget_us =
-				osc_read_soft_budget(cli, req, page_count);
+				osc_read_soft_budget(cli, req, npgs);
 	} else {
 		cli->cl_w_in_flight++;
-		lprocfs_oh_tally_log2(&cli->cl_write_page_hist, page_count);
+		lprocfs_oh_tally_log2(&cli->cl_write_page_hist, npgs);
 		lprocfs_oh_tally(&cli->cl_write_rpc_hist, cli->cl_w_in_flight);
 		lprocfs_oh_tally_log2(&cli->cl_write_offset_hist,
 				      starting_offset + 1);
@@ -3461,7 +3687,7 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 	spin_unlock(&cli->cl_loi_list_lock);
 
 	DEBUG_REQ(D_INODE, req, "%d pages, aa %p, now %ur/%uw/%ud in flight",
-		  page_count, aa, cli->cl_r_in_flight, cli->cl_w_in_flight,
+		  npgs, aa, cli->cl_r_in_flight, cli->cl_w_in_flight,
 		  cli->cl_d_in_flight);
 	if (cfs_debug_mask(DEBUG_SUBSYSTEM) & D_IOTRACE) {
 		struct lu_fid fid;
@@ -3471,7 +3697,7 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 		fid.f_ver = crattr->cra_oa->o_parent_ver;
 		CDEBUG(D_IOTRACE,
 		       DFID": %d %s pages, start %lld, end %lld, now %ur/%uw/%ud in flight\n",
-		       PFID(&fid), page_count,
+		       PFID(&fid), npgs,
 		       cmd == OBD_BRW_READ ? "read" : "write", starting_offset,
 		       ending_offset, cli->cl_r_in_flight, cli->cl_w_in_flight,
 		       cli->cl_d_in_flight);
@@ -3504,10 +3730,10 @@ out:
 
 		if (oa)
 			OBD_SLAB_FREE_PTR(oa, osc_obdo_kmem);
-		if (pga) {
-			osc_release_bounce_pages(pga, page_count);
-			osc_release_ppga(pga, page_count);
-		}
+		/* bounce pages were released on failure */
+		if (pga)
+			osc_release_ppga(pga, brw_count);
+
 		/* this should happen rarely and is pretty bad, it makes the
 		 * pending list not follow the dirty order
 		 */
@@ -3526,8 +3752,8 @@ void osc_send_empty_rpc(struct osc_object *osc, pgoff_t start)
 {
 	struct ptlrpc_request *req;
 	struct obdo oa;
-	struct brw_page bpg = { .bp_off = start, .bp_count = 1};
-	struct brw_page *pga = &bpg;
+	struct brw_ext bpg = { .bp_off = start, .bp_count = 1};
+	struct brw_ext *pga = &bpg;
 	int rc;
 
 	memset(&oa, 0, sizeof(oa));
@@ -3536,7 +3762,7 @@ void osc_send_empty_rpc(struct osc_object *osc, pgoff_t start)
 	/* For updated servers - don't do a read */
 	oa.o_flags = OBD_FL_NORPC;
 
-	rc = osc_brw_prep_request(OBD_BRW_READ, osc_cli(osc), &oa, 1, &pga,
+	rc = osc_brw_prep_request(OBD_BRW_READ, osc_cli(osc), &oa, 1, &pga, 1,
 				  &req, 0);
 
 	/* If we succeeded we ship it off, if not there's no point in doing

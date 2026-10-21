@@ -1,0 +1,91 @@
+.TH LLITE.*.FOLIO_ORDER_MAX 4 2026-10-15 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+llite.folio_order_max \- maximum folio order for buffered I/O
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param llite." INSTANCE .folio_order_max
+.SY
+.BI "lctl set_param llite." INSTANCE .folio_order_max= ORDER
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per client mountpoint
+.TP
+.B Config
+.br
+Always present on client
+.TP
+.B Default
+.br
+.RB llite.*.folio_order_max= (20 - PAGE_SHIFT)
+.br
+.TP
+.B Valid Range
+.br
+.RB llite.*.folio_order_max= [0 - (20 - PAGE_SHIFT)]
+.br
+.RB llite.*.folio_order_max= 8
+with 4KiB pages
+.br
+.RB llite.*.folio_order_max= 6
+with 16KiB pages
+.br
+.RB llite.*.folio_order_max= 4
+with 64KiB pages
+.br
+On kernels without multi-order folio mapping support,
+the default and the only valid value are 0.
+.SH DESCRIPTION
+The
+.BR llite.folio_order_max (4)
+tunable parameter limits the maximum folio order for buffered writes,
+readahead and page faults.
+When
+.I ORDER
+is greater than zero, higher order folios are allocated.
+.PP
+With the default
+.IR ORDER " of 20 - PAGE_SHIFT"
+(8 with 4KiB, 6 with 16KiB, 4 with 64KiB pages), folios are allocated up to
+the limit of 1M
+or RPC size, as determined by
+.BR osc.max_pages_per_rpc (4),
+whichever is smaller.
+.PP
+The limit applies only while
+.BR llite.large_folios (4)
+is 1.
+Otherwise the maximum folio order is 0.
+.PP
+Changes apply to inodes instantiated after the parameter is set.
+Inodes already in cache retain their existing maximum order.
+Values outside the valid range are rejected.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.folio_order_max
+.EE
+.SH EXAMPLES
+Limit folios to 64KiB (order 4 with 4KiB pages) for buffered i/o on the
+local client:
+.EX
+.RB "client# " "lctl set_param llite.*.folio_order_max=4"
+.EE
+.SH AVAILABILITY
+.B llite.*.folio_order_max
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_61
+.SH SEE ALSO
+.BR llite.folio_order_min (4),
+.BR llite.large_folios (4),
+.BR osc.max_pages_per_rpc (4),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

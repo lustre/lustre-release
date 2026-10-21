@@ -133,7 +133,8 @@ bool osc_over_unstable_soft_limit(struct client_obd *cli);
 void osc_page_touch_at(const struct lu_env *env, struct cl_object *obj,
 		       pgoff_t idx, size_t to);
 void osc_io_commit_batch(const struct lu_env *env, struct cl_io *io,
-			 struct osc_object *osc, size_t to, cl_commit_cbt cb);
+			 struct osc_object *osc, struct cl_page_batch *batch,
+			 size_t to, cl_commit_cbt cb);
 
 struct ldlm_lock *osc_obj_dlmlock_at_pgoff(const struct lu_env *env,
 					   struct osc_object *obj,
@@ -183,6 +184,24 @@ static inline unsigned int osc_max_write_chunks(const struct client_obd *cli)
 	 * osc_extent won't bigger than PTLRPC_MAX_BRW_SIZE >> chunkbits.
 	 */
 	return PTLRPC_MAX_BRW_SIZE >> cli->cl_chunkbits;
+}
+
+static inline int osc_max_brw_imp(struct client_obd *cli)
+{
+	return cli->cl_import->imp_connect_data.ocd_brw_size >> LNET_MTU_BITS;
+}
+
+/* a cached folio is written whole, so it must fit in one RPC, and one that
+ * spans grant chunks must own them, as grant is reserved per chunk it covers
+ */
+static inline bool osc_folio_fits(struct client_obd *cli, pgoff_t index,
+				  unsigned int npgs)
+{
+	unsigned int mppr = cli->cl_max_pages_per_rpc_write;
+	unsigned int ppc = 1 << (cli->cl_chunkbits - PAGE_SHIFT);
+	unsigned int off = index & (ppc - 1);
+
+	return index % mppr + npgs <= mppr && (off == 0 || off + npgs <= ppc);
 }
 
 static inline void osc_set_io_portal(struct ptlrpc_request *req)

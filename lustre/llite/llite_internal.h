@@ -485,6 +485,8 @@ enum ll_file_internal_flags {
 	LLIF_CIPHERTEXT_WRITTEN	= 8,
 	/* MDT refused PCC-RO for this file, skip auto attach */
 	LLIF_PCC_RO_REFUSED	= 9,
+	/* layout has parity, large folios are disabled */
+	LLIF_LAYOUT_HAS_PARITY	= 10,
 	/* New flags added to this enum potentially need to be handled in
 	 * ll_inode2ext_flags/ll_set_inode_flags
 	 */
@@ -864,6 +866,7 @@ enum ll_sbi_flags {
 	LL_SBI_FILE_HEAT,		/* file heat support */
 	LL_SBI_FILE_SECCTX,		/* file security context at create */
 	LL_SBI_HYBRID_IO,		/* allow BIO as DIO */
+	LL_SBI_LARGE_FOLIOS,		/* allow large folio support */
 	LL_SBI_LAYOUT_LOCK,		/* layout lock support */
 	LL_SBI_NOROOTSQUASH,		/* do not apply root squash */
 	LL_SBI_OST_NO_UNALIGNED_DIO,	/* an OST without unaligned DIO */
@@ -1048,6 +1051,8 @@ struct ll_sb_info {
 	struct rhashtable	 ll_proj_sfs_htable;
 	/* SSK key id */
 	int			 ll_skid;
+	int			 ll_folio_min;
+	int			 ll_folio_max;
 };
 
 #define SBI_DEFAULT_HEAT_DECAY_WEIGHT	((80 * 256 + 50) / 100)
@@ -1174,6 +1179,10 @@ struct ll_file_data {
 	 * false: unknown failure, should report.
 	 */
 	bool				fd_write_failed;
+	/* a buffered write went through this open: readahead for it
+	 * uses base pages, which a partial write does not drop
+	 */
+	bool				fd_written;
 	unsigned int			lfd_lock_no_expand:1,
 					lfd_hsm_agent_registered:1,
 					/* opened with O_CIPHERTEXT */
@@ -1680,6 +1689,7 @@ struct ll_cl_context {
 	struct cl_io		*lcc_io;
 	struct cl_page		*lcc_page;
 	enum lcc_type		 lcc_type;
+	pgoff_t			 lcc_start_index;
 	pgoff_t			 lcc_end_index;
 };
 
@@ -1735,6 +1745,19 @@ static inline struct obd_export *ll_s2mdexp(struct super_block *sb)
 static inline struct ll_sb_info *ll_i2sbi(struct inode *inode)
 {
 	return ll_s2sbi(inode->i_sb);
+}
+
+static inline bool ll_large_folios_allowed(struct inode *inode)
+{
+	struct ll_sb_info *sbi = ll_i2sbi(inode);
+
+	/* LU-19895: EC recovery still locks one base page at a time, and
+	 * the kernel mlocks a PTE mapped large folio only at reclaim, too
+	 * late for the OSC LRU to keep it unevictable.
+	 */
+	return test_bit(LL_SBI_LARGE_FOLIOS, sbi->ll_flags) &&
+	       !sbi->ll_cache->ccc_mlock_pages_enable &&
+	       !test_bit(LLIF_LAYOUT_HAS_PARITY, &ll_i2info(inode)->lli_flags);
 }
 
 static inline struct obd_export *ll_i2dtexp(struct inode *inode)

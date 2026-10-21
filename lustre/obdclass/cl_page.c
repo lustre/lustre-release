@@ -188,6 +188,21 @@ static ssize_t ll_get_iov_memory(struct cl_io *io, int rw,
 	return bytes;
 }
 
+size_t cl_io_max_bytes(const struct lu_env *env, struct cl_io *io,
+		       struct cl_object *obj, loff_t offset, size_t bytes)
+{
+	struct cl_object *head = obj;
+
+	cl_object_for_each(obj, head) {
+		if (obj->co_ops->coo_dio_max_bytes)
+			bytes = obj->co_ops->coo_dio_max_bytes(env, obj, io,
+							       offset, bytes);
+	}
+
+	return bytes;
+}
+EXPORT_SYMBOL(cl_io_max_bytes);
+
 ssize_t cl_dio_pages_init(const struct lu_env *env, struct cl_io *io,
 			  struct cl_object *obj,
 			  struct cl_dio_pages *cdp, struct iov_iter *iter,
@@ -199,11 +214,7 @@ ssize_t cl_dio_pages_init(const struct lu_env *env, struct cl_io *io,
 
 	ENTRY;
 
-	cl_object_for_each(obj, head) {
-		if (obj->co_ops->coo_dio_max_bytes)
-			bytes = obj->co_ops->coo_dio_max_bytes(env, obj, io,
-							       offset, bytes);
-	}
+	bytes = cl_io_max_bytes(env, io, obj, offset, bytes);
 
 	cdp->cdp_file_offset = offset;
 	cdp->cdp_from = offset & ~PAGE_MASK;
@@ -404,15 +415,21 @@ struct cl_page *cl_page_alloc_sub(const struct lu_env *env,
 		if (type != CPT_TRANSIENT)
 			cl_object_get(o);
 		cl_page->cp_folio = folio;
-		cl_page->cp_pgno = pgno;
-		if (cl_page->cp_type != CPT_TRANSIENT)
-			cl_page->cp_state = CPS_CACHED;
 		cl_page->cp_type = type;
-		if (type == CPT_TRANSIENT)
+		cl_page->cp_state = CPS_CACHED;
+		cl_page->cp_off = 0;
+		if (type == CPT_TRANSIENT) {
 			/* correct inode to be added in ll_direct_rw_pages */
 			cl_page->cp_inode = NULL;
-		else
+			cl_page->cp_pgno = pgno;
+			cl_page->cp_npgs = 1;
+			cl_page->cp_len = PAGE_SIZE;
+		} else {
 			cl_page->cp_inode = folio2inode(folio);
+			cl_page->cp_pgno = 0;
+			cl_page->cp_npgs = folio_nr_pages(folio);
+			cl_page->cp_len = folio_size(folio);
+		}
 		INIT_LIST_HEAD(&cl_page->cp_batch);
 		if (subobj) {
 			/* only initialize page part from subobj if specified,
@@ -509,7 +526,7 @@ struct cl_page *cl_page_find(const struct lu_env *env,
 		 *       reference on it.
 		 */
 		cl_page = cl_page_from_folio(folio, idx, true);
-		if (cl_page) {
+		if (!IS_ERR_OR_NULL(cl_page)) {
 			cs_page_inc(o, CS_hit);
 			RETURN(cl_page);
 		}
@@ -1248,7 +1265,8 @@ int cl_page_make_ready(const struct lu_env *env, struct cl_page *cp,
 	unlock = true;
 
 	if (folio_clear_dirty_for_io(folio)) {
-		LASSERT(cp->cp_state == CPS_CACHED);
+		LASSERTF(cp->cp_state == CPS_CACHED,
+			 "unexpected page state %d\n", cp->cp_state);
 		/* This actually clears the dirty bit in the radix tree  */
 		folio_start_writeback(folio);
 		CL_PAGE_HEADER(D_PAGE, env, cp, "readied\n");
@@ -1260,7 +1278,7 @@ int cl_page_make_ready(const struct lu_env *env, struct cl_page *cp,
 		rc = -EALREADY;
 	} else {
 		CL_PAGE_DEBUG(D_ERROR, env, cp,
-			      "unexpecting page state %d\n",
+			      "unexpected page state %d\n",
 			      cp->cp_state);
 		LBUG();
 	}
@@ -1333,10 +1351,11 @@ void cl_page_print(const struct lu_env *env, void *cookie,
 	(*printer)(env, cookie, "folio @%p", folio);
 
 	if (folio)
-		(*printer)(env, cookie, " %lx %d:%d %p %lu %slru",
+		(*printer)(env, cookie, " %lx %d:%d %p %lu %zu %slru",
 			   (long)PAGE_FLAGS(folio), folio_ref_count(folio),
 			   folio_mapcount(folio), folio_get_private(folio),
-			   folio->index, list_empty(&folio->lru) ? "not-" : "");
+			   folio->index, folio_size(folio),
+			   list_empty(&folio->lru) ? "not-" : "");
 
 	(*printer)(env, cookie, "\n");
 

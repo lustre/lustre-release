@@ -216,6 +216,7 @@ do {						\
 #define folio_lock(p)			lock_page((p))
 #define folio_unlock(p)			unlock_page((p))
 #define folio_pos(p)			page_offset((p))
+#define folio_order(page)		(0)
 #define folio_size(page)		(PAGE_SIZE)
 #define offset_in_folio(folio, ptr)	offset_in_page((ptr))
 #define flush_dcache_folio(p)		flush_dcache_page((p))
@@ -361,6 +362,7 @@ static inline struct cl_page *wbe_folio_get_private(struct wbe_folio *folio)
 	return folio_get_private(folio);
 }
 #define wbe_folio_unlock(folio)		folio_unlock((folio))
+#define wbe_folio_size(folio)		folio_size((folio))
 #else
 /* .write_begin is passed **page which is put with .write_end *page */
 #define wbe_folio			page
@@ -382,7 +384,12 @@ static inline struct cl_page *wbe_folio_get_private(struct wbe_folio *folio)
 #define wbe_folio_mark_dirty(page)	set_page_dirty(page)
 #define wbe_folio_test_uptodate(page)	PageUptodate(page)
 #define wbe_folio_mark_uptodate(page)	SetPageUptodate(page)
+#define wbe_folio_size(page)		(PAGE_SIZE)
 #endif /* HAVE_WRITE_BEGIN_FOLIO */
+
+#ifndef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+#define mapping_max_folio_order(map)		0
+#endif
 
 #ifndef HAVE_PAGE_PRIVATE_2
 #define PagePrivate2(page)	test_bit(PG_private_2, &PAGE_FLAGS(page))
@@ -397,5 +404,19 @@ static inline struct cl_page *wbe_folio_get_private(struct wbe_folio *folio)
 #ifndef kvcalloc
 #define kvcalloc(count, size, gfp)		kvzalloc((count) * (size), gfp)
 #endif
+
+#ifndef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+static inline void mapping_set_folio_order_range(struct address_space *mapping,
+						 unsigned int min,
+						 unsigned int max)
+{
+}
+
+static inline unsigned int
+mapping_min_folio_order(const struct address_space *mapping)
+{
+	return 0;
+}
+#endif /* !HAVE_MAPPING_SET_FOLIO_ORDER_RANGE */
 
 #endif /* _LUSTRE_COMPAT_LINUX_FOLIO_H */

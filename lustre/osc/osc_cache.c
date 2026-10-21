@@ -87,7 +87,7 @@ static const char *const oes_strings[] = {
 									      \
 	__CDEBUG_WITH_LOC(file, func, line, mask, &cdls,		      \
 		"extent %p@{" EXTSTR ", "				      \
-		"[%d|%d|%c|%s|%s|%p], [%d|%d|%c|%c|%p|%u|%p]} " fmt,	      \
+		"[%d|%d|%c|%s|%s|%p], [%d|%d|%d|%c|%c|%p|%u|%p]} " fmt,	      \
 		/* ----- extent part 0 ----- */				      \
 		__ext, EXTPARA(__ext),					      \
 		/* ----- part 1 ----- */				      \
@@ -97,8 +97,8 @@ static const char *const oes_strings[] = {
 		oes_strings[__ext->oe_state], ext_flags(__ext, __buf),	      \
 		__ext->oe_obj,						      \
 		/* ----- part 2 ----- */				      \
-		__ext->oe_grants, __ext->oe_nr_pages,			      \
-		list_empty_marker(&__ext->oe_pages),			      \
+		__ext->oe_grants, __ext->oe_nr_oap, __ext->oe_npgs,	      \
+		list_empty_marker(&__ext->oe_oap),			      \
 		waitqueue_active(&__ext->oe_waitq) ? '+' : '-',		      \
 		__ext->oe_dlmlock, __ext->oe_mppr, __ext->oe_owner,	      \
 		/* ----- part 4 ----- */				      \
@@ -159,7 +159,8 @@ static int __osc_extent_sanity_check(struct osc_extent *ext,
 {
 	struct osc_object *obj = ext->oe_obj;
 	struct osc_async_page *oap;
-	size_t page_count;
+	size_t oap_count;
+	size_t pg_count;
 	int rc = 0;
 
 	assert_osc_object_is_locked(obj);
@@ -175,7 +176,7 @@ static int __osc_extent_sanity_check(struct osc_extent *ext,
 
 	switch (ext->oe_state) {
 	case OES_INV:
-		if (ext->oe_nr_pages > 0 || !list_empty(&ext->oe_pages))
+		if (ext->oe_nr_oap > 0 || !list_empty(&ext->oe_oap))
 			GOTO(out, rc = 35);
 		GOTO(out, rc = 0);
 		break;
@@ -217,26 +218,36 @@ static int __osc_extent_sanity_check(struct osc_extent *ext,
 			GOTO(out, rc = 102);
 	}
 
-	if (ext->oe_nr_pages > ext->oe_mppr)
+	if (ext->oe_npgs > ext->oe_mppr)
 		GOTO(out, rc = 105);
+
+	if (ext->oe_nr_oap > ext->oe_mppr)
+		GOTO(out, rc = 107);
 
 	/* Do not verify page list if extent is in RPC. This is because an
 	 * in-RPC extent is supposed to be exclusively accessible w/o lock. */
 	if (ext->oe_state > OES_CACHE)
 		GOTO(out, rc = 0);
 
+	if (ext->oe_nr_oap > ext->oe_npgs)
+		GOTO(out, rc = 106);
+
 	if (!extent_debug)
 		GOTO(out, rc = 0);
 
-	page_count = 0;
-	list_for_each_entry(oap, &ext->oe_pages, oap_pending_item) {
+	oap_count = 0;
+	pg_count = 0;
+	list_for_each_entry(oap, &ext->oe_oap, oap_pending_item) {
 		pgoff_t index = osc_index(oap2osc(oap));
-		++page_count;
+		++oap_count;
+		pg_count += brw_npgs(&oap->oap_brw);
 		if (index > ext->oe_end || index < ext->oe_start)
 			GOTO(out, rc = 110);
 	}
-	if (page_count != ext->oe_nr_pages)
+	if (oap_count != ext->oe_nr_oap)
 		GOTO(out, rc = 120);
+	if (pg_count != ext->oe_npgs)
+		GOTO(out, rc = 121);
 
 out:
 	if (rc != 0)
@@ -321,7 +332,7 @@ static struct osc_extent *osc_extent_alloc(struct osc_object *obj)
 	atomic_set(&ext->oe_users, 0);
 	INIT_LIST_HEAD(&ext->oe_link);
 	ext->oe_state = OES_INV;
-	INIT_LIST_HEAD(&ext->oe_pages);
+	INIT_LIST_HEAD(&ext->oe_oap);
 	init_waitqueue_head(&ext->oe_waitq);
 	ext->oe_dlmlock = NULL;
 	ext->oe_write = WRITE;
@@ -481,7 +492,7 @@ static struct osc_extent *osc_extent_hold(struct osc_extent *ext)
 	LASSERT(ext->oe_state == OES_ACTIVE || ext->oe_state == OES_CACHE);
 	if (ext->oe_state == OES_CACHE) {
 		osc_extent_state_set(ext, OES_ACTIVE);
-		osc_update_pending(obj, OBD_BRW_WRITE, -ext->oe_nr_pages);
+		osc_update_pending(obj, OBD_BRW_WRITE, -ext->oe_npgs);
 	}
 	atomic_inc(&ext->oe_users);
 	list_del_init(&ext->oe_link);
@@ -491,7 +502,7 @@ static struct osc_extent *osc_extent_hold(struct osc_extent *ext)
 static void __osc_extent_remove(struct osc_extent *ext)
 {
 	assert_osc_object_is_locked(ext->oe_obj);
-	LASSERT(list_empty(&ext->oe_pages));
+	LASSERT(list_empty(&ext->oe_oap));
 	osc_extent_erase(ext);
 	list_del_init(&ext->oe_link);
 	osc_extent_state_set(ext, OES_INV);
@@ -569,12 +580,14 @@ static int osc_extent_merge(const struct lu_env *env, struct osc_extent *cur,
 	cur->oe_end       = max(cur->oe_end,   victim->oe_end);
 	/* per-extent tax should be accounted only once for the whole extent */
 	cur->oe_grants   += victim->oe_grants - cli->cl_grant_extent_tax;
-	cur->oe_nr_pages += victim->oe_nr_pages;
+	cur->oe_nr_oap   += victim->oe_nr_oap;
+	cur->oe_npgs     += victim->oe_npgs;
 	/* only the following bits are needed to merge */
 	cur->oe_urgent   |= victim->oe_urgent;
 	cur->oe_memalloc |= victim->oe_memalloc;
-	list_splice_init(&victim->oe_pages, &cur->oe_pages);
-	victim->oe_nr_pages = 0;
+	list_splice_init(&victim->oe_oap, &cur->oe_oap);
+	victim->oe_npgs   = 0;
+	victim->oe_nr_oap = 0;
 
 	osc_extent_get(victim);
 	__osc_extent_remove(victim);
@@ -629,8 +642,7 @@ void osc_extent_release(const struct lu_env *env, struct osc_extent *ext,
 			int grant = 0;
 
 			osc_extent_state_set(ext, OES_CACHE);
-			osc_update_pending(obj, OBD_BRW_WRITE,
-					   ext->oe_nr_pages);
+			osc_update_pending(obj, OBD_BRW_WRITE, ext->oe_npgs);
 
 			/* try to merge the previous and next extent. */
 			if (osc_extent_merge(env, ext, prev_extent(ext)) == 0)
@@ -655,7 +667,7 @@ void osc_extent_release(const struct lu_env *env, struct osc_extent *ext,
 			else if (ext->oe_urgent)
 				list_move_tail(&ext->oe_link,
 					       &obj->oo_urgent_exts);
-			else if (ext->oe_nr_pages == ext->oe_mppr) {
+			else if (ext->oe_npgs == ext->oe_mppr) {
 				list_move_tail(&ext->oe_link,
 					       &obj->oo_full_exts);
 			}
@@ -677,11 +689,12 @@ void osc_extent_release(const struct lu_env *env, struct osc_extent *ext,
 }
 
 /**
- * osc_extent_find() - Find or create an extent which includes @index, core
+ * osc_extent_find() - Find or create an extent which includes @start, core
  *                     function to manage extent tree.
  * @env: Lustre environment
  * @obj: Pointer to struct osc_object (all extents)
- * @index: Page index
+ * @start: Page index
+ * @end: Page index of last (inclusive)
  * @grants: Used when creating extent
  *
  * Return:
@@ -689,7 +702,8 @@ void osc_extent_release(const struct lu_env *env, struct osc_extent *ext,
  * * %negative on failure
  */
 static struct osc_extent *osc_extent_find(const struct lu_env *env,
-					  struct osc_object *obj, pgoff_t index,
+					  struct osc_object *obj,
+					  pgoff_t start, pgoff_t end,
 					  unsigned int *grants)
 {
 	struct client_obd *cli = osc_cli(obj);
@@ -703,6 +717,8 @@ static struct osc_extent *osc_extent_find(const struct lu_env *env,
 	pgoff_t max_end;
 	unsigned int max_pages; /* max_pages_per_rpc */
 	unsigned int chunksize;
+	int ppc;
+	int default_grants;
 	int ppc_bits; /* pages per chunk bits */
 	pgoff_t chunk_mask;
 	int rc;
@@ -714,7 +730,7 @@ static struct osc_extent *osc_extent_find(const struct lu_env *env,
 		RETURN(ERR_PTR(-ENOMEM));
 
 	olck = osc_env_io(env)->oi_write_osclock;
-	LASSERTF(olck != NULL, "page %lu is not covered by lock\n", index);
+	LASSERTF(olck != NULL, "page %lu is not covered by lock\n", start);
 	LASSERT(olck->ols_state == OLS_GRANTED);
 
 	descr = &olck->ols_cl.cls_lock->cll_descr;
@@ -723,9 +739,11 @@ static struct osc_extent *osc_extent_find(const struct lu_env *env,
 	LASSERTF(cli->cl_chunkbits >= PAGE_SHIFT,
 		 "chunkbits: %u\n", cli->cl_chunkbits);
 	ppc_bits   = cli->cl_chunkbits - PAGE_SHIFT;
-	chunk_mask = ~((1 << ppc_bits) - 1);
+	ppc        = 1 << ppc_bits;
+	chunk_mask = ~(ppc - 1);
 	chunksize  = 1 << cli->cl_chunkbits;
-	chunk      = index >> ppc_bits;
+	chunk      = start >> ppc_bits;
+	default_grants = chunksize * ((end >> ppc_bits) - chunk + 1);
 
 	/* align end to RPC edge. */
 	max_pages = cli->cl_max_pages_per_rpc_write;
@@ -734,18 +752,22 @@ static struct osc_extent *osc_extent_find(const struct lu_env *env,
 		       max_pages, cli->cl_chunkbits, chunk_mask);
 		RETURN(ERR_PTR(-EINVAL));
 	}
-	max_end = index - (index % max_pages) + max_pages - 1;
+	max_end = start - (start % max_pages) + max_pages - 1;
 	max_end = min_t(pgoff_t, max_end, descr->cld_end);
+	/* max_pages_per_rpc may have shrunk since osc_folio_fits() */
+	if (end > max_end)
+		GOTO(out, found = ERR_PTR(-ERANGE));
 
 	/* initialize new extent by parameters so far */
 	cur->oe_max_end = max_end;
-	cur->oe_start   = index & chunk_mask;
-	cur->oe_end     = ((index + ~chunk_mask + 1) & chunk_mask) - 1;
+	cur->oe_start   = start & chunk_mask;
+	cur->oe_end     = ((end + ~chunk_mask + 1) & chunk_mask) - 1;
 	if (cur->oe_start < descr->cld_start)
 		cur->oe_start = descr->cld_start;
 	if (cur->oe_end > max_end)
 		cur->oe_end = max_end;
-	cur->oe_grants  = chunksize + cli->cl_grant_extent_tax;
+	cur->oe_grants  = default_grants + cli->cl_grant_extent_tax;
+	cur->oe_npgs    = 0; /* caller will set/update */
 	cur->oe_mppr    = max_pages;
 	if (olck->ols_dlmlock != NULL) {
 		LASSERT(olck->ols_hold);
@@ -753,16 +775,28 @@ static struct osc_extent *osc_extent_find(const struct lu_env *env,
 	}
 
 	/* grants has been allocated by caller */
-	LASSERTF(*grants >= chunksize + cli->cl_grant_extent_tax,
-		 "%u/%u/%u.\n", *grants, chunksize, cli->cl_grant_extent_tax);
+	LASSERTF(*grants >= default_grants + cli->cl_grant_extent_tax,
+		 "%u/%u/%u.\n", *grants, default_grants,
+		 cli->cl_grant_extent_tax);
 	LASSERTF((max_end - cur->oe_start) < max_pages, EXTSTR"\n",
 		 EXTPARA(cur));
 
 restart:
 	osc_object_lock(obj);
-	ext = osc_extent_search(obj, cur->oe_start);
-	if (!ext)
-		ext = first_extent(obj);
+	/* a folio can span chunks: wait for an extent that overlaps only
+	 * part of it, such as one whose pages were released while its RPC
+	 * completes
+	 */
+	ext = osc_extent_search(obj, cur->oe_end);
+	if (ext && overlapped(ext, cur) &&
+	    (ext->oe_start > start || ext->oe_end < end)) {
+		conflict = osc_extent_get(ext);
+		ext = NULL;
+	} else {
+		ext = osc_extent_search(obj, cur->oe_start);
+		if (!ext)
+			ext = first_extent(obj);
+	}
 	for (; ext; ext = next_extent(ext)) {
 		pgoff_t ext_chk_start = ext->oe_start >> ppc_bits;
 		pgoff_t ext_chk_end = ext->oe_end >> ppc_bits;
@@ -785,14 +819,18 @@ restart:
 
 		/* ok, from now on, ext and cur have these attrs:
 		 * 1. covered by the same lock
-		 * 2. contiguous at chunk level or overlapping. */
-
+		 * 2. contiguous at chunk level or overlapping.
+		 */
 		if (overlapped(ext, cur)) {
-			/* cur is the minimum unit, so overlapping means
-			 * full contain. */
-			EASSERTF((ext->oe_start <= cur->oe_start &&
-				  ext->oe_end >= cur->oe_end),
-				 ext, EXTSTR"\n", EXTPARA(cur));
+			/* an extent built under a larger max_pages_per_rpc
+			 * may reach past cur->oe_max_end
+			 */
+			EASSERTF(ext->oe_start <= start && end <= ext->oe_end,
+				 ext,
+				 EXTSTR" ext %lu-%lu/%lu cur %lu-%lu/%lu\n",
+				 EXTPARA(cur),
+				 ext->oe_start, ext->oe_end, ext->oe_max_end,
+				 cur->oe_start, cur->oe_end, cur->oe_max_end);
 
 			if (ext->oe_state > OES_CACHE || ext->oe_hp ||
 			    ext->oe_fsync_wait || ext->oe_memalloc) {
@@ -824,9 +862,8 @@ restart:
 			continue;
 
 		if (osc_extent_merge(env, ext, cur) == 0) {
-			LASSERT(*grants >= chunksize);
-			*grants -= chunksize;
-
+			LASSERT(*grants >= default_grants);
+			*grants -= default_grants;
 			/*
 			 * Try to merge with the next one too because we
 			 * might have just filled in a gap.
@@ -841,14 +878,14 @@ restart:
 	}
 
 	osc_extent_tree_dump(D_CACHE, obj);
-	if (found != NULL) {
+	if (found) {
 		LASSERT(conflict == NULL);
 		if (!IS_ERR(found)) {
 			LASSERT(found->oe_dlmlock == cur->oe_dlmlock);
 			OSC_EXTENT_DUMP(D_CACHE, found,
-					"found caching ext for %lu.\n", index);
+					"found caching ext for %lu.\n", start);
 		}
-	} else if (conflict == NULL) {
+	} else if (!conflict) {
 		/* create a new extent */
 		EASSERT(osc_extent_is_overlapped(obj, cur) == 0, cur);
 		LASSERT(*grants >= cur->oe_grants);
@@ -858,12 +895,12 @@ restart:
 		found = osc_extent_hold(cur);
 		osc_extent_insert(obj, cur);
 		OSC_EXTENT_DUMP(D_CACHE, cur, "add into tree %lu/%lu.\n",
-				index, descr->cld_end);
+				start, descr->cld_end);
 	}
 	osc_object_unlock(obj);
 
-	if (conflict != NULL) {
-		LASSERT(found == NULL);
+	if (conflict) {
+		LASSERT(!found);
 
 		/* waiting for IO to finish. Please notice that it's impossible
 		 * to be an OES_TRUNC extent. */
@@ -898,11 +935,12 @@ int osc_extent_finish(const struct lu_env *env, struct osc_extent *ext,
 	struct osc_object *osc = ext->oe_obj;
 	struct osc_async_page *oap;
 	struct osc_async_page *tmp;
-	int nr_pages = ext->oe_nr_pages;
+	int nr_pages = ext->oe_npgs;
 	int lost_grant = 0;
 	int blocksize = cli->cl_import->imp_obd->obd_osfs.os_bsize ? : 4096;
 	loff_t last_off = 0;
-	int last_count = -1;
+	struct brw_ext last_brw = { 0 };
+	int last_page_off = 0;
 	enum cl_req_type crt;
 
 	ENTRY;
@@ -916,40 +954,51 @@ int osc_extent_finish(const struct lu_env *env, struct osc_extent *ext,
 
 	/* dio pages do not go in the LRU */
 	if (!ext->oe_dio)
-		osc_lru_add_batch(cli, &ext->oe_pages);
+		osc_lru_add_batch(cli, &ext->oe_oap);
 
-	list_for_each_entry_safe(oap, tmp, &ext->oe_pages,
-				     oap_pending_item) {
+	list_for_each_entry_safe(oap, tmp, &ext->oe_oap, oap_pending_item) {
 		list_del_init(&oap->oap_rpc_item);
 		list_del_init(&oap->oap_pending_item);
 		if (last_off <= oap->oap_obj_off) {
 			last_off = oap->oap_obj_off;
-			last_count = oap->oap_count;
+			last_brw = oap->oap_brw;
+			last_page_off = oap->oap_page_off;
 		}
 
-		--ext->oe_nr_pages;
+		--ext->oe_nr_oap;
+		ext->oe_npgs -= brw_dirty(&oap->oap_brw);
 		osc_completion(env, osc, oap, crt, rc);
 	}
-	EASSERT(ext->oe_nr_pages == 0, ext);
+	EASSERT(ext->oe_nr_oap == 0, ext);
 
 	if (!sent) {
 		lost_grant = ext->oe_grants;
-	} else if (cli->cl_ocd_grant_param == 0 &&
-		   blocksize < PAGE_SIZE &&
-		   last_count != PAGE_SIZE) {
-		/* For short writes without OBD_CONNECT_GRANT support, we
-		 * shouldn't count parts of pages that span a whole chunk on
-		 * the OST side, or our accounting goes wrong. Should match
-		 * the code in tgt_grant_check.
+	} else if (cli->cl_ocd_grant_param == 0) {
+		int last_end = last_page_off + brw_bytes(&last_brw);
+		/* the last page's data starts at 0 unless all of it is there */
+		int offset = last_end > PAGE_SIZE ? 0 : last_page_off;
+		int last_count = ((last_end - 1) & ~PAGE_MASK) + 1 - offset;
+
+		/* Without GRANT_PARAM the OST charges only the pages sent,
+		 * so pages trimmed off a folio past EOF are lost grant.
 		 */
-		int offset = last_off & ~PAGE_MASK;
-		int count = last_count + (offset & (blocksize - 1));
-		int end = (offset + last_count) & (blocksize - 1);
+		lost_grant = (brw_dirty(&last_brw) - brw_npgs(&last_brw)) <<
+			     PAGE_SHIFT;
 
-		if (end)
-			count += blocksize - end;
+		if (blocksize < PAGE_SIZE && last_count != PAGE_SIZE) {
+			/* For short writes without OBD_CONNECT_GRANT support,
+			 * we shouldn't count parts of pages that span a whole
+			 * chunk on the OST side, or our accounting goes wrong.
+			 * Should match the code in tgt_grant_check.
+			 */
+			int count = last_count + (offset & (blocksize - 1));
+			int end = (offset + last_count) & (blocksize - 1);
 
-		lost_grant = PAGE_SIZE - count;
+			if (end)
+				count += blocksize - end;
+
+			lost_grant += PAGE_SIZE - count;
+		}
 	}
 	if (ext->oe_grants > 0)
 		osc_free_grant(cli, nr_pages, lost_grant, ext->oe_grants);
@@ -1038,7 +1087,7 @@ static int osc_extent_wait(const struct lu_env *env, struct osc_extent *ext,
 }
 
 /**
- * osc_extent_truncate() - trunacate an extent
+ * osc_extent_truncate() - truncate an extent
  * @ext: Pointer to osc_extent (extent which is being truncated)
  * @trunc_index: truncate extent beyond @trunc_index
  * @partial: If %False truncate is at page boundry. Else it is partial
@@ -1060,13 +1109,13 @@ static int osc_extent_truncate(struct osc_extent *ext, pgoff_t trunc_index,
 	struct osc_async_page *oap;
 	struct osc_async_page *tmp;
 	struct folio_batch fbatch;
-	int pages_in_chunk = 0;
-	int ppc_bits = cli->cl_chunkbits - PAGE_SHIFT;
-	u64 trunc_chunk = trunc_index >> ppc_bits;
-	int grants = 0;
-	int nr_pages = 0;
+	pgoff_t trunc = trunc_index + partial;
+	pgoff_t retain_end = 0;
+	int grants = 0; /* to be released */
+	int grant_npgs = 0; /* # pages released */
+	int nr_pages = 0; /* # pages RETAINED */
 	int rc = 0;
-	u16 refcheck;
+	__u16 refcheck;
 
 	ENTRY;
 
@@ -1081,7 +1130,7 @@ static int osc_extent_truncate(struct osc_extent *ext, pgoff_t trunc_index,
 	if (IS_ERR(env))
 		RETURN(PTR_ERR(env));
 
-	io  = osc_env_new_io(env);
+	io = osc_env_new_io(env);
 	io->ci_obj = cl_object_top(osc2cl(obj));
 	io->ci_ignore_layout = 1;
 	ll_folio_batch_init(&fbatch);
@@ -1090,21 +1139,21 @@ static int osc_extent_truncate(struct osc_extent *ext, pgoff_t trunc_index,
 		GOTO(out, rc);
 
 	/* discard all pages with index greater than trunc_index */
-	list_for_each_entry_safe(oap, tmp, &ext->oe_pages,
-				     oap_pending_item) {
-		pgoff_t index = osc_index(oap2osc(oap));
+	list_for_each_entry_safe(oap, tmp, &ext->oe_oap, oap_pending_item) {
 		struct cl_page *cl_page = oap2cl_page(oap);
+		pgoff_t index = osc_index(oap2osc(oap));
 
 		LASSERT(list_empty(&oap->oap_rpc_item));
 
-		/* only discard the pages with their index greater than
-		 * trunc_index, and ... */
-		if (index < trunc_index ||
-		    (index == trunc_index && partial)) {
-			/* accounting how many pages remaining in the chunk
-			 * so that we can calculate grants correctly. */
-			if (index >> ppc_bits == trunc_chunk)
-				++pages_in_chunk;
+		index += oap->oap_brw.bp_pgoff;
+		/* A folio across @trunc stays dirty and a later write to it
+		 * does not queue it again, so it keeps its range.  The RPC
+		 * is trimmed to the file size.
+		 */
+		if (index < trunc) {
+			nr_pages += brw_npgs(&oap->oap_brw);
+			retain_end = max_t(pgoff_t, retain_end,
+					   index + brw_npgs(&oap->oap_brw) - 1);
 			continue;
 		}
 
@@ -1121,49 +1170,42 @@ static int osc_extent_truncate(struct osc_extent *ext, pgoff_t trunc_index,
 		}
 
 		cl_batch_put(env, cl_page, &fbatch);
-
-		--ext->oe_nr_pages;
-		++nr_pages;
+		--ext->oe_nr_oap;
 	}
 	folio_batch_release(&fbatch);
+	grant_npgs = ext->oe_npgs - nr_pages;
+	LASSERTF(grant_npgs >= 0,
+		 "grant_npgs:%d = ext->oe_npgs:%d - nr_pages:%d\n",
+		 grant_npgs, ext->oe_npgs, nr_pages);
 
-	EASSERTF(ergo(ext->oe_start >= trunc_index + !!partial,
-		      ext->oe_nr_pages == 0),
-		ext, "trunc_index %lu, partial %d\n", trunc_index, partial);
+	EASSERTF(ergo(ext->oe_start > (trunc_index + !!partial),
+		      ext->oe_nr_oap == 0), ext,
+		"oe_start:%lu trunc_index:%lu + partial:%d oe_end:%lu nr_oap:%d npgs:%d nr_pages:%d\n",
+		ext->oe_start, trunc_index, !!partial, ext->oe_end,
+		ext->oe_nr_oap, ext->oe_npgs, nr_pages);
 
 	osc_object_lock(obj);
-	if (ext->oe_nr_pages == 0) {
-		LASSERT(pages_in_chunk == 0);
+	if (ext->oe_nr_oap == 0) {
 		grants = ext->oe_grants;
 		ext->oe_grants = 0;
-	} else { /* calculate how many grants we can free */
-		int     chunks = (ext->oe_end >> ppc_bits) - trunc_chunk;
-		pgoff_t last_index;
+		ext->oe_npgs = 0;
+	} else { /* free the chunks after the last one still dirty */
+		int bits = cli->cl_chunkbits - PAGE_SHIFT;
+		pgoff_t last_chunk = retain_end >> bits;
 
-
-		/* if there is no pages in this chunk, we can also free grants
-		 * for the last chunk */
-		if (pages_in_chunk == 0) {
-			/* if this is the 1st chunk and no pages in this chunk,
-			 * ext->oe_nr_pages must be zero, so we should be in
-			 * the other if-clause. */
-			LASSERT(trunc_chunk > 0);
-			--trunc_chunk;
-			++chunks;
-		}
-
-		/* this is what we can free from this extent */
-		grants          = chunks << cli->cl_chunkbits;
+		grants = ((ext->oe_end >> bits) - last_chunk) <<
+			 cli->cl_chunkbits;
 		ext->oe_grants -= grants;
-		last_index      = ((trunc_chunk + 1) << ppc_bits) - 1;
-		ext->oe_end     = min(last_index, ext->oe_max_end);
+		ext->oe_npgs = nr_pages;
+		ext->oe_end = min(((last_chunk + 1) << bits) - 1,
+				  ext->oe_max_end);
 		LASSERT(ext->oe_end >= ext->oe_start);
 		LASSERT(ext->oe_grants > 0);
 	}
 	osc_object_unlock(obj);
 
-	if (grants > 0 || nr_pages > 0)
-		osc_free_grant(cli, nr_pages, grants, grants);
+	if (grants > 0 || grant_npgs > 0)
+		osc_free_grant(cli, grant_npgs, grants, grants);
 
 out:
 	cl_io_fini(env, io);
@@ -1189,7 +1231,7 @@ static int osc_extent_make_ready(const struct lu_env *env,
 	struct osc_async_page *oap;
 	struct osc_async_page *last = NULL;
 	struct osc_object *obj = ext->oe_obj;
-	unsigned int page_count = 0;
+	unsigned int oap_count = 0;
 	int rc;
 
 	ENTRY;
@@ -1198,12 +1240,12 @@ static int osc_extent_make_ready(const struct lu_env *env,
 	LASSERT(sanity_check(ext) == 0);
 	/* in locking state, any process should not touch this extent. */
 	EASSERT(ext->oe_state == OES_LOCKING, ext);
-	EASSERT(ext->oe_owner != NULL, ext);
+	EASSERT(ext->oe_owner, ext);
 
 	OSC_EXTENT_DUMP(D_CACHE, ext, "make ready\n");
 
-	list_for_each_entry(oap, &ext->oe_pages, oap_pending_item) {
-		++page_count;
+	list_for_each_entry(oap, &ext->oe_oap, oap_pending_item) {
+		++oap_count;
 		if (last == NULL || last->oap_obj_off < oap->oap_obj_off)
 			last = oap;
 
@@ -1224,25 +1266,40 @@ static int osc_extent_make_ready(const struct lu_env *env,
 		}
 	}
 
-	LASSERT(page_count == ext->oe_nr_pages);
+	LASSERT(oap_count == ext->oe_nr_oap);
 	LASSERT(last != NULL);
 	/* the last page is the only one we need to refresh its count by
 	 * the size of file. */
 	if (!(last->oap_async_flags & ASYNC_COUNT_STABLE)) {
+		struct brw_ext *brw = &last->oap_brw;
 		int last_oap_count = osc_refresh_count(env, obj, last,
 						       OBD_BRW_WRITE);
 		LASSERTF(last_oap_count > 0,
 			 "last_oap_count %d\n", last_oap_count);
-		LASSERT(last->oap_page_off + last_oap_count <= PAGE_SIZE);
-		last->oap_count = last_oap_count;
+		LASSERT(last->oap_page_off + last_oap_count <= brw_size(brw));
+		last->oap_brw.bp_count = last_oap_count;
+
+		if (brw_npgs(&last->oap_brw) > 1 &&
+		    last_oap_count < brw_size(&last->oap_brw)) {
+			int remain = DIV_ROUND_UP(last_oap_count, PAGE_SIZE);
+
+			LASSERT(last->oap_brw.bp_flag & OBD_BRW_SYS_CACHE);
+			LASSERT(remain > last->oap_brw.bp_pgoff);
+			remain -= last->oap_brw.bp_pgoff;
+			last->oap_brw.bp_npgs = remain;
+		}
 		last->oap_async_flags |= ASYNC_COUNT_STABLE;
 	}
 
-	/* for the rest of pages, we don't need to call osf_refresh_count()
+	/* for the rest of pages, we don't need to call osc_refresh_count()
 	 * because it's known they are not the last page */
-	list_for_each_entry(oap, &ext->oe_pages, oap_pending_item) {
+	list_for_each_entry(oap, &ext->oe_oap, oap_pending_item) {
+		struct brw_ext *brw = &oap->oap_brw;
+
+		/* relies on bp_pgoff to adjust bp_count to actual */
 		if (!(oap->oap_async_flags & ASYNC_COUNT_STABLE)) {
-			oap->oap_count = PAGE_SIZE - oap->oap_page_off;
+			oap->oap_brw.bp_count = brw_size(brw) -
+						oap->oap_page_off;
 			oap->oap_async_flags |= ASYNC_COUNT_STABLE;
 		}
 	}
@@ -1259,7 +1316,8 @@ static int osc_extent_make_ready(const struct lu_env *env,
 /**
  * osc_extent_expand() - Simpilified version of osc_extent_find()
  * @ext: Extent to expand
- * @index: Page index
+ * @start: Page index
+ * @npgs: number of pages to expand
  * @grants: Used when creating extent
  *
  * Quick and simple version of osc_extent_find(). This function is frequently
@@ -1270,37 +1328,38 @@ static int osc_extent_make_ready(const struct lu_env *env,
  * * %0 on success
  * * %negative on failure
  */
-static int osc_extent_expand(struct osc_extent *ext, pgoff_t index,
+static int osc_extent_expand(struct osc_extent *ext, pgoff_t start, u32 npgs,
 			     unsigned int *grants)
 {
 	struct osc_object *obj = ext->oe_obj;
 	struct client_obd *cli = osc_cli(obj);
 	struct osc_extent *next;
 	int ppc_bits = cli->cl_chunkbits - PAGE_SHIFT;
-	pgoff_t chunk = index >> ppc_bits;
-	pgoff_t end_chunk;
+	pgoff_t end = start + npgs - 1;
+	pgoff_t chunk = end >> ppc_bits;
 	pgoff_t end_index;
+	pgoff_t end_chunk;
 	unsigned int chunksize = 1 << cli->cl_chunkbits;
+	int target;
 	int rc = 0;
 
 	ENTRY;
 
-	LASSERT(ext->oe_max_end >= index && ext->oe_start <= index);
+	LASSERT(ext->oe_max_end >= end && ext->oe_start <= start);
 	osc_object_lock(obj);
 	if (ext->oe_state != OES_ACTIVE)
 		GOTO(out, rc = -ESTALE);
 
-	LASSERT(sanity_check_nolock(ext) == 0);
+	rc = sanity_check_nolock(ext);
+	LASSERTF(rc == 0, "sanity_check_nolock() => %d\n", rc);
 	end_chunk = ext->oe_end >> ppc_bits;
-	if (chunk > end_chunk + 1)
+	if ((start >> ppc_bits) > end_chunk + 1)
 		GOTO(out, rc = -ERANGE);
 
 	if (end_chunk >= chunk)
 		GOTO(out, rc = 0);
 
-	LASSERT(end_chunk + 1 == chunk);
-
-	/* try to expand this extent to cover @index */
+	/* try to expand this extent to cover the chunk of @end */
 	end_index = min(ext->oe_max_end, ((chunk + 1) << ppc_bits) - 1);
 
 	/* don't go over the maximum extent size reported by server */
@@ -1313,12 +1372,13 @@ static int osc_extent_expand(struct osc_extent *ext, pgoff_t index,
 		 * this case will be handled by osc_extent_find() */
 		GOTO(out, rc = -EAGAIN);
 
+	target = chunksize * (chunk - end_chunk);
 	ext->oe_end = end_index;
-	ext->oe_grants += chunksize;
-	LASSERT(*grants >= chunksize);
-	*grants -= chunksize;
+	ext->oe_grants += target;
+	LASSERT(*grants >= target);
+	*grants -= target;
 	EASSERTF(osc_extent_is_overlapped(obj, ext) == 0, ext,
-		 "overlapped after expanding for %lu.\n", index);
+		 "overlapped after expanding for [%lu-%lu].\n", start, end);
 	EXIT;
 
 out:
@@ -1395,12 +1455,13 @@ static int osc_make_ready(const struct lu_env *env, struct osc_async_page *oap,
 static int osc_refresh_count(const struct lu_env *env, struct osc_object *osc,
 			     struct osc_async_page *oap, int cmd)
 {
-	struct osc_page  *opg = oap2osc_page(oap);
+	struct osc_page *opg = oap2osc_page(oap);
 	pgoff_t index = osc_index(oap2osc(oap));
 	struct cl_object *obj = osc2cl(osc);
-	struct cl_attr   *attr = &osc_env_info(env)->oti_attr;
+	struct cl_attr *attr = &osc_env_info(env)->oti_attr;
 	int result;
 	loff_t kms;
+	int npgs_absolute;
 
 	/* readpage queues with _COUNT_STABLE, shouldn't get here. */
 	LASSERT(!(cmd & OBD_BRW_READ));
@@ -1411,15 +1472,19 @@ static int osc_refresh_count(const struct lu_env *env, struct osc_object *osc,
 	cl_object_attr_unlock(obj);
 	if (result < 0)
 		return result;
+
+	npgs_absolute = brw_npgs(&oap->oap_brw);
+	if (oap->oap_brw.bp_flag & OBD_BRW_SYS_CACHE)
+		npgs_absolute += oap->oap_brw.bp_pgoff;
 	kms = attr->cat_kms;
 	if (index << PAGE_SHIFT >= kms)
 		/* catch race with truncate */
 		return 0;
-	else if ((index + 1) << PAGE_SHIFT > kms)
-		/* catch sub-page write at end of file */
-		return kms & ~PAGE_MASK;
+	else if ((index + npgs_absolute) << PAGE_SHIFT > kms)
+		/* catch sub-folio write at end of file */
+		return kms - (index << PAGE_SHIFT);
 	else
-		return PAGE_SIZE;
+		return brw_size(&oap->oap_brw);
 }
 
 /* this must be called holding the loi list lock to give coverage to exit_cache,
@@ -1451,13 +1516,13 @@ static void osc_completion(const struct lu_env *env, struct osc_object *osc,
 		opg->ops_transfer_pinned = 0;
 	}
 
-	srvlock = oap->oap_brw_flags & OBD_BRW_SRVLOCK;
+	srvlock = oap->oap_brw.bp_flag & OBD_BRW_SRVLOCK;
 
 	/* statistic */
 	if (rc == 0 && srvlock) {
 		struct lu_device *ld = osc->oo_cl.co_lu.lo_dev;
 		struct osc_stats *stats = &lu2osc_dev(ld)->osc_stats;
-		size_t bytes = oap->oap_count;
+		size_t bytes = brw_bytes(&oap->oap_brw);
 
 		if (crt == CRT_READ)
 			stats->os_lockless_reads += bytes;
@@ -1501,19 +1566,20 @@ static void osc_completion(const struct lu_env *env, struct osc_object *osc,
 
 /* caller must hold loi_list_lock */
 static void osc_consume_write_grant(struct client_obd *cli,
-				    struct brw_page *pga)
+				    struct brw_ext *pga)
 {
 	LASSERT(!(pga->bp_flag & OBD_BRW_FROM_GRANT));
-	cli->cl_dirty_pages++;
+	cli->cl_dirty_pages += brw_dirty(pga);
 	pga->bp_flag |= OBD_BRW_FROM_GRANT;
-	CDEBUG(D_CACHE, "using %lu grant credits for brw %p page %p\n",
-	       PAGE_SIZE, pga, pga->bp_folio);
+
+	CDEBUG(D_CACHE, "using %u grant credits for brw %p page %p\n",
+	       brw_dirty(pga) << PAGE_SHIFT, pga, pga->bp_folio);
 }
 
 /* the companion to osc_consume_write_grant, called when a brw has completed.
  * must be called with the loi lock held. */
 static void osc_release_write_grant(struct client_obd *cli,
-				    struct brw_page *pga)
+				    struct brw_ext *pga)
 {
 	ENTRY;
 
@@ -1523,8 +1589,9 @@ static void osc_release_write_grant(struct client_obd *cli,
 	}
 
 	pga->bp_flag &= ~OBD_BRW_FROM_GRANT;
-	atomic_long_dec(&obd_dirty_pages);
-	cli->cl_dirty_pages--;
+	atomic_long_sub(brw_dirty(pga), &obd_dirty_pages);
+	cli->cl_dirty_pages -= brw_dirty(pga);
+
 	EXIT;
 }
 
@@ -1689,7 +1756,7 @@ static void osc_free_grant(struct client_obd *cli, unsigned int nr_pages,
 static void osc_exit_cache(struct client_obd *cli, struct osc_async_page *oap)
 {
 	spin_lock(&cli->cl_loi_list_lock);
-	osc_release_write_grant(cli, &oap->oap_brw_page);
+	osc_release_write_grant(cli, &oap->oap_brw);
 	spin_unlock(&cli->cl_loi_list_lock);
 }
 
@@ -1697,6 +1764,7 @@ static void osc_exit_cache(struct client_obd *cli, struct osc_async_page *oap)
  * osc_enter_cache_try() - Try & check if @bytes is availabe for @oap caching
  * @cli: client side OBD
  * @oap: Page for caching
+ * @npgs: dirty base pages to account for @oap
  * @bytes: Grants in bytes required
  *
  * Non-blocking version of osc_enter_cache() that consumes grant only when it
@@ -1704,7 +1772,7 @@ static void osc_exit_cache(struct client_obd *cli, struct osc_async_page *oap)
  */
 static int osc_enter_cache_try(struct client_obd *cli,
 			       struct osc_async_page *oap,
-			       int bytes)
+			       int npgs, int bytes)
 __must_hold(&cli->cl_loi_list_lock)
 {
 	int rc;
@@ -1715,14 +1783,16 @@ __must_hold(&cli->cl_loi_list_lock)
 	if (rc < 0)
 		return 0;
 
-	if (cli->cl_dirty_pages < cli->cl_dirty_max_pages) {
-		if (atomic_long_add_return(1, &obd_dirty_pages) <=
+	if (cli->cl_dirty_max_pages > 0 &&
+	    (cli->cl_dirty_pages == 0 ||
+	     cli->cl_dirty_pages + npgs <= cli->cl_dirty_max_pages)) {
+		if (atomic_long_add_return(npgs, &obd_dirty_pages) <=
 		    obd_max_dirty_pages) {
-			osc_consume_write_grant(cli, &oap->oap_brw_page);
+			osc_consume_write_grant(cli, &oap->oap_brw);
 			rc = 1;
 			goto out;
 		} else {
-			atomic_long_dec(&obd_dirty_pages);
+			atomic_long_sub(npgs, &obd_dirty_pages);
 		}
 	}
 	/*
@@ -1777,6 +1847,7 @@ static inline void cli_lock_after_unplug(struct client_obd *cli)
  * @cli: client side OBD
  * @osc: pointer to the Lustre client object
  * @oap: Page for caching
+ * @npgs: dirty base pages to account for @oap
  * @bytes: Grants in bytes required
  *
  * The main entry to reserve dirty page accounting. Usually the grant reserved
@@ -1787,7 +1858,7 @@ static inline void cli_lock_after_unplug(struct client_obd *cli)
  */
 static int osc_enter_cache(const struct lu_env *env, struct client_obd *cli,
 			   struct osc_object *osc, struct osc_async_page *oap,
-			   int bytes)
+			   int npgs, int bytes)
 {
 	struct lov_oinfo *loi = osc->oo_oinfo;
 	int rc = -EDQUOT;
@@ -1833,7 +1904,7 @@ static int osc_enter_cache(const struct lu_env *env, struct client_obd *cli,
 	 */
 	remain = wait_event_idle_exclusive_timeout_cmd(
 		cli->cl_cache_waiters,
-		(entered = osc_enter_cache_try(cli, oap, bytes)) ||
+		(entered = osc_enter_cache_try(cli, oap, npgs, bytes)) ||
 		(cli->cl_dirty_pages == 0 && cli->cl_w_in_flight == 0),
 		timeout,
 		cli_unlock_and_unplug(env, cli, oap),
@@ -1954,11 +2025,15 @@ static void osc_update_pending(struct osc_object *obj, int cmd, int delta)
 	if (cmd & OBD_BRW_WRITE) {
 		atomic_add(delta, &obj->oo_nr_writes);
 		atomic_add(delta, &cli->cl_pending_w_pages);
-		LASSERT(atomic_read(&obj->oo_nr_writes) >= 0);
+		LASSERTF(atomic_read(&obj->oo_nr_writes) >= 0,
+			 "oo_nr_writes:%d (added delta:%d)\n",
+			 atomic_read(&obj->oo_nr_writes), delta);
 	} else {
 		atomic_add(delta, &obj->oo_nr_reads);
 		atomic_add(delta, &cli->cl_pending_r_pages);
-		LASSERT(atomic_read(&obj->oo_nr_reads) >= 0);
+		LASSERTF(atomic_read(&obj->oo_nr_reads) >= 0,
+			 "oo_nr_reads:%d (added delta:%d)\n",
+			 atomic_read(&obj->oo_nr_reads), delta);
 	}
 	OSC_IO_DEBUG(obj, "update pending cmd %d delta %d.\n", cmd, delta);
 }
@@ -2131,11 +2206,10 @@ static int try_to_add_extent_for_io(struct client_obd *cli,
 
 	data->erd_max_pages = max(ext->oe_mppr, data->erd_max_pages);
 	EASSERTF(data->erd_page_count != 0 ||
-		 ext->oe_nr_pages <= data->erd_max_pages, ext,
+		 ext->oe_npgs <= data->erd_max_pages, ext,
 		 "The first extent to be fit in a RPC contains %u pages, which is over the limit %u.\n",
-		 ext->oe_nr_pages,
-		 data->erd_max_pages);
-	if (data->erd_page_count + ext->oe_nr_pages > data->erd_max_pages)
+		 ext->oe_npgs, data->erd_max_pages);
+	if (data->erd_page_count + ext->oe_npgs > data->erd_max_pages)
 		RETURN(0);
 
 #if PAGE_SIZE != PTLRPC_BULK_INTEROP_PAGE_SIZE
@@ -2144,7 +2218,7 @@ static int try_to_add_extent_for_io(struct client_obd *cli,
 		unalign_tax = 1;
 
 	/* check for full bulk size when free bulk 64k IOV remain */
-	if (data->erd_io_slots + ext->oe_nr_pages + unalign_tax >
+	if (data->erd_io_slots + ext->oe_npgs + unalign_tax >
 	    data->erd_max_io_slots)
 		RETURN(0);
 #endif
@@ -2158,9 +2232,9 @@ static int try_to_add_extent_for_io(struct client_obd *cli,
 
 	data->erd_max_extents--;
 	data->erd_max_chunks -= chunk_count;
-	data->erd_page_count += ext->oe_nr_pages;
+	data->erd_page_count += ext->oe_npgs;
 #if PAGE_SIZE != PTLRPC_BULK_INTEROP_PAGE_SIZE
-	data->erd_io_slots += ext->oe_nr_pages + unalign_tax;
+	data->erd_io_slots += ext->oe_npgs + unalign_tax;
 #endif
 	list_move_tail(&ext->oe_link, data->erd_rpc_list);
 	ext->oe_owner = current;
@@ -2199,7 +2273,7 @@ static unsigned int get_write_extents(struct osc_object *obj,
 					       oe_link)) != NULL) {
 		if (!try_to_add_extent_for_io(cli, ext, &data))
 			return data.erd_page_count;
-		EASSERT(ext->oe_nr_pages <= data.erd_max_pages, ext);
+		EASSERT(ext->oe_npgs <= data.erd_max_pages, ext);
 	}
 	if (data.erd_page_count == data.erd_max_pages)
 		return data.erd_page_count;
@@ -2323,7 +2397,7 @@ static unsigned int get_read_extents(struct osc_object *obj,
 		if (!try_to_add_extent_for_io(cli, ext, &data))
 			return data.erd_page_count;
 		osc_extent_state_set(ext, OES_RPC);
-		EASSERT(ext->oe_nr_pages <= data.erd_max_pages, ext);
+		EASSERT(ext->oe_npgs <= data.erd_max_pages, ext);
 	}
 	if (data.erd_page_count == data.erd_max_pages)
 		return data.erd_page_count;
@@ -2333,7 +2407,7 @@ static unsigned int get_read_extents(struct osc_object *obj,
 		if (!try_to_add_extent_for_io(cli, ext, &data))
 			break;
 		osc_extent_state_set(ext, OES_RPC);
-		EASSERT(ext->oe_nr_pages <= data.erd_max_pages, ext);
+		EASSERT(ext->oe_npgs <= data.erd_max_pages, ext);
 	}
 
 	LASSERT(data.erd_page_count <= data.erd_max_pages);
@@ -2529,8 +2603,7 @@ int osc_prep_async_page(struct osc_object *osc, struct osc_page *ops,
 		return round_up(sizeof(*oap), 8);
 
 	oap->oap_obj = osc;
-	oap->oap_brw_page.bp_folio = cl_page->cp_folio;
-	oap->oap_brw_page.bp_pgno = cl_folio_pgno(cl_page);
+	oap->oap_brw.bp_folio = cl_page->cp_folio;
 	oap->oap_obj_off = offset;
 	LASSERT(!(offset & ~PAGE_MASK));
 
@@ -2538,35 +2611,56 @@ int osc_prep_async_page(struct osc_object *osc, struct osc_page *ops,
 	 * they're submitted.  Setting this here lets us avoid calling
 	 * cl_page_clip later to set this.
 	 */
-	if (cl_page->cp_type == CPT_TRANSIENT)
+	if (cl_page->cp_type == CPT_TRANSIENT) {
 		oap->oap_async_flags |= ASYNC_COUNT_STABLE|ASYNC_URGENT|
 					ASYNC_READY;
+		oap->oap_brw.bp_pgno = cl_page->cp_pgno;
+	} else {
+		oap->oap_brw.bp_flag |= OBD_BRW_SYS_CACHE;
+		oap->oap_brw.bp_npgs = cl_page->cp_npgs;
+		oap->oap_brw.bp_order = folio_order(cl_page->cp_folio);
+		oap->oap_brw.bp_pgoff = cl_page->cp_off >> PAGE_SHIFT;
+		oap->oap_brw.bp_dirty = oap->oap_brw.bp_npgs;
+	}
 
 	INIT_LIST_HEAD(&oap->oap_pending_item);
 	INIT_LIST_HEAD(&oap->oap_rpc_item);
 
-	CDEBUG(D_INFO, "oap %p folio %p pg:%d obj off %llu\n",
-	       oap, oap->oap_brw_page.bp_folio, oap->oap_brw_page.bp_pgno,
+	CDEBUG(D_INFO, "oap %p folio %p pg:%d npgs:%d type:%d obj off %llu\n",
+	       oap, oap->oap_brw.bp_folio, brw_pgno(&oap->oap_brw),
+	       brw_npgs(&oap->oap_brw), cl_page->cp_type,
 	       oap->oap_obj_off);
 	RETURN(0);
 }
 EXPORT_SYMBOL(osc_prep_async_page);
 
+static bool osc_lock_covers(struct osc_lock *oscl, pgoff_t start,
+			    pgoff_t end)
+{
+	struct cl_lock_descr *descr = &oscl->ols_cl.cls_lock->cll_descr;
+
+	return descr->cld_start <= start && descr->cld_end >= end;
+}
+
 int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
-		       struct osc_object *osc, struct osc_page *ops,
-		       cl_commit_cbt cb)
+		       struct osc_object *osc, struct osc_page *opg,
+		       cl_commit_cbt cb, struct cl_page_batch *cl_batch)
 {
 	struct osc_io *oio = osc_env_io(env);
 	struct osc_extent *ext = NULL;
-	struct osc_async_page *oap = &ops->ops_oap;
+	struct osc_async_page *oap = &opg->ops_oap;
 	struct client_obd *cli = osc_cli(osc);
-	pgoff_t index;
+	pgoff_t start;
+	pgoff_t end;
 	unsigned int tmp;
 	unsigned int grants = 0;
 	u32 brw_flags = OBD_BRW_ASYNC;
 	int cmd = OBD_BRW_WRITE;
 	int need_release = 0;
 	int rc = 0;
+	int npgs;
+	int ppc_bits = cli->cl_chunkbits - PAGE_SHIFT;
+	unsigned int chunks;
 
 	ENTRY;
 	if (!cli->cl_import ||
@@ -2578,7 +2672,7 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 		RETURN(-EBUSY);
 
 	/* Set the OBD_BRW_SRVLOCK before the page is queued. */
-	brw_flags |= ops->ops_srvlock ? OBD_BRW_SRVLOCK : 0;
+	brw_flags |= opg->ops_srvlock ? OBD_BRW_SRVLOCK : 0;
 	if (io->ci_noquota) {
 		brw_flags |= OBD_BRW_NOQUOTA;
 		cmd |= OBD_BRW_NOQUOTA;
@@ -2617,19 +2711,56 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 	}
 
 	oap->oap_cmd = cmd;
-	oap->oap_page_off = ops->ops_from;
-	oap->oap_count = ops->ops_to - ops->ops_from + 1;
+	oap->oap_page_off = opg->ops_from;
+	oap->oap_brw.bp_count = opg->ops_to - opg->ops_from + 1;
 	/* No need to hold a lock here,
 	 * since this page is not in any list yet. */
 	oap->oap_async_flags = 0;
-	oap->oap_brw_flags = brw_flags;
-	oap->oap_brw_page.bp_pgno = cl_folio_pgno(ops->ops_cl.cpl_page);
+	oap->oap_brw.bp_folio = opg->ops_cl.cpl_page->cp_folio;
+	oap->oap_brw.bp_flag = brw_flags | OBD_BRW_SYS_CACHE;
+	oap->oap_brw.bp_order = folio_order(oap->oap_brw.bp_folio);
+	/* Later writes to a queued folio do not requeue it, so the whole
+	 * folio is dirtied, which needs the lock and one RPC to cover it.
+	 */
+	npgs = folio_nr_pages(oap->oap_brw.bp_folio);
+	start = osc_index(opg);
+	if (!opg->ops_srvlock &&
+	    osc_lock_covers(oio->oi_write_osclock, start, start + npgs - 1) &&
+	    osc_folio_fits(cli, start, npgs)) {
+		oap->oap_page_off = 0;
+		oap->oap_brw.bp_npgs = npgs;
+		oap->oap_brw.bp_pgoff = 0;
+	} else if (cl_io_is_mkwrite(io) && !opg->ops_srvlock && npgs > 1) {
+		/* mkwrite drops a folio that no longer fits and refaults */
+		RETURN(-ERANGE);
+	} else if (opg->ops_srvlock || cl_io_is_mkwrite(io)) {
+		/* bp_count is measured from the folio start */
+		oap->oap_page_off &= ~PAGE_MASK;
+		oap->oap_brw.bp_count = opg->ops_to + 1 - oap->oap_page_off;
+		oap->oap_brw.bp_npgs = cl_page_npgs_used(opg->ops_cl.cpl_page);
+		oap->oap_brw.bp_pgoff = opg->ops_cl.cpl_page->cp_off >>
+					PAGE_SHIFT;
+		if ((start + oap->oap_brw.bp_pgoff) %
+		    cli->cl_max_pages_per_rpc_write + oap->oap_brw.bp_npgs >
+		    cli->cl_max_pages_per_rpc_write)
+			RETURN(-ERANGE);
+	} else {
+		RETURN(-ERANGE);
+	}
+	oap->oap_brw.bp_dirty = oap->oap_brw.bp_npgs;
 
-	OSC_IO_DEBUG(osc, "oap %p folio %p pg:%d added for cmd %d\n",
-		     oap, oap->oap_brw_page.bp_folio,
-		     oap->oap_brw_page.bp_pgno, oap->oap_cmd & OBD_BRW_RWMASK);
+	LASSERT(opg->ops_cl.cpl_page->cp_type != CPT_TRANSIENT);
+	LASSERT(brw_npgs(&oap->oap_brw) == oap->oap_brw.bp_npgs);
+	LASSERT(oap->oap_brw.bp_count <= folio_size(oap->oap_brw.bp_folio));
 
-	index = osc_index(oap2osc(oap));
+	npgs = brw_npgs(&oap->oap_brw);
+	OSC_IO_DEBUG(osc, "oap %p folio %p pg:%d npgs:%d added for cmd %d\n",
+		     oap, oap->oap_brw.bp_folio, brw_pgno(&oap->oap_brw),
+		     brw_npgs(&oap->oap_brw), oap->oap_cmd & OBD_BRW_RWMASK);
+
+	start = osc_index(oap2osc(oap)) + oap->oap_brw.bp_pgoff;
+	end = start + oap->oap_brw.bp_npgs - 1;
+	chunks = (end >> ppc_bits) - (start >> ppc_bits) + 1;
 
 	/* Add this page into extent by the following steps:
 	 * 1. if there exists an active extent for this IO, mostly this page
@@ -2638,40 +2769,38 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 	 * 2. otherwise, a new extent will be allocated. */
 
 	ext = oio->oi_active;
-	if (ext != NULL && ext->oe_state != OES_ACTIVE) {
+	if (ext && (ext->oe_state != OES_ACTIVE || end > ext->oe_max_end)) {
 		need_release = 1;
-	} else if (ext != NULL && ext->oe_start <= index &&
-		   ext->oe_max_end >= index) {
-		/* one chunk plus extent overhead must be enough to write this
-		 * page */
-		grants = (1 << cli->cl_chunkbits) + cli->cl_grant_extent_tax;
-		if (ext->oe_end >= index)
+	} else if (ext && ext->oe_start <= start && ext->oe_max_end >= end) {
+		grants = (1 << cli->cl_chunkbits) * chunks;
+		grants += cli->cl_grant_extent_tax;
+		if (ext->oe_end >= end)
 			grants = 0;
 
 		/* it doesn't need any grant to dirty this page */
 		spin_lock(&cli->cl_loi_list_lock);
-		rc = osc_enter_cache_try(cli, oap, grants);
+		rc = osc_enter_cache_try(cli, oap, npgs, grants);
 		if (rc == 0) { /* try failed */
 			grants = 0;
 			need_release = 1;
-		} else if (ext->oe_end < index) {
+		} else if (ext->oe_end < end) {
 			tmp = grants;
 			/* try to expand this extent */
-			rc = osc_extent_expand(ext, index, &tmp);
+			rc = osc_extent_expand(ext, start, npgs, &tmp);
 			if (rc < 0) {
 				need_release = 1;
 				/* don't free reserved grant */
 			} else {
 				OSC_EXTENT_DUMP(D_CACHE, ext,
-						"expanded for %lu.\n", index);
+						"expanded for %lu.\n", start);
 				osc_unreserve_grant_nolock(cli, grants, tmp);
 				grants = 0;
 			}
 		}
 		spin_unlock(&cli->cl_loi_list_lock);
 		rc = 0;
-	} else if (ext != NULL) {
-		/* index is located outside of active extent */
+	} else if (ext) {
+		/* start is located outside of active extent */
 		need_release = 1;
 	}
 	if (need_release) {
@@ -2682,7 +2811,8 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 
 	if (ext == NULL) {
 restart_find:
-		tmp = (1 << cli->cl_chunkbits) + cli->cl_grant_extent_tax;
+		tmp = (1 << cli->cl_chunkbits) * chunks;
+		tmp += cli->cl_grant_extent_tax;
 
 		/* try to find new extent to cover this page */
 		LASSERT(oio->oi_active == NULL);
@@ -2696,17 +2826,17 @@ restart_find:
 		 * or osc_extent_find(), so we must mark dirty & unlock
 		 * any pages in the write commit folio_batch.
 		 */
-		osc_io_commit_batch(env, io, osc, PAGE_SIZE, cb);
+		osc_io_commit_batch(env, io, osc, cl_batch, 0, cb);
 
 		if (grants == 0) {
-			rc = osc_enter_cache(env, cli, osc, oap, tmp);
+			rc = osc_enter_cache(env, cli, osc, oap, npgs, tmp);
 			if (rc == 0)
 				grants = tmp;
 		}
 
 		tmp = grants;
 		if (rc == 0) {
-			ext = osc_extent_find(env, osc, index, &tmp);
+			ext = osc_extent_find(env, osc, start, end, &tmp);
 			if (IS_ERR(ext)) {
 				LASSERT(tmp == grants);
 				osc_exit_cache(cli, oap);
@@ -2720,21 +2850,22 @@ restart_find:
 			osc_unreserve_grant(cli, grants, tmp);
 	}
 
-	LASSERT(ergo(rc == 0, ext != NULL));
-	if (ext != NULL) {
-		EASSERTF(ext->oe_end >= index && ext->oe_start <= index,
-			 ext, "index = %lu.\n", index);
-		LASSERT((oap->oap_brw_flags & OBD_BRW_FROM_GRANT) != 0);
+	LASSERT(ergo(rc == 0, ext));
+	if (ext) {
+		EASSERTF(ext->oe_start <= start && end <= ext->oe_end,
+			 ext, "start = %lu end = %lu.\n",
+			 start, end);
+		LASSERT(oap->oap_brw.bp_flag & OBD_BRW_FROM_GRANT);
 
 		osc_object_lock(osc);
 		if (ext->oe_state == OES_CACHE) {
 			osc_extent_state_set(ext, OES_ACTIVE);
 			osc_update_pending(osc, OBD_BRW_WRITE,
-					   -ext->oe_nr_pages);
+					   -ext->oe_npgs);
 			list_del_init(&ext->oe_link);
 		}
 		if ((CFS_FAIL_CHECK(OBD_FAIL_OSC_EXTENT_RESTART) &&
-		     ext->oe_nr_pages > 0) ||
+		     ext->oe_npgs > 0) ||
 		    ext->oe_state != OES_ACTIVE) {
 			osc_object_unlock(osc);
 			osc_extent_get(ext);
@@ -2742,7 +2873,7 @@ restart_find:
 			oio->oi_active = NULL;
 
 			/* @ext cannot be written while we hold its pages */
-			osc_io_commit_batch(env, io, osc, PAGE_SIZE, cb);
+			osc_io_commit_batch(env, io, osc, cl_batch, 0, cb);
 
 			/* Waiting for IO finished.  */
 			rc = osc_extent_wait(env, ext, OES_INV, true);
@@ -2756,12 +2887,13 @@ restart_find:
 			GOTO(restart_find, rc);
 		}
 
-		if (ext->oe_nr_pages == 0)
-			ext->oe_srvlock = ops->ops_srvlock;
+		if (ext->oe_nr_oap == 0)
+			ext->oe_srvlock = opg->ops_srvlock;
 		else
-			LASSERT(ext->oe_srvlock == ops->ops_srvlock);
-		++ext->oe_nr_pages;
-		list_add_tail(&oap->oap_pending_item, &ext->oe_pages);
+			LASSERT(ext->oe_srvlock == opg->ops_srvlock);
+		++ext->oe_nr_oap;
+		ext->oe_npgs += npgs;
+		list_add_tail(&oap->oap_pending_item, &ext->oe_oap);
 		osc_object_unlock(osc);
 
 		if (!ext->oe_layout_version)
@@ -2787,14 +2919,16 @@ int osc_teardown_async_page(const struct lu_env *env,
 		rc = -EBUSY;
 	} else if (!list_empty(&oap->oap_pending_item)) {
 		struct osc_extent *ext = NULL;
+		pgoff_t start = osc_index(oap2osc(oap));
 
+		start += oap->oap_brw.bp_pgoff;
 		osc_object_lock(obj);
-		ext = osc_extent_lookup(obj, osc_index(oap2osc(oap)));
+		ext = osc_extent_lookup(obj, start);
 		osc_object_unlock(obj);
 		/* only truncated pages are allowed to be taken out.
 		 * See osc_extent_truncate() and osc_cache_truncate_start()
 		 * for details. */
-		if (ext != NULL && ext->oe_state != OES_TRUNC) {
+		if (ext && ext->oe_state != OES_TRUNC) {
 			OSC_EXTENT_DUMP(D_ERROR, ext, "trunc at %lu.\n",
 					osc_index(oap2osc(oap)));
 			rc = -EBUSY;
@@ -2921,8 +3055,7 @@ int osc_queue_dio_pages(const struct lu_env *env, struct cl_io *io,
 				opg = osc_cl_page_osc(page, obj);
 				oap = &opg->ops_oap;
 
-				osc_consume_write_grant(cli,
-							&oap->oap_brw_page);
+				osc_consume_write_grant(cli, &oap->oap_brw);
 			}
 			if (is_aio)
 				atomic_long_add(page_count, &obd_dirty_pages);
@@ -2946,9 +3079,9 @@ int osc_queue_dio_pages(const struct lu_env *env, struct cl_io *io,
 	}
 
 	ext->oe_is_rdma_only = !!(brw_flags & OBD_BRW_RDMA_ONLY);
-	ext->oe_nr_pages = page_count;
+	ext->oe_nr_oap = ext->oe_npgs = page_count; /* DIO npgs == oap */
 	ext->oe_mppr = mppr;
-	list_splice_init(list, &ext->oe_pages);
+	list_splice_init(list, &ext->oe_oap);
 	ext->oe_layout_version = io->ci_layout_version;
 	if (wait_sync)
 		osc_extent_get(ext);
@@ -2992,7 +3125,8 @@ int osc_queue_sync_pages(const struct lu_env *env, struct cl_io *io,
 	struct client_obd *cli = osc_cli(obj);
 	struct osc_extent *ext;
 	struct osc_async_page *oap;
-	int page_count = 0;
+	int npgs = 0;
+	int oap_count = 0;
 	int mppr = brw_flags & OBD_BRW_READ ? cli->cl_max_pages_per_rpc_read :
 					      cli->cl_max_pages_per_rpc_write;
 	bool ciphertext = false;
@@ -3008,16 +3142,20 @@ int osc_queue_sync_pages(const struct lu_env *env, struct cl_io *io,
 	list_for_each_entry(oap, list, oap_pending_item) {
 		struct osc_page *opg = oap2osc_page(oap);
 		pgoff_t index = osc_index(opg);
+		int npages = brw_npgs(&oap->oap_brw);
 
-		if (index > end)
-			end = index;
+		index += oap->oap_brw.bp_pgoff;
+		if (index + npages - 1 > end)
+			end = index + npages - 1;
 		if (index < start)
 			start = index;
-		++page_count;
-		mppr <<= (page_count > mppr);
+		++oap_count;
+		npgs += npages;
+		while (npgs > mppr)
+			mppr <<= 1;
 
 		if (unlikely(opg->ops_from > 0 ||
-			     opg->ops_to < PAGE_SIZE - 1))
+			     opg->ops_to < brw_size(&oap->oap_brw) - 1))
 			can_merge = false;
 		ciphertext |= oap2cl_page(oap)->cp_ciphertext;
 	}
@@ -3051,9 +3189,10 @@ int osc_queue_sync_pages(const struct lu_env *env, struct cl_io *io,
 	ext->oe_dio = !!(brw_flags & OBD_BRW_NOCACHE);
 	ext->oe_ciphertext = ciphertext;
 	ext->oe_is_rdma_only = !!(brw_flags & OBD_BRW_RDMA_ONLY);
-	ext->oe_nr_pages = page_count;
+	ext->oe_nr_oap = oap_count;
+	ext->oe_npgs = npgs;
 	ext->oe_mppr = mppr;
-	list_splice_init(list, &ext->oe_pages);
+	list_splice_init(list, &ext->oe_oap);
 	ext->oe_layout_version = io->ci_layout_version;
 
 	osc_object_lock(obj);
@@ -3075,7 +3214,7 @@ int osc_queue_sync_pages(const struct lu_env *env, struct cl_io *io,
 		} else {
 			list_add_tail(&ext->oe_link, &obj->oo_urgent_exts);
 		}
-		osc_update_pending(obj, OBD_BRW_WRITE, page_count);
+		osc_update_pending(obj, OBD_BRW_WRITE, npgs);
 	} else {
 		bool hp_read = false;
 		struct ldlm_lock *dlmlock;
@@ -3108,7 +3247,7 @@ int osc_queue_sync_pages(const struct lu_env *env, struct cl_io *io,
 			list_add_tail(&ext->oe_link, &obj->oo_hp_read_exts);
 		else
 			list_add_tail(&ext->oe_link, &obj->oo_reading_exts);
-		osc_update_pending(obj, OBD_BRW_READ, page_count);
+		osc_update_pending(obj, OBD_BRW_READ, npgs);
 	}
 
 	OSC_EXTENT_DUMP(D_CACHE, ext, "allocate ext: write=%d\n",
@@ -3183,7 +3322,7 @@ again:
 			EASSERT(ext->oe_state == OES_CACHE, ext);
 			osc_extent_state_set(ext, OES_TRUNC);
 			osc_update_pending(obj, OBD_BRW_WRITE,
-					   -ext->oe_nr_pages);
+					   -ext->oe_npgs);
 		}
 		/* This extent could be on the full extents list, that's OK */
 		if (!list_empty(&ext->oe_link))
@@ -3216,7 +3355,7 @@ again:
 
 			OSC_EXTENT_DUMP(D_ERROR, ext,
 					"truncate error %d\n", rc);
-		} else if (ext->oe_nr_pages == 0) {
+		} else if (ext->oe_nr_oap == 0) {
 			osc_extent_remove(ext);
 		} else {
 			/* this must be an overlapped extent which means only
@@ -3270,7 +3409,7 @@ void osc_cache_truncate_end(const struct lu_env *env, struct osc_extent *ext)
 		struct osc_object *obj = ext->oe_obj;
 		bool unplug = false;
 
-		EASSERT(ext->oe_nr_pages > 0, ext);
+		EASSERT(ext->oe_nr_oap > 0, ext);
 		EASSERT(ext->oe_state == OES_TRUNC, ext);
 		EASSERT(!ext->oe_urgent, ext);
 
@@ -3282,7 +3421,7 @@ void osc_cache_truncate_end(const struct lu_env *env, struct osc_extent *ext)
 			list_move_tail(&ext->oe_link, &obj->oo_urgent_exts);
 			unplug = true;
 		}
-		osc_update_pending(obj, OBD_BRW_WRITE, ext->oe_nr_pages);
+		osc_update_pending(obj, OBD_BRW_WRITE, ext->oe_npgs);
 		osc_object_unlock(obj);
 		osc_extent_put(env, ext);
 
@@ -3367,8 +3506,8 @@ static bool osc_extent_has_page_before(struct osc_extent *ext, pgoff_t start)
 	if (ext->oe_start >= start)
 		return false;
 
-	list_for_each_entry(oap, &ext->oe_pages, oap_pending_item)
-		if (osc_index(oap2osc(oap)) < start)
+	list_for_each_entry(oap, &ext->oe_oap, oap_pending_item)
+		if (osc_index(oap2osc(oap)) + oap->oap_brw.bp_pgoff < start)
 			return true;
 
 	return false;
@@ -3438,7 +3577,7 @@ repeat:
 		ext->oe_fsync_wait = 1;
 		switch (ext->oe_state) {
 		case OES_CACHE:
-			cached += ext->oe_nr_pages;
+			cached += ext->oe_npgs;
 			/* A discard from a truncate size is page aligned, so a
 			 * chunk-wide extent may hold dirty pages below @start.
 			 * Write it back: only a kept object maps data below
@@ -3470,7 +3609,7 @@ repeat:
 				 */
 				if (list != NULL) {
 					list_move_tail(&ext->oe_link, list);
-					result += ext->oe_nr_pages;
+					result += ext->oe_npgs;
 				}
 				unplug = true;
 			} else {
@@ -3480,7 +3619,7 @@ repeat:
 				pgoff_t a_start = round_down(start, align_by);
 				pgoff_t a_end = round_up(end, align_by);
 
-				result += ext->oe_nr_pages;
+				result += ext->oe_npgs;
 
 				/* overflow case */
 				if (end && !a_end)
@@ -3495,10 +3634,9 @@ repeat:
 					 a_end, start, end, align_by, pcc_bits);
 				osc_extent_state_set(ext, OES_LOCKING);
 				ext->oe_owner = current;
-				list_move_tail(&ext->oe_link,
-						   &discard_list);
+				list_move_tail(&ext->oe_link, &discard_list);
 				osc_update_pending(obj, OBD_BRW_WRITE,
-						   -ext->oe_nr_pages);
+						   -ext->oe_npgs);
 			}
 			break;
 		case OES_ACTIVE:
@@ -3514,8 +3652,8 @@ repeat:
 				list_move_tail(&ext->oe_link,
 					       &obj->oo_urgent_exts);
 				osc_update_pending(obj, OBD_BRW_WRITE,
-						   ext->oe_nr_pages);
-				result += ext->oe_nr_pages;
+						   ext->oe_npgs);
+				result += ext->oe_npgs;
 				unplug = true;
 			}
 
@@ -3613,8 +3751,8 @@ EXPORT_SYMBOL(osc_cache_writeback_range);
  * @env: Lustre environment
  * @io: client IO context
  * @osc: pointer to the Lustre client object
- * @start: Start index
- * @end: End index
+ * @begin: first byte
+ * @end: last byte, or OBD_OBJECT_EOF
  * @cb: callback function
  * @cbdata: Data for callback
  *
@@ -3626,13 +3764,16 @@ EXPORT_SYMBOL(osc_cache_writeback_range);
  * * at least one page in @queue unless there is no covered page.
  */
 bool osc_page_gang_lookup(const struct lu_env *env, struct cl_io *io,
-			  struct osc_object *osc, pgoff_t start, pgoff_t end,
+			  struct osc_object *osc, loff_t begin, loff_t end,
 			  osc_page_gang_cbt cb, void *cbdata)
 {
 	struct osc_page *ops;
 	struct folio_batch fbatch;
 	void **pvec;
 	pgoff_t idx;
+	pgoff_t from;
+	pgoff_t start = begin >> PAGE_SHIFT;
+	pgoff_t finish = CL_PAGE_EOF;
 	unsigned int nr;
 	unsigned int i;
 	unsigned int j;
@@ -3641,7 +3782,12 @@ bool osc_page_gang_lookup(const struct lu_env *env, struct cl_io *io,
 
 	ENTRY;
 
-	idx = start;
+	if (end != OBD_OBJECT_EOF)
+		finish = end >> PAGE_SHIFT;
+
+	/* start scanning from the earliest index (start - max folio pages) */
+	from = idx = start - min_t(pgoff_t, start,
+				   (1 << CL_PAGE_FOLIO_MAX_ORDER) - 1);
 	pvec = osc_env_info(env)->oti_pvec;
 	ll_folio_batch_init(&fbatch);
 	spin_lock(&osc->oo_tree_lock);
@@ -3654,19 +3800,31 @@ bool osc_page_gang_lookup(const struct lu_env *env, struct cl_io *io,
 			ops = pvec[i];
 			pvec[i] = NULL;
 
+			page = ops->ops_cl.cpl_page;
+			if (IS_ERR_OR_NULL(page))
+				continue;
+
 			idx = osc_index(ops);
-			if (idx > end) {
+			if (idx + folio_nr_pages(page->cp_folio) - 1 < start) {
+				idx += folio_nr_pages(page->cp_folio);
+				continue;
+			}
+			if (idx > finish) {
 				end_of_region = true;
 				break;
 			}
-
-			page = ops->ops_cl.cpl_page;
 			LASSERT(page->cp_type == CPT_CACHEABLE);
+			idx += page->cp_npgs;
 			if (page->cp_state == CPS_FREEING)
 				continue;
-
 			cl_page_get(page);
 			pvec[j++] = ops;
+		}
+		if (!end_of_region && !j) {
+			from += nr;
+			if (idx < from)
+				idx = from;
+			continue;
 		}
 
 		/*
@@ -3680,7 +3838,7 @@ bool osc_page_gang_lookup(const struct lu_env *env, struct cl_io *io,
 		spin_unlock(&osc->oo_tree_lock);
 		tree_lock = false;
 
-		res = (*cb)(env, io, pvec, j, cbdata);
+		res = (*cb)(env, io, begin, end, pvec, j, cbdata);
 
 		for (i = 0; i < j; ++i) {
 			ops = pvec[i];
@@ -3709,7 +3867,6 @@ bool osc_page_gang_lookup(const struct lu_env *env, struct cl_io *io,
 		if (need_resched())
 			cond_resched();
 
-		++idx;
 		spin_lock(&osc->oo_tree_lock);
 		tree_lock = true;
 	}
@@ -3740,6 +3897,7 @@ static pgoff_t osc_first_covered_index(const struct lu_env *env,
  * Check if page @page is covered by an extra lock or discard it.
  */
 static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
+				 loff_t begin, loff_t end,
 				 void **pvec, int count, void *cbdata)
 {
 	struct osc_thread_info *info = osc_env_info(env);
@@ -3748,14 +3906,15 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 
 	for (i = 0; i < count; i++) {
 		struct osc_page *ops = pvec[i];
-		struct cl_page *page = ops->ops_cl.cpl_page;
+		struct cl_page *cl_page = ops->ops_cl.cpl_page;
 		pgoff_t index = osc_index(ops);
+		pgoff_t last = index + cl_page->cp_npgs - 1;
 		bool discard = false;
 
 		/* negative lock caching */
 		if (index < info->oti_ng_index) {
 			discard = true;
-		} else if (index >= info->oti_fn_index) {
+		} else if (last >= info->oti_fn_index) {
 			struct ldlm_lock *tmp;
 
 			/* refresh non-overlapped index */
@@ -3763,7 +3922,7 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 						   OSC_DAP_FL_TEST_LOCK |
 						   OSC_DAP_FL_AST);
 			if (tmp != NULL) {
-				__u64 end = tmp->l_policy_data.l_extent.end;
+				__u64 lend = tmp->l_policy_data.l_extent.end;
 
 				/* Cache the first-non-overlapped index so as
 				 * to skip all pages within [index,
@@ -3771,10 +3930,13 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 				 * lock is canceled, it will discard these
 				 * pages.
 				 */
-				info->oti_fn_index = (end + 1) >> PAGE_SHIFT;
-				if (end == OBD_OBJECT_EOF)
+				info->oti_fn_index = (lend + 1) >> PAGE_SHIFT;
+				if (lend == OBD_OBJECT_EOF)
 					info->oti_fn_index = CL_PAGE_EOF;
 				ldlm_lock_put(tmp);
+				/* keep a folio only if one lock covers it */
+				if (last >= info->oti_fn_index)
+					discard = true;
 			} else {
 				info->oti_ng_index =
 					osc_first_covered_index(env, osc,
@@ -3784,11 +3946,11 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 		}
 
 		if (discard) {
-			if (cl_page_own(env, io, page) == 0) {
-				cl_page_discard(env, io, page);
-				cl_page_disown(env, io, page);
+			if (cl_page_own(env, io, cl_page) == 0) {
+				cl_page_discard(env, io, cl_page);
+				cl_page_disown(env, io, cl_page);
 			} else {
-				LASSERT(page->cp_state == CPS_FREEING);
+				LASSERT(cl_page->cp_state == CPS_FREEING);
 			}
 		}
 
@@ -3798,6 +3960,7 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 }
 
 bool osc_discard_cb(const struct lu_env *env, struct cl_io *io,
+		    loff_t start, loff_t end,
 		    void **pvec, int count, void *cbdata)
 {
 	struct osc_thread_info *info = osc_env_info(env);
@@ -3805,21 +3968,25 @@ bool osc_discard_cb(const struct lu_env *env, struct cl_io *io,
 
 	for (i = 0; i < count; i++) {
 		struct osc_page *ops = pvec[i];
-		struct cl_page *page = ops->ops_cl.cpl_page;
+		struct cl_page *cl_page = ops->ops_cl.cpl_page;
+		struct folio *folio;
 
-		/* page is top page. */
-		info->oti_next_index = osc_index(ops) + 1;
-		if (cl_page_own(env, io, page) == 0) {
-			if (!ergo(page->cp_type == CPT_CACHEABLE,
-				  !folio_test_dirty(page->cp_folio)))
-				CL_PAGE_DEBUG(D_ERROR, env, page,
-					      "discard dirty page?\n");
+		if (IS_ERR_OR_NULL(cl_page))
+			continue;
+		folio = cl_page->cp_folio;
+		/* page is head page. */
+		info->oti_next_index = osc_index(ops) + cl_page->cp_npgs;
+		if (cl_page_own(env, io, cl_page) == 0) {
+			if (!ergo(cl_page->cp_type == CPT_CACHEABLE,
+				  !folio_test_dirty(folio)))
+				CL_PAGE_DEBUG(D_ERROR, env, cl_page,
+					      "discard dirty folio?\n");
 
-			/* discard the page */
-			cl_page_discard(env, io, page);
-			cl_page_disown(env, io, page);
+			/* discard the cl_page */
+			cl_page_discard(env, io, cl_page);
+			cl_page_disown(env, io, cl_page);
 		} else {
-			LASSERT(page->cp_state == CPS_FREEING);
+			LASSERT(cl_page->cp_state == CPS_FREEING);
 		}
 	}
 
@@ -3868,8 +4035,9 @@ int osc_lock_discard_pages(const struct lu_env *env, struct osc_object *osc,
 	info->oti_fn_index = info->oti_next_index = start;
 	info->oti_ng_index = 0;
 
-	osc_page_gang_lookup(env, io, osc,
-			     info->oti_next_index, end, cb, osc);
+	osc_page_gang_lookup(env, io, osc, start << PAGE_SHIFT,
+			     end == CL_PAGE_EOF ? OBD_OBJECT_EOF :
+			     ((end + 1) << PAGE_SHIFT) - 1, cb, osc);
 out:
 	cl_io_fini(env, io);
 	RETURN(result);

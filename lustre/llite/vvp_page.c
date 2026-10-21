@@ -117,7 +117,7 @@ static void vvp_page_complete_read(const struct lu_env *env,
 	CL_PAGE_HEADER(D_PAGE, env, cp, "completing READ with %d\n", ioret);
 
 	if (cp->cp_defer_uptodate)
-		ll_ra_count_put(ll_i2sbi(inode), 1);
+		ll_ra_count_put(ll_i2sbi(inode), folio_nr_pages(folio));
 
 	if (ioret == 0)  {
 		/**
@@ -206,6 +206,12 @@ int vvp_page_init(const struct lu_env *env, struct cl_object *obj,
 		/* in cache, decref in cl_page_delete() */
 		refcount_inc(&cl_page->cp_ref);
 		cl_page_slice_add(cl_page, cpl, obj, &vvp_page_ops);
+		/* faults can create large folios this file may not use; the
+		 * slice must be added first so the error path detaches it
+		 */
+		if (cl_page->cp_npgs > 1 &&
+		    !ll_large_folios_allowed(vvp_object_inode(obj)))
+			return -ERANGE;
 	}
 
 	return 0;

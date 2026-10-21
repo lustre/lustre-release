@@ -1253,7 +1253,7 @@ are placed into a list of vui_queue of vvp_io. In the normal case the pages will
 be committed after all pages are handled by calling vvp_io_write_commit(). In
 vvp_io_commit_write(), it calls cl_io_commit_async() to submit the dirty pages
 into OSC writeback cache, where grant are allocated and the pages are added into
-a red-black tree of osc_extent. In case there is no enough grant on the client
+a red-black tree of osc_extent. In case there is not enough grant on the client
 side, cl_io_commit_async will fail with -EDQUOT and the pages are transferred
 immediately by calling ll_page_sync_io().
 

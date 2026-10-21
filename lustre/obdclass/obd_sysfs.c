@@ -427,6 +427,14 @@ static ssize_t memused_max_show(struct kobject *kobj, struct attribute *attr,
 }
 LUSTRE_RO_ATTR(memused_max);
 
+static ssize_t dirty_pages_show(struct kobject *kobj, struct attribute *attr,
+				char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%ld\n",
+			 atomic_long_read(&obd_dirty_pages));
+}
+LUSTRE_RO_ATTR(dirty_pages);
+
 static ssize_t max_dirty_mb_show(struct kobject *kobj, struct attribute *attr,
 				 char *buf)
 {
@@ -869,6 +877,7 @@ static struct attribute *lustre_attrs[] = {
 	&lustre_attr_jobid_this_session.attr,
 	&lustre_attr_timeout.attr,
 	&lustre_attr_debug_raw_pointers.attr,
+	&lustre_attr_dirty_pages.attr,
 	&lustre_attr_max_dirty_mb.attr,
 	&lustre_sattr_debug_peer_on_timeout.u.attr,
 	&lustre_sattr_dump_on_timeout.u.attr,

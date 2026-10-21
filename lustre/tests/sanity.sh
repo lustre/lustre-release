@@ -13852,7 +13852,16 @@ test_64l() {
 	[[ $PARALLEL != "yes" ]] || skip "skip parallel run"
 
 	local pgsz=$(get_page_size client)
+	local llite=llite.$FSNAME-*
+	local large
 	local fl
+
+	# a large folio queues both pages in one call, so turn them off
+	large=$($LCTL get_param -n $llite.large_folios 2>/dev/null | head -1)
+	if [[ -n "$large" ]]; then
+		$LCTL set_param -n $llite.large_folios=0
+		stack_trap "$LCTL set_param -n $llite.large_folios=$large"
+	fi
 
 	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
 	# not zeroes, so a lost page does not read back as a hole
@@ -20812,6 +20821,16 @@ test_127c() { # LU-12394
 	done
 
 	# Test mmap write and read
+	local llite=llite.$FSNAME-*
+	local large
+
+	# a large folio is mapped by one fault, so count base pages instead
+	large=$($LCTL get_param -n $llite.large_folios 2>/dev/null | head -1)
+	if [[ -n "$large" ]]; then
+		$LCTL set_param -n $llite.large_folios=0
+		stack_trap "$LCTL set_param -n $llite.large_folios=$large"
+	fi
+
 	$LCTL set_param llite.*.extents_stats=c
 	size=512
 	dd if=/dev/zero of=$DIR/$tfile bs=${size}K count=1
@@ -34059,7 +34078,11 @@ test_276() {
 run_test 276 "Race between mount and obd_statfs"
 
 test_277() {
+	sysctl vm.drop_caches=3
 	$LCTL set_param ldlm.namespaces.*.lru_size=0
+	#define OBD_FAIL_OSC_LRU_UNRESERVE_DELAY       0x41c
+	$LCTL set_param fail_loc=0x8000041c
+	stack_trap "$LCTL set_param fail_loc=0"
 	dd if=/dev/zero of=$DIR/$tfile bs=1M count=1
 	local cached_mb=$($LCTL get_param llite.*.max_cached_mb |
 			  awk '/^used_mb/ { print $2 }')
@@ -34069,6 +34092,7 @@ test_277() {
 	stack_trap "rm -f $DIR/$tfile"
 	cached_mb=$($LCTL get_param llite.*.max_cached_mb |
 		    awk '/^used_mb/ { print $2 }')
+	$LCTL set_param fail_loc=0
 	[ $cached_mb -eq 0 ] || error "expected mb 0 got $cached_mb"
 }
 run_test 277 "Direct IO shall drop page cache"
@@ -42345,6 +42369,106 @@ test_842() {
 }
 run_test 842 "Measure ldlm_extent performance"
 
+test_849() {
+	local param=llite.$FSNAME-*.folio_order_max
+	local large=llite.$FSNAME-*.large_folios
+	local saved=$TMP/$tfile.params
+	local max_order
+	local order
+	local enabled
+
+	max_order=$($LCTL get_param -n $param 2>/dev/null) ||
+		skip "folio order tunables are unavailable"
+	(( max_order > 0 )) || skip "large folios are unsupported"
+	save_lustre_params client "$param" > $saved
+	save_lustre_params client "$large" >> $saved
+	stack_trap "restore_lustre_params < $saved; rm -f $saved"
+	test_mkdir $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+
+	$LCTL set_param $param=100 &&
+		error "(0) out-of-range folio order was accepted"
+	[[ $($LCTL get_param -n $param) == $max_order ]] ||
+		error "(1) rejected order changed the limit"
+	[[ $($LCTL get_param -n dirty_pages) =~ ^[0-9]+$ ]] ||
+		error "(2) invalid dirty_pages value"
+	[[ $($LCTL get_param -n llite.$FSNAME-*.folio_order_min) == 0 ]] ||
+		error "(3) unexpected minimum folio order"
+
+	for enabled in 0 1; do
+		$LCTL set_param $large=$enabled ||
+			error "(4) cannot set large_folios=$enabled"
+		for order in 0 $max_order; do
+			local file=$DIR/$tdir/$enabled.$order
+			local checksum
+
+			$LCTL set_param $param=$order ||
+				error "(5) cannot set folio order $order"
+			dd if=/dev/zero of=$file bs=1M count=4 ||
+				error "(6) buffered write failed"
+			$MULTIOP $file OSMRWUc ||
+				error "(7) mmap I/O failed"
+			sync
+			checksum=$(md5sum $file)
+			cancel_lru_locks $OSC
+			dd if=$file of=/dev/null bs=1M count=4 ||
+				error "(8) buffered read failed"
+			[[ $(md5sum $file) == "$checksum" ]] ||
+				error "(9) data changed after cache drop"
+		done
+	done
+
+	# huge page faults must not keep folios that cross stripes
+	local file=$DIR/$tdir/striped
+	local checksum
+
+	$LFS setstripe -S 64K -c $((OSTCOUNT < 3 ? OSTCOUNT : 3)) $file ||
+		error "(10) setstripe $file failed"
+	dd if=/dev/urandom of=$file bs=1M count=4 ||
+		error "(11) buffered write failed"
+	cancel_lru_locks $OSC
+	$MULTIOP $file OSMJRWUc || error "(12) huge page mmap I/O failed"
+	sync
+	checksum=$(md5sum $file)
+	cancel_lru_locks $OSC
+	[[ $(md5sum $file) == "$checksum" ]] ||
+		error "(13) data changed after cache drop"
+
+	# a small overwrite of a clean large folio sends only its own page
+	local pages
+
+	file=$DIR/$tdir/overwrite
+	$LFS setstripe -c 1 -i 0 $file || error "(14) setstripe $file failed"
+	dd if=/dev/urandom of=$file bs=1M count=1 ||
+		error "(15) buffered write failed"
+	sync
+	$LCTL set_param -n osc.*.rpc_stats=0
+	dd if=/dev/zero of=$file bs=4k seek=8 count=1 conv=notrunc ||
+		error "(16) overwrite failed"
+	sync
+	pages=$($LCTL get_param -n osc.*.rpc_stats |
+		sed -n '/pages per rpc/,/^$/p' |
+		awk '/^[0-9]+:/ && $6 > 0 { p = $1 + 0 } END { print p + 0 }')
+	(( pages == 1 )) || error "(17) 4KiB overwrite sent $pages page RPC"
+
+	(( OSTCOUNT >= 2 )) || return 0
+
+	# a folio need not be size aligned in its stripe object
+	file=$DIR/$tdir/unaligned
+	$LFS setstripe -S 192K -c 2 $file ||
+		error "(18) setstripe $file failed"
+	dd if=/dev/urandom of=$file bs=576K count=1 ||
+		error "(19) buffered write failed"
+	$TRUNCATE $file 442368 || error "(20) truncate $file failed"
+	checksum=$(md5sum $file)
+	cancel_lru_locks $OSC
+	(( $(stat -c %s $file) == 442368 )) ||
+		error "(21) size changed after cache drop"
+	[[ $(md5sum $file) == "$checksum" ]] ||
+		error "(22) data changed after cache drop"
+}
+run_test 849 "large folio controls with buffered and mmap I/O"
+
 test_850() {
 	local dir=$DIR/$tdir
 	local file=$dir/$tfile
@@ -42461,7 +42585,7 @@ test_853() {
 	local ranum=$($LCTL get_param -n llite.*.read_ahead_stats |
 		      get_named_value 'readahead.pages' | calc_sum)
 
-	(( ranum == 0 )) || error "should not trigger readahead"
+	(( ranum == 0 )) || error "should not trigger readahead pages $ranum"
 
 	local rndnum=$($LCTL get_param -n llite.*.read_ahead_stats |
 		       get_named_value 'forceread.pages' | calc_sum)
@@ -42738,6 +42862,110 @@ test_857() {
 	}
 }
 run_test 857 "Setting and getting MDT failure_domain"
+
+test_858() {
+	local llite=llite.$FSNAME-$($LFS getname -i $DIR)
+	local limit=64
+	local size=$((limit * 2))
+	local cache
+	local hybrid
+	local large
+	local base
+	local used
+	local res
+
+	(( $($LCTL get_param -n $llite.folio_order_max 2>/dev/null ||
+	     echo 0) > 0 )) ||
+		skip "large folios are unsupported"
+	which fincore || skip_env "This test needs fincore"
+	wait_delete_completed
+	(( $(min_ost_size) > (size + 16) * 1024 )) ||
+		skip_env "Need $size MiB free on each OST"
+
+	cache=$($LCTL get_param -n $llite.max_cached_mb |
+		awk '/^max_cached_mb/ { print $2 }')
+	hybrid=$($LCTL get_param -n $llite.hybrid_io)
+	large=$($LCTL get_param -n $llite.large_folios)
+	stack_trap "$LCTL set_param -n $llite.max_cached_mb=$cache"
+	stack_trap "$LCTL set_param -n $llite.hybrid_io=$hybrid"
+	stack_trap "$LCTL set_param -n $llite.large_folios=$large"
+	$LCTL set_param $llite.hybrid_io=0 \
+		$llite.large_folios=1 \
+		$llite.max_cached_mb=$limit
+
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "(0) setstripe failed"
+	stack_trap "rm -f $DIR/$tfile"
+	cancel_lru_locks
+	base=$($LCTL get_param -n $llite.max_cached_mb |
+	       awk '/^used_mb/ { print $2 }')
+	dd if=/dev/zero of=$DIR/$tfile bs=1M count=$size ||
+		error "(1) write failed"
+	sync
+
+	used=$($LCTL get_param -n $llite.max_cached_mb |
+	       awk '/^used_mb/ { print $2 }')
+	res=$(($(fincore -b -n -o RES $DIR/$tfile) >> 20))
+	echo "max_cached_mb=$limit used_mb=$used (was $base) cached=$res MiB"
+	(( res <= limit )) ||
+		error "(2) $res MiB cached, over max_cached_mb=$limit"
+	(( used - base >= res - 4 && used - base <= res + 4 )) ||
+		error "(3) used_mb=$used (was $base) but $res MiB cached"
+
+	rm -f $DIR/$tfile
+	cancel_lru_locks
+	used=$($LCTL get_param -n $llite.max_cached_mb |
+	       awk '/^used_mb/ { print $2 }')
+	(( used <= base )) ||
+		error "(4) used_mb=$used after removal, was $base"
+}
+run_test 858 "max_cached_mb limits large folio page cache"
+
+test_859() {
+	local file=$DIR/$tfile
+	local orig=$TMP/$tfile.orig
+	local pos=$((2 * 1048576 + 100))
+	local cmd="Ow4096"
+	local bytes
+	local i
+
+	(( $($LCTL get_param -n llite.$FSNAME-*.folio_order_max \
+	     2>/dev/null || echo 0) > 0 )) ||
+		skip "large folios are unsupported"
+	[[ $($LCTL get_param -n llite.$FSNAME-*.large_folios) == 1 ]] ||
+		skip "large folios are disabled"
+
+	stack_trap "rm -f $file $orig"
+	$LFS setstripe -c 1 -i 0 $file || error "(0) setstripe $file failed"
+	dd if=/dev/urandom of=$orig bs=1M count=4 || error "(1) dd failed"
+	cp $orig $file || error "(2) cp failed"
+	sync
+	cancel_lru_locks $OSC
+	$LCTL set_param -n osc.*.stats=clear
+
+	# as a linker does: write, read back, fill a few bytes, read on
+	for ((i = 0; i < 32; i++)); do
+		cmd+="r65536"
+	done
+	cmd+="z${pos}w100"
+	for ((i = 0; i < 32; i++)); do
+		cmd+="r65536"
+	done
+	$MULTIOP $file ${cmd}c || error "(3) multiop $cmd failed"
+	bytes=$($LCTL get_param -n osc.*.stats |
+		awk '/^read_bytes/ { n += $7 } END { print n + 0 }')
+	echo "read $bytes bytes of a 4 MiB file"
+	(( bytes <= 4 * 1048576 )) ||
+		error "(4) read $bytes bytes, readahead was read again"
+
+	cmp -i 4096 -n $((pos - 4096)) $file $orig ||
+		error "(5) data before the write changed"
+	cmp -i $((pos + 100)) $file $orig ||
+		error "(6) data after the write changed"
+	cancel_lru_locks $OSC
+	cmp -i $((pos + 100)) $file $orig ||
+		error "(7) data after the write changed after cache drop"
+}
+run_test 859 "a partial write does not drop readahead of a written file"
 
 test_860() {
 	local file=$DIR/$tfile

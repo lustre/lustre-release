@@ -631,6 +631,8 @@ restart:
 static vm_fault_t ll_page_mkwrite(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
+	struct inode *inode = file_inode(vma->vm_file);
+	struct folio *folio = page_folio(vmf->page);
 	int count = 0;
 	bool printed = false;
 	bool retry;
@@ -641,17 +643,16 @@ static vm_fault_t ll_page_mkwrite(struct vm_fault *vmf)
 	CDEBUG(D_MMAP|D_IOTRACE,
 	       "START file %s:"DFID", vma=%p start=%#lx end=%#lx vm_flags=%#lx idx=%lu\n",
 	       file_dentry(vma->vm_file)->d_name.name,
-	       PFID(&ll_i2info(file_inode(vma->vm_file))->lli_fid), vma,
-	       vma->vm_start, vma->vm_end, vma->vm_flags, vmf->pgoff);
+	       PFID(&ll_i2info(inode)->lli_fid), vma, vma->vm_start,
+	       vma->vm_end, vma->vm_flags, vmf->pgoff);
 
 	result = pcc_page_mkwrite(vma, vmf, &cached);
 	if (cached)
 		return result;
 
+	sb_start_pagefault(inode->i_sb);
 	file_update_time(vma->vm_file);
 	do {
-		struct folio *folio = page_folio(vmf->page);
-
 		retry = false;
 		result = __ll_page_mkwrite(vma, folio, vmf->pgoff, &retry);
 		if (!printed && ++count > 16) {
@@ -666,7 +667,7 @@ static vm_fault_t ll_page_mkwrite(struct vm_fault *vmf)
 
 	switch (result) {
 	case 0:
-		LASSERT(PageLocked(vmf->page));
+		LASSERT(folio_test_locked(folio));
 		result = VM_FAULT_LOCKED;
 		break;
 	case -ENODATA:
@@ -685,20 +686,18 @@ static vm_fault_t ll_page_mkwrite(struct vm_fault *vmf)
 	}
 
 	if (result == VM_FAULT_LOCKED) {
-		ll_rw_stats_tally(ll_i2sbi(file_inode(vma->vm_file)),
-				  current->pid, vma->vm_file->private_data,
-				  vmf->pgoff << PAGE_SHIFT, PAGE_SIZE,
-				  WRITE);
-		ll_stats_ops_tally(ll_i2sbi(file_inode(vma->vm_file)),
-				   LPROC_LL_MKWRITE,
+		ll_rw_stats_tally(ll_i2sbi(inode), current->pid,
+				  vma->vm_file->private_data,
+				  vmf->pgoff << PAGE_SHIFT, PAGE_SIZE, WRITE);
+		ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_MKWRITE,
 				   ktime_us_delta(ktime_get(), kstart));
 	}
 
+	sb_end_pagefault(inode->i_sb);
 	CDEBUG(D_IOTRACE,
 	       "COMPLETED: "DFID": vma=%p start=%#lx end=%#lx vm_flags=%#lx idx=%lu, rc %d\n",
-	       PFID(&ll_i2info(file_inode(vma->vm_file))->lli_fid),
-	       vma, vma->vm_start, vma->vm_end, vma->vm_flags,
-	       vmf->pgoff, result);
+	       PFID(&ll_i2info(inode)->lli_fid), vma, vma->vm_start,
+	       vma->vm_end, vma->vm_flags, vmf->pgoff, result);
 	return result;
 }
 

@@ -292,7 +292,7 @@ static void vvp_io_write_iter_fini(const struct lu_env *env,
 {
 	struct vvp_io *vio = cl2vvp_io(env, ios);
 
-	LASSERT(vio->u.readwrite.vui_queue.pl_nr == 0);
+	LASSERT(vio->u.readwrite.vui_queue.pl_entries == 0);
 }
 
 static int vvp_io_fault_iter_init(const struct lu_env *env,
@@ -663,12 +663,25 @@ static int vvp_io_fault_lock(const struct lu_env *env,
 {
 	struct cl_io *io   = ios->cis_io;
 	struct vvp_io *vio = cl2vvp_io(env, ios);
-	/* XXX LDLM_FL_CBPENDING */
-	return vvp_io_one_lock_index(env,
-				     io, 0,
+	struct folio *folio = vio->u.fault.ft_folio;
+	pgoff_t start = io->u.ci_fault.ft_index;
+	pgoff_t end = start;
+
+	if (io->u.ci_fault.ft_mkwrite && folio) {
+		start = folio->index;
+		end = start + folio_nr_pages(folio) - 1;
+	} else if (vio->u.fault.ft_vma->vm_flags & VM_HUGEPAGE) {
+		pgoff_t nr;
+
+		/* the fault may read any folio that can hold ft_index */
+		nr = 1UL << mapping_max_folio_order(
+			vvp_object_inode(io->ci_obj)->i_mapping);
+		start = round_down(start, nr);
+		end = start + nr - 1;
+	}
+	return vvp_io_one_lock_index(env, io, 0,
 				     vvp_mode_from_vma(vio->u.fault.ft_vma),
-				     io->u.ci_fault.ft_index,
-				     io->u.ci_fault.ft_index);
+				     start, end);
 }
 
 static int vvp_io_write_lock(const struct lu_env *env,
@@ -1005,6 +1018,7 @@ static int vvp_io_read_start(const struct lu_env *env,
 			iov_iter_truncate(&iter, size - pos);
 	}
 
+	lcc->lcc_start_index = pos >> PAGE_SHIFT;
 	lcc->lcc_end_index = DIV_ROUND_UP(pos + iter.count, PAGE_SIZE);
 	CDEBUG(D_VFSTRACE, "count:%ld iocb pos:%lld\n", iter.count, pos);
 
@@ -1041,29 +1055,17 @@ static int vvp_io_commit_sync(const struct lu_env *env, struct cl_io *io,
 			      struct cl_page_list *plist, int from, int to)
 {
 	struct cl_2queue *queue = &io->ci_queue;
-	struct cl_page *page;
+	struct cl_page *cl_page;
 	unsigned int bytes = 0;
 	int rc = 0;
 
 	ENTRY;
 
-	if (plist->pl_nr == 0)
+	if (plist->pl_entries == 0)
 		RETURN(0);
 
-	if (from > 0 || to != PAGE_SIZE) {
-		page = cl_page_list_first(plist);
-		if (plist->pl_nr == 1) {
-			cl_page_clip(env, page, from, to);
-		} else {
-			if (from > 0)
-				cl_page_clip(env, page, from, PAGE_SIZE);
-			if (to != PAGE_SIZE) {
-				page = cl_page_list_last(plist);
-				cl_page_clip(env, page, 0, to);
-			}
-		}
-	}
-
+	if (from > 0 || to != PAGE_SIZE)
+		cl_page_list_clip(env, plist, from, to);
 	cl_2queue_init(queue);
 	cl_page_list_splice(plist, &queue->c2_qin);
 	rc = cl_io_submit_sync(env, io, CRT_WRITE, queue, 0);
@@ -1074,21 +1076,23 @@ static int vvp_io_commit_sync(const struct lu_env *env, struct cl_io *io,
 	cl_2queue_fini(env, queue);
 
 	if (rc == 0) {
-		/* calculate bytes */
-		bytes = plist->pl_nr << PAGE_SHIFT;
-		bytes -= from + PAGE_SIZE - to;
+		/* calculate bytes (to - from) */
+		bytes = plist->pl_brw_pgs << PAGE_SHIFT;
+		if (from & ~PAGE_MASK)
+			bytes -= from & ~PAGE_MASK;
+		if (to & ~PAGE_MASK)
+			bytes -= PAGE_SIZE - (to & ~PAGE_MASK);
 
-		while (plist->pl_nr > 0) {
-			page = cl_page_list_first(plist);
-			cl_page_list_del(env, plist, page, true);
+		while (plist->pl_entries > 0) {
+			cl_page = cl_page_list_first(plist);
+			cl_page_list_del(env, plist, cl_page, true);
 
-			cl_page_clip(env, page, 0, PAGE_SIZE);
-
-			folio_mark_uptodate(page->cp_folio);
-			cl_page_disown(env, io, page);
+			cl_page_clip(env, cl_page, 0, cl_page_size(cl_page));
+			folio_mark_uptodate(cl_page->cp_folio);
+			cl_page_disown(env, io, cl_page);
 
 			/* held in ll_cl_init() */
-			cl_page_put(env, page);
+			cl_page_put(env, cl_page);
 		}
 	}
 
@@ -1104,11 +1108,11 @@ static int vvp_io_commit_sync(const struct lu_env *env, struct cl_io *io,
  * Backwards compat for 3.x, 5.x kernels relating to memcg handling
  * & rename of radix tree to xarray.
  */
-static void vvp_set_batch_dirty(struct cl_page_batch *fbatch)
+static void vvp_set_batch_dirty(struct cl_page_batch *clbatch)
 {
-	struct cl_page *cl_page = cl_page_batch_at(fbatch, 0);
+	struct cl_page *cl_page = cl_page_batch_at(clbatch, 0);
 	struct folio *folio = cl_page->cp_folio;
-	int count = cl_page_batch_count(fbatch);
+	int count = cl_page_batch_count(clbatch);
 	struct address_space *mapping = folio->mapping;
 #ifdef HAVE_ACCOUNT_PAGE_DIRTIED
 	unsigned long irq_flags;
@@ -1131,11 +1135,11 @@ static void vvp_set_batch_dirty(struct cl_page_batch *fbatch)
 	 */
 #ifndef HAVE_ACCOUNT_PAGE_DIRTIED
 	for (i = 0; i < count; i++) {
-		cl_page = cl_page_batch_at(fbatch, i);
+		cl_page = cl_page_batch_at(clbatch, i);
 #if defined(HAVE_FOLIO_BATCH) && defined(HAVE_FILEMAP_GET_FOLIOS)
 		filemap_dirty_folio(mapping, cl_page->cp_folio);
 #else
-		__set_page_dirty_nobuffers(cl_folio_page(cl_page));
+		__set_page_dirty_nobuffers(fpgptr(cl_page->cp_folio));
 #endif
 	}
 	EXIT;
@@ -1144,7 +1148,7 @@ static void vvp_set_batch_dirty(struct cl_page_batch *fbatch)
 
 	/* account_page_dirtied is available directly or via kallsyms */
 	for (i = 0; i < count; i++) {
-		cl_page = cl_page_batch_at(fbatch, i);
+		cl_page = cl_page_batch_at(clbatch, i);
 		folio = cl_page->cp_folio;
 		folio_clear_reclaim(folio);
 		folio_memcg_lock(folio);
@@ -1172,7 +1176,7 @@ static void vvp_set_batch_dirty(struct cl_page_batch *fbatch)
 	 * 4. All mappings are the same because i/o is only to one file.
 	 */
 	for (i = 0; i < count; i++) {
-		cl_page = cl_page_batch_at(fbatch, i);
+		cl_page = cl_page_batch_at(clbatch, i);
 		folio = cl_page->cp_folio;
 		/* if the i'th page was unlocked above, skip it here */
 		if ((skip_pages >> i) & 1)
@@ -1228,24 +1232,26 @@ static void write_commit_callback(const struct lu_env *env, struct cl_io *io,
 	EXIT;
 }
 
+static inline size_t cl_page_end(struct cl_page *cl_page)
+{
+	return cl_page->cp_folio->index + (cl_page->cp_off >> PAGE_SHIFT) +
+	       cl_page_npgs_used(cl_page);
+}
+
 /* make sure the page list is contiguous */
 static bool page_list_sanity_check(struct cl_object *obj,
 				   struct cl_page_list *plist)
 {
-	struct cl_page *page;
-	pgoff_t index = CL_PAGE_EOF;
+	struct cl_page *cl_prev = NULL;
+	struct cl_page *cl_page;
 
-	cl_page_list_for_each(page, plist) {
-		if (index == CL_PAGE_EOF) {
-			index = cl_page_index(page);
-			continue;
-		}
+	cl_page_list_for_each(cl_page, plist) {
+		pgoff_t index = cl_page->cp_folio->index +
+			       (cl_page->cp_off >> PAGE_SHIFT);
 
-		++index;
-		if (index == cl_page_index(page))
-			continue;
-
-		return false;
+		if (cl_prev && index != cl_page_end(cl_prev))
+			return false;
+		cl_prev = cl_page;
 	}
 	return true;
 }
@@ -1258,10 +1264,10 @@ int vvp_io_write_commit(const struct lu_env *env, struct cl_io *io,
 	struct inode *inode = vvp_object_inode(obj);
 	struct vvp_io *vio = vvp_env_io(env);
 	struct cl_page_list *queue = &vio->u.readwrite.vui_queue;
-	struct cl_page *page;
+	struct cl_page *cl_page;
 	int rc = 0;
 	int bytes = 0;
-	unsigned int npages = vio->u.readwrite.vui_queue.pl_nr;
+	unsigned int npages = queue->pl_brw_pgs;
 
 	ENTRY;
 
@@ -1279,15 +1285,20 @@ int vvp_io_write_commit(const struct lu_env *env, struct cl_io *io,
 				vio->u.readwrite.vui_from,
 				vio->u.readwrite.vui_to,
 				write_commit_callback, prio);
-	npages -= queue->pl_nr; /* already committed pages */
+	npages -= queue->pl_brw_pgs; /* already committed pages */
 	if (npages > 0) {
+		int trim = vio->u.readwrite.vui_from & ~PAGE_MASK;
+		int clip = PAGE_SIZE - (vio->u.readwrite.vui_to & ~PAGE_MASK);
+
 		/* calculate how many bytes were written */
 		bytes = npages << PAGE_SHIFT;
-
-		/* first page */
-		bytes -= vio->u.readwrite.vui_from;
-		if (queue->pl_nr == 0) /* last page */
-			bytes -= PAGE_SIZE - vio->u.readwrite.vui_to;
+		/* first cl_page */
+		bytes -= trim;
+		/* last cl_page */
+		if (queue->pl_brw_pgs == 0) {
+			if (clip < PAGE_SIZE)
+				bytes -= clip;
+		}
 		LASSERTF(bytes > 0, "bytes = %d, pages = %d\n", bytes, npages);
 
 		vio->u.readwrite.vui_written += bytes;
@@ -1295,15 +1306,19 @@ int vvp_io_write_commit(const struct lu_env *env, struct cl_io *io,
 		CDEBUG(D_VFSTRACE, "Committed %d pages %d bytes, tot: %ld\n",
 			npages, bytes, vio->u.readwrite.vui_written);
 
-		/* the first page must have been written. */
+		/* the first cl_page must have been written. */
 		vio->u.readwrite.vui_from = 0;
 	}
 	LASSERT(page_list_sanity_check(obj, queue));
-	LASSERT(ergo(rc == 0, queue->pl_nr == 0));
+	LASSERT(ergo(rc == 0, queue->pl_entries == 0));
 
-	/* out of quota, try sync write */
-	if ((rc == -EDQUOT && !cl_io_is_mkwrite(io)) || prio > IO_PRIO_NORMAL) {
+	/* out of quota, or a folio does not fit one RPC or the write lock:
+	 * try sync write
+	 */
+	if (((rc == -EDQUOT || rc == -ERANGE) && !cl_io_is_mkwrite(io)) ||
+	    prio > IO_PRIO_NORMAL) {
 		struct ll_inode_info *lli = ll_i2info(inode);
+		bool nofit = rc == -ERANGE;
 
 		rc = vvp_io_commit_sync(env, io, queue,
 					vio->u.readwrite.vui_from,
@@ -1312,25 +1327,28 @@ int vvp_io_write_commit(const struct lu_env *env, struct cl_io *io,
 			vio->u.readwrite.vui_written += rc;
 			rc = 0;
 		}
-		if (lli->lli_clob != NULL)
-			lov_read_and_clear_async_rc(lli->lli_clob);
-		lli->lli_async_rc = 0;
+		/* keep earlier writeback errors if a folio did not fit */
+		if (!nofit) {
+			if (lli->lli_clob != NULL)
+				lov_read_and_clear_async_rc(lli->lli_clob);
+			lli->lli_async_rc = 0;
+		}
 	}
 
 	/* Now the pages in queue were failed to commit, discard them
 	 * unless they were dirtied before.
 	 */
-	while (queue->pl_nr > 0) {
-		page = cl_page_list_first(queue);
-		cl_page_list_del(env, queue, page, true);
+	while (queue->pl_entries > 0) {
+		cl_page = cl_page_list_first(queue);
+		cl_page_list_del(env, queue, cl_page, true);
 
-		if (!folio_test_dirty(page->cp_folio))
-			cl_page_discard(env, io, page);
+		if (!folio_test_dirty(cl_page->cp_folio))
+			cl_page_discard(env, io, cl_page);
 
-		cl_page_disown(env, io, page);
+		cl_page_disown(env, io, cl_page);
 
 		/* held in ll_cl_init() */
-		cl_page_put(env, page);
+		cl_page_put(env, cl_page);
 	}
 	cl_page_list_fini(env, queue);
 
@@ -1575,6 +1593,7 @@ static int vvp_io_ec_rd_start(const struct lu_env *env,
 	end = io->u.ci_ec.ec_inner.crw_pos +
 	      io->u.ci_ec.ec_inner.crw_bytes;
 	end = min_t(loff_t, end, io->u.ci_ec.ec_inode_size);
+	lcc->lcc_start_index = io->u.ci_ec.ec_inner.crw_pos >> PAGE_SHIFT;
 	lcc->lcc_end_index = DIV_ROUND_UP(end, PAGE_SIZE);
 
 	RETURN(rc);
@@ -1765,16 +1784,15 @@ static int vvp_io_kernel_fault(struct vvp_fault_io *cfio)
 	cfio->ft_flags_valid = 1;
 
 	if (vmf->page) {
-		/* success, vmpage is locked */
-		LL_CDEBUG_FOLIO(D_PAGE, page_folio(vmf->page),
+		cfio->ft_folio = page_folio(vmf->page);
+		/* on success, ensure faulting page is locked */
+		LL_CDEBUG_FOLIO(D_PAGE, cfio->ft_folio,
 				"got addr %p type NOPAGE\n",
 				(void *)vmf->address);
 		if (unlikely(!(cfio->ft_flags & VM_FAULT_LOCKED))) {
-			lock_page(vmf->page);
+			folio_lock(cfio->ft_folio);
 			cfio->ft_flags |= VM_FAULT_LOCKED;
 		}
-
-		cfio->ft_folio = page_folio(vmf->page);
 
 		return 0;
 	}
@@ -1817,7 +1835,9 @@ static int vvp_io_fault_start(const struct lu_env *env,
 	int result = 0;
 	struct folio *folio = NULL;
 	struct cl_page *cl_page;
-	loff_t size;
+	loff_t size; /* mmap() is restricted to the inode size */
+	loff_t ft_pos;
+	int ft_bytes;
 	pgoff_t last_index;
 
 	ENTRY;
@@ -1874,7 +1894,6 @@ static int vvp_io_fault_start(const struct lu_env *env,
 	}
 
 	last_index = (size - 1) >> PAGE_SHIFT;
-
 	if (fio->ft_mkwrite) {
 		/*
 		 * Capture the size while holding the lli_trunc_sem from above
@@ -1901,33 +1920,35 @@ static int vvp_io_fault_start(const struct lu_env *env,
 		}
 	}
 
-	cl_page = cl_page_find(env, obj, fio->ft_index, folio, 0,
+	cl_page = cl_page_find(env, obj, folio->index, folio, 0,
 			       CPT_CACHEABLE);
 	if (IS_ERR(cl_page))
 		GOTO(out, result = PTR_ERR(cl_page));
+
+	ft_pos = folio->index << PAGE_SHIFT;
+	ft_bytes = folio_size(folio);
+	if ((folio->index + folio_nr_pages(folio)) > last_index)
+		ft_bytes = size - ft_pos;
 
 	/* if page will be written, then add this page into cache earlier. */
 	if (fio->ft_mkwrite) {
 		folio_wait_writeback(folio);
 		if (!folio_test_dirty(folio)) {
 			struct cl_page_list *plist = &vio->u.fault.ft_queue;
-			int to = PAGE_SIZE;
 
 			/* vvp_page_assume() calls wait_on_page_writeback(). */
 			cl_page_assume(env, io, cl_page);
+			cl_page->cp_off = 0;
+			cl_page->cp_len = ft_bytes;
 
 			cl_page_list_init(plist);
 			cl_page_list_add(plist, cl_page, true);
-
-			/* size fixup */
-			if (last_index == cl_page_index(cl_page))
-				to = ((size - 1) & ~PAGE_MASK) + 1;
 
 			/* Do not set Dirty bit here so that in case IO is
 			 * started before the page is really made dirty, we
 			 * still have chance to detect it.
 			 */
-			result = cl_io_commit_async(env, io, plist, 0, to,
+			result = cl_io_commit_async(env, io, plist, 0, ft_bytes,
 						    mkwrite_commit_callback,
 						    IO_PRIO_NORMAL);
 			/* Have overquota flag, trying sync write to check
@@ -1936,14 +1957,14 @@ static int vvp_io_fault_start(const struct lu_env *env,
 			if (result == -EDQUOT) {
 				cl_page_get(cl_page);
 				result = vvp_io_commit_sync(env, io,
-							    plist, 0, to);
+							    plist, 0, ft_bytes);
 				if (result >= 0) {
 					io->ci_noquota = 1;
 					cl_page_own(env, io, cl_page);
 					cl_page_list_add(plist, cl_page, true);
 					result = cl_io_commit_async(env, io,
 								    plist, 0,
-								    to,
+								    ft_bytes,
 								    mkwrite_commit_callback,
 								    IO_PRIO_NORMAL);
 					io->ci_noquota = 0;
@@ -1968,6 +1989,9 @@ static int vvp_io_fault_start(const struct lu_env *env,
 				/* we're in big trouble, what can we do now? */
 				if (result == -EDQUOT)
 					result = -ENOSPC;
+				/* the folio no longer fits one RPC, refault */
+				else if (result == -ERANGE)
+					result = -ENODATA;
 				GOTO(out, result);
 			} else {
 				CDEBUG(D_DENTRY,
@@ -1985,12 +2009,8 @@ static int vvp_io_fault_start(const struct lu_env *env,
 	 * above
 	 */
 	LASSERT(!fio->ft_mkwrite || fio->ft_index <= last_index);
-	if (fio->ft_index == last_index)
-		/* Last page is mapped partially. */
-		fio->ft_bytes = size - (fio->ft_index << PAGE_SHIFT);
-	else
-		fio->ft_bytes = PAGE_SIZE;
-
+	/* bytes from the faulting page, as KMS is set from ft_index */
+	fio->ft_bytes = ft_pos + ft_bytes - (fio->ft_index << PAGE_SHIFT);
 	fio->ft_page = cl_page;
 	EXIT;
 
@@ -2241,7 +2261,7 @@ static const struct cl_io_operations vvp_io_ops = {
 	.op = {
 		[CIT_READ] = {
 			.cio_fini	= vvp_io_fini,
-			.cio_iter_init = vvp_io_read_iter_init,
+			.cio_iter_init	= vvp_io_read_iter_init,
 			.cio_lock	= vvp_io_read_lock,
 			.cio_start	= vvp_io_read_start,
 			.cio_end	= vvp_io_rw_end,
@@ -2329,6 +2349,8 @@ int vvp_io_init(const struct lu_env *env, struct cl_object *obj,
 		struct job_info ji;
 
 		bytes = io->u.ci_rw.crw_bytes;
+		io->ci_folio_order = ll_large_folios_allowed(inode) ?
+			mapping_max_folio_order(inode->i_mapping) : 0;
 		/* "If nbyte is 0, read() will return 0 and have no other
 		 *  results."  -- Single Unix Spec
 		 */

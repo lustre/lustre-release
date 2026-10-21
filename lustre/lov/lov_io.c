@@ -2074,22 +2074,25 @@ static loff_t lov_stripe_chunk_end(struct lov_stripe_md_entry *lse, loff_t pos)
 }
 
 /**
- * lov_dio_max_bytes() - limit a DIO page array to one stripe chunk
+ * lov_dio_max_bytes() - limit a DIO page array or folio to one stripe chunk
  * @env: execution environment
  * @obj: lov object
  * @io: top-level IO
- * @offset: file offset of the page array
- * @bytes: requested size of the page array
+ * @offset: file offset of the page array or folio
+ * @bytes: requested size of the page array or folio
  *
  * A cl_dio_pages array is submitted to the sub-object of its first page
- * (lov_dio_submit()), so it must not cross a stripe or component boundary.
+ * (lov_dio_submit()), so it must not cross a stripe or component boundary,
+ * and neither may a page cache folio (lov_page_init_composite()).
  * Non-append IO is already split per stripe by lov_io_rw_iter_init(), but
  * an append only learns its offset under the lock, and it has to stay in a
  * single iteration so it is written atomically at the end of the file.
  *
- * Context: called from cl_dio_pages_init() before the user pages are pinned
+ * Context: called through cl_io_max_bytes() from cl_dio_pages_init() before
+ * the user pages are pinned, and from ll_write_begin() before a folio is
+ * allocated
  *
- * Return: number of bytes, at most @bytes, to put in this page array
+ * Return: number of bytes, at most @bytes, to put in this page array or folio
  */
 size_t lov_dio_max_bytes(const struct lu_env *env, struct cl_object *obj,
 			 struct cl_io *io, loff_t offset, size_t bytes)
@@ -2961,6 +2964,7 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 		pgoff_t index;
 		struct cl_page *clpage;
 		struct folio *folio;
+		bool retried;
 
 		out_pages[j] = NULL;
 
@@ -2974,6 +2978,8 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 			continue;
 		}
 
+		retried = false;
+retry:
 		folio = get_folio_grab(inode->i_mapping, index,
 				       FGP_LOCK | FGP_ACCESSED | FGP_CREAT,
 				       mapping_gfp_mask(inode->i_mapping));
@@ -2983,6 +2989,18 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 			folio_unlock(folio);
 			folio_put(folio);
 			GOTO(out_err, rc = -EAGAIN);
+		}
+		/* a fault may leave a large folio, which parity layouts
+		 * cannot use: drop it and grab a base page
+		 */
+		if (folio_nr_pages(folio) > 1) {
+			cfs_folio_delete_from_cache(folio);
+			folio_unlock(folio);
+			folio_put(folio);
+			if (retried)
+				GOTO(out_err, rc = -EAGAIN);
+			retried = true;
+			goto retry;
 		}
 
 		/* Create cl_page for this page. Determine state based on:
@@ -4798,7 +4816,9 @@ static int lov_io_lru_reserve(const struct lu_env *env,
 {
 	struct lov_io *lio = cl2lov_io(env, ios);
 	struct lov_stripe_md *lsm = lio->lis_object->lo_lsm;
+	u8 order = ios->cis_io->ci_folio_order;
 	struct lov_io_sub *sub;
+	struct lu_extent folios;
 	struct lu_extent ext;
 	int index;
 	int rc = 0;
@@ -4807,6 +4827,12 @@ static int lov_io_lru_reserve(const struct lu_env *env,
 
 	ext.e_start = pos;
 	ext.e_end = pos + bytes;
+	folios = ext;
+	/* reserve whole folios, so the IO never waits holding queued ones */
+	if (order && (pos & ~PAGE_MASK) + bytes > PAGE_SIZE) {
+		folios.e_start = round_down(pos, PAGE_SIZE << order);
+		folios.e_end = round_up(pos + bytes, PAGE_SIZE << order);
+	}
 	lov_foreach_io_layout(index, lio, &ext) {
 		struct lov_layout_entry *le = lov_entry(lio->lis_object, index);
 		struct lov_layout_raid0 *r0 = &le->lle_raid0;
@@ -4831,9 +4857,11 @@ static int lov_io_lru_reserve(const struct lu_env *env,
 
 		lov_foreach_io_stripe(ios->cis_io, lsme, stripe, r0->lo_nr) {
 			if (!lov_stripe_intersects(lsm, index, stripe,
-						   &ext, &start, &end))
+						   &ext, NULL, NULL))
 				continue;
 
+			lov_stripe_intersects(lsm, index, stripe, &folios,
+					      &start, &end);
 			if (unlikely(!r0->lo_sub[stripe]))
 				RETURN(-EIO);
 
@@ -4925,7 +4953,7 @@ static int lov_io_submit(const struct lu_env *env,
 	ENTRY;
 
 	cl_page_list_init(plist);
-	while (qin->pl_nr > 0) {
+	while (qin->pl_entries > 0) {
 		struct cl_2queue  *cl2q = &lov_env_info(env)->lti_cl2q;
 
 		page = cl_page_list_first(qin);
@@ -5004,18 +5032,18 @@ static int lov_io_commit_async(const struct lu_env *env,
 	}
 
 	cl_page_list_init(plist);
-	while (queue->pl_nr > 0) {
+	while (queue->pl_entries > 0) {
 		int stripe_to = to;
 		int index;
 
-		LASSERT(plist->pl_nr == 0);
+		LASSERT(plist->pl_entries == 0);
 		page = cl_page_list_first(queue);
 		LASSERT(!lov_page_is_empty(page));
 
 		cl_page_list_move(plist, queue, page);
 
 		index = page->cp_lov_index;
-		while (queue->pl_nr > 0) {
+		while (queue->pl_entries > 0) {
 			page = cl_page_list_first(queue);
 			if (index != page->cp_lov_index)
 				break;
@@ -5023,8 +5051,8 @@ static int lov_io_commit_async(const struct lu_env *env,
 			cl_page_list_move(plist, queue, page);
 		}
 
-		if (queue->pl_nr > 0) /* still has more pages */
-			stripe_to = PAGE_SIZE;
+		if (queue->pl_entries > 0) /* still has more pages */
+			stripe_to = cl_page_size(cl_page_list_last(plist));
 
 		sub = lov_sub_get(env, lio, index);
 		if (!IS_ERR(sub)) {
@@ -5036,7 +5064,7 @@ static int lov_io_commit_async(const struct lu_env *env,
 			break;
 		}
 
-		if (plist->pl_nr > 0) /* short write */
+		if (plist->pl_entries > 0) /* short write */
 			break;
 
 		from = 0;
@@ -5052,8 +5080,8 @@ static int lov_io_commit_async(const struct lu_env *env,
 	}
 
 	/* for error case, add the page back into the qin list */
-	LASSERT(ergo(rc == 0, plist->pl_nr == 0));
-	while (plist->pl_nr > 0) {
+	LASSERT(ergo(rc == 0, plist->pl_entries == 0));
+	while (plist->pl_entries > 0) {
 		/* error occurred, add the uncommitted pages back into queue */
 		page = cl_page_list_last(plist);
 		cl_page_list_move_head(queue, plist, page);

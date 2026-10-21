@@ -2965,6 +2965,27 @@ AC_DEFUN([LC_HAVE_LINUX_UNALIGNED_HEADER],[
 ]) # LC_HAVE_LINUX_UNALIGNED_HEADER
 
 #
+# LC_HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+#
+# linux kernel v6.11-rc1-1-g84429b675bcfd
+#   fs: Allow fine-grained control of folio sizes
+#
+AC_DEFUN([LC_SRC_HAVE_MAPPING_SET_FOLIO_ORDER_RANGE], [
+	LB2_LINUX_TEST_SRC([mapping_set_folio_order_range], [
+		#include <linux/pagemap.h>
+	],[
+		mapping_set_folio_order_range(NULL, 0, 8);
+	],[-Werror])
+])
+AC_DEFUN([LC_HAVE_MAPPING_SET_FOLIO_ORDER_RANGE], [
+	LB2_MSG_LINUX_TEST_RESULT([if 'mapping_set_folio_order_range()' is available],
+	[mapping_set_folio_order_range], [
+		AC_DEFINE(HAVE_MAPPING_SET_FOLIO_ORDER_RANGE, 1,
+			['mapping_set_folio_order_range()' is available])
+	])
+]) # LC_HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+
+#
 # LC_HAVE_WRITE_BEGIN_FOLIO
 #
 # Linux v6.11-rc1-51-ga225800f322a
@@ -4266,6 +4287,7 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 
 	# 6.12
 	LC_SRC_HAVE_LINUX_UNALIGNED_HEADER
+	LC_SRC_HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
 	LC_SRC_HAVE_WRITE_BEGIN_FOLIO
 	LC_SRC_HAVE_STRUCT_FILE_F_VERSION
 	LC_SRC_HAVE_PG_ERROR
@@ -4507,6 +4529,7 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 
 	# 6.12
 	LC_HAVE_LINUX_UNALIGNED_HEADER
+	LC_HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
 	LC_HAVE_WRITE_BEGIN_FOLIO
 	LC_HAVE_STRUCT_FILE_F_VERSION
 	LC_HAVE_PG_ERROR

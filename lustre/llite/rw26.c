@@ -25,6 +25,7 @@
 #include <linux/writeback.h>
 #include <linux/migrate.h>
 #include <linux/uio.h>
+#include <lustre_compat/linux/folio.h>
 
 #define DEBUG_SUBSYSTEM S_LLITE
 
@@ -37,9 +38,9 @@
  * as a result of explicit truncate, or when inode is removed from memory
  * (as a result of final iput(), umount, or memory pressure induced icache
  * shrinking).
- * @folio: Pointer to folio struct (collection of pages)
- * @offset: Starting offset in bytes
- * @len: length of folio to be invalidated
+ * @folio: The folio which is affected.
+ * @offset: start of the range to invalidate
+ * @len: length of the range to invalidate
  *
  * [0, off] bytes of the folio remain valid (this is for a case of non-page
  * aligned truncate). Lustre leaves partially truncated folios in the cache,
@@ -56,14 +57,19 @@ static void ll_invalidate_folio(struct folio *folio, size_t offset, size_t len)
 	LASSERT(!folio_test_writeback(folio));
 	LASSERT(folio_test_locked(folio));
 
-	if (!(offset == 0 && len == folio_size(folio)) &&
-	    !folio_test_large(folio))
-		return;
-
 	/* Drop the pages from the folio */
 	env = cl_env_percpu_get();
 	LASSERT(!IS_ERR(env));
-	LASSERT(folio_nr_pages(folio) == 1);
+
+	if (offset > 0 || len < folio_size(folio)) {
+		cl_page = cl_page_from_folio(folio, index, true);
+		if (!cl_page)
+			goto out;
+		if (offset == 0 || offset + len == folio_size(folio))
+			cl_page_trim_range(cl_page, offset, len);
+		cl_page_put(env, cl_page);
+		goto out;
+	}
 
 	inode = folio_inode(folio);
 	obj = ll_i2info(inode)->lli_clob;
@@ -76,6 +82,7 @@ static void ll_invalidate_folio(struct folio *folio, size_t offset, size_t len)
 	} else {
 		LASSERT(!cl_page_from_folio(folio, index, false));
 	}
+out:
 	cl_env_percpu_put(env);
 }
 #else
@@ -314,10 +321,8 @@ ll_direct_rw_pages(const struct lu_env *env, struct cl_io *io, size_t size,
 	rc = cl_dio_submit_rw(env, io, iot, cdp);
 	if (rc != 0) {
 		atomic_add(-cdp->cdp_page_count, &anchor->csi_sync_nr);
-		for (io_pages = 0; io_pages < cdp->cdp_page_count; io_pages++) {
-			page = cdp->cdp_cl_pages[io_pages];
-			page->cp_sync_io = NULL;
-		}
+		for (io_pages = 0; io_pages < cdp->cdp_page_count; io_pages++)
+			cdp->cdp_cl_pages[io_pages]->cp_sync_io = NULL;
 	}
 
 out:
@@ -328,13 +333,14 @@ out:
 }
 
 /* This is the maximum size of a single O_DIRECT request, based on the
- * kmalloc limit.  We need to fit all of the brw_page structs, each one
+ * kmalloc limit.  We need to fit all of the brw_ext structs, each one
  * representing PAGE_SIZE worth of user data, into a single buffer, and
- * then truncate this to be a full-sized RPC.  For 4kB PAGE_SIZE this is
- * up to 22MB for 128kB kmalloc and up to 682MB for 4MB kmalloc.
+ * then truncate this to be a full-sized RPC.  For 4kB PAGE_SIZE and a
+ * 40-byte brw_ext this is up to 384MB for 4MB kmalloc.
  */
-#define MAX_DIO_SIZE ((KMALLOC_MAX_SIZE / sizeof(struct brw_page) * PAGE_SIZE) & \
-		      ~((size_t)DT_MAX_BRW_SIZE - 1))
+#define MAX_DIO_SIZE \
+	((KMALLOC_MAX_SIZE / sizeof(struct brw_ext) * PAGE_SIZE) & \
+	 ~((size_t)DT_MAX_BRW_SIZE - 1))
 
 static loff_t ll_dio_size(struct inode *inode, bool ciphertext)
 {
@@ -633,9 +639,9 @@ out:
 static int ll_prepare_partial_page(const struct lu_env *env, struct cl_io *io,
 				   struct cl_page *pg, struct file *file)
 {
-	struct cl_attr *attr   = vvp_env_new_attr(env);
-	struct cl_object *obj  = io->ci_obj;
-	loff_t offset = cl_page_index(pg) << PAGE_SHIFT;
+	struct cl_attr *attr = vvp_env_new_attr(env);
+	struct cl_object *obj = io->ci_obj;
+	loff_t offset = pg->cp_folio->index << PAGE_SHIFT;
 	int result;
 
 	ENTRY;
@@ -654,10 +660,7 @@ static int ll_prepare_partial_page(const struct lu_env *env, struct cl_io *io,
 	 * purposes here we can treat it like i_size.
 	 */
 	if (attr->cat_kms <= offset) {
-		char *kaddr = cl_kmap_local(pg);
-
-		memset(kaddr, 0, PAGE_SIZE);
-		kunmap_local(kaddr);
+		folio_zero_range(pg->cp_folio, 0, folio_size(pg->cp_folio));
 		GOTO(out, result = 0);
 	}
 
@@ -687,28 +690,36 @@ out:
 	return result;
 }
 
-static inline unsigned int fgf_nowait(struct inode *inode)
+static inline unsigned int fgf_nowait(struct inode *inode, size_t size)
 {
-	unsigned int flag = 0;
-	unsigned int create = 0;
+	unsigned int flags = 0;
 
-#if defined(HAVE___FILEMAP_GET_FOLIO)
-	create = FGP_CREAT;
-	flag = FGP_LOCK | FGP_NOFS | FGP_NOWAIT;
+#ifdef HAVE___FILEMAP_GET_FOLIO
+	/* if LL_SBI_LARGE_FOLIOS is available use size to suggest the
+	 * largest order folio to fit.
+	 */
+	flags = FGP_LOCK | FGP_NOFS | FGP_NOWAIT | FGP_CREAT;
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+	if (size > PAGE_SIZE && ll_large_folios_allowed(inode))
+		flags |= fgf_set_order(size);
+#endif
 #endif
 
-	return flag | create;
+	return flags;
 }
 
 static inline unsigned int fgf_begin_size(struct inode *inode, size_t size)
 {
-	unsigned int flag = 0;
-	unsigned int order = 0;
+	unsigned int flags = 0;
 
-#if defined(HAVE___FILEMAP_GET_FOLIO)
-	flag = FGP_WRITEBEGIN;
+#ifdef HAVE___FILEMAP_GET_FOLIO
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+	if (ll_large_folios_allowed(inode))
+		flags |= fgf_set_order(size);
 #endif
-	return flag | order;
+	flags |= FGP_WRITEBEGIN;
+#endif
+	return flags;
 }
 
 static int ll_tiny_write_begin(struct folio *folio,
@@ -745,25 +756,33 @@ static int ll_write_begin(
 	const struct lu_env  *env = NULL;
 	struct vvp_io *vio;
 	struct cl_io   *io = NULL;
+	struct cl_io *top;
 	struct cl_page *cl_page = NULL;
 #ifdef HAVE_WRITE_BEGIN_KIOCB
 	struct file *file = kiocb->ki_filp;
 #endif
 	struct inode *inode = file_inode(file);
-	struct cl_object *clob = ll_i2info(mapping->host)->lli_clob;
+	struct ll_file_data *lfd = file->private_data;
+	struct ll_inode_info *lli = ll_i2info(inode);
+	struct cl_object *clob = lli->lli_clob;
+	struct cl_page_list *plist;
 	pgoff_t index = pos >> PAGE_SHIFT;
 	struct folio *folio = NULL;
 	unsigned int from = pos & (PAGE_SIZE - 1);
-	unsigned int to = from + len;
-	unsigned int size;
+	unsigned int size = min_t(unsigned int, len, CL_PAGE_FOLIO_MAX_SIZE);
+	unsigned int nowait;
+	gfp_t gfp = mapping_gfp_mask(mapping);
 	int result = 0;
 
 	ENTRY;
+
 	CDEBUG(D_VFSTRACE, "Writing %lu of %d to %d bytes\n", index, from, len);
+	if (!lfd->fd_written)
+		lfd->fd_written = true;
 
 	lcc = ll_cl_find(inode);
 	if (lcc == NULL) {
-		/* do not allocate a page, only find & lock */
+		/* do not allocate a folio, only find & lock */
 		folio = get_folio_lock(mapping, index, FGP_LOCK, 0);
 		if (IS_ERR_OR_NULL(folio))
 			GOTO(out, result = -ENODATA);
@@ -774,7 +793,19 @@ static int ll_write_begin(
 	env = lcc->lcc_env;
 	io  = lcc->lcc_io;
 	vio = vvp_env_io(env);
+	top = cl_io_top(io);
 
+	/* a folio the write does not start at the head of is read first */
+	if (from)
+		size = PAGE_SIZE;
+	/* clamp size to rpc write max */
+	if ((size >> PAGE_SHIFT) > cl_io_top(io)->ci_wr_max)
+		size = (unsigned int)cl_io_top(io)->ci_wr_max << PAGE_SHIFT;
+	/* an append is not split per stripe, so keep its folio in one */
+	if (size > PAGE_SIZE && cl_io_is_append(top))
+		size = cl_io_max_bytes(env, top, clob, pos & PAGE_MASK, size);
+
+	nowait = fgf_nowait(inode, size);
 	if (iocb_ki_flags_check(vio->vui_iocb, IOCB_DIRECT)) {
 		/* direct IO failed because it couldn't clean up cached pages,
 		 * this causes a problem for mirror write because the cached
@@ -800,20 +831,18 @@ static int ll_write_begin(
 		}
 	}
 again:
-	/* To avoid deadlock, try to lock page first. */
-	folio = get_folio_nowait(mapping, index, fgf_nowait(inode),
-				 mapping_gfp_mask(mapping));
+	plist = &vio->u.readwrite.vui_queue;
+	/* To avoid deadlock, try to lock the folio first. */
+	folio = get_folio_nowait(mapping, index, nowait, gfp);
 	if (IS_ERR_OR_NULL(folio) || unlikely(folio_test_dirty(folio) ||
 	    folio_test_writeback(folio))) {
-		struct vvp_io *vio = vvp_env_io(env);
-		struct cl_page_list *plist = &vio->u.readwrite.vui_queue;
 
-		/* if the page is already in dirty cache, we have to commit
+		/* if the folio is already in dirty cache, we have to commit
 		 * the pages right now; otherwise, it may cause deadlock
 		 * because it holds page lock of a dirty page and request for
 		 * more grants. It's okay for the dirty page to be the first
 		 * one in commit page list, though. */
-		if (!IS_ERR_OR_NULL(folio) && plist->pl_nr > 0) {
+		if (!IS_ERR_OR_NULL(folio) && plist->pl_entries > 0) {
 			folio_unlock(folio);
 			folio_put(folio);
 			folio = NULL;
@@ -825,10 +854,9 @@ again:
 			GOTO(out, result);
 
 		if (IS_ERR_OR_NULL(folio)) {
-			size = min_t(unsigned int, len, MD_MAX_BRW_SIZE);
 			folio = get_folio_write(mapping, index, flags,
 						fgf_begin_size(inode, size),
-						mapping_gfp_mask(mapping));
+						gfp);
 			if (!folio)
 				GOTO(out, result = -ENOMEM);
 			if (IS_ERR(folio))
@@ -845,7 +873,41 @@ again:
 		goto again;
 	}
 
-	cl_page = cl_page_find(env, clob, index, folio, 0, CPT_CACHEABLE);
+	if (folio->index != index) {
+		pgoff_t delta = index - folio->index;
+
+		index -= delta;
+		from += delta << PAGE_SHIFT;
+	}
+
+	/* a queued folio is written whole, so do not dirty clean cached
+	 * data a partial write leaves untouched, and do not read or zero
+	 * a folio reaching outside this write and so its lock
+	 */
+	if (folio_nr_pages(folio) > 1 &&
+	    !folio_test_dirty(folio) && !folio_test_writeback(folio) &&
+	    (from != 0 || len < folio_size(folio)) &&
+	    (folio_test_uptodate(folio) ||
+	     folio_pos(folio) < (top->u.ci_rw.crw_pos & PAGE_MASK) ||
+	     folio_pos(folio) + folio_size(folio) >
+	     round_up(top->u.ci_rw.crw_pos + top->u.ci_rw.crw_bytes,
+		      PAGE_SIZE)))
+		cl_page = ERR_PTR(-ERANGE);
+	else
+		cl_page = cl_page_find(env, clob, index, folio, 0,
+				       CPT_CACHEABLE);
+	if (PTR_ERR_OR_ZERO(cl_page) == -ERANGE) {
+		/* drop a large folio this file cannot use, write base pages */
+		cfs_folio_delete_from_cache(folio);
+		folio_unlock(folio);
+		folio_put(folio);
+		folio = NULL;
+		size = min_t(unsigned int, len, PAGE_SIZE);
+		nowait = fgf_nowait(inode, size);
+		index = pos >> PAGE_SHIFT;
+		from = pos & (PAGE_SIZE - 1);
+		goto again;
+	}
 	if (IS_ERR(cl_page))
 		GOTO(out, result = PTR_ERR(cl_page));
 
@@ -853,11 +915,14 @@ again:
 
 	cl_page_assume(env, io, cl_page);
 	if (!folio_test_uptodate(folio)) {
+		unsigned int to;
+
+		to = from + min_t(unsigned int, len, folio_size(folio));
 		/*
 		 * We're completely overwriting an existing folio,
 		 * so _don't_ set it up to date until commit_write
 		 */
-		if (from == 0 && to == PAGE_SIZE) {
+		if (from == 0 && to == folio_size(folio)) {
 			CL_PAGE_HEADER(D_PAGE, env, cl_page,
 				       "full folio write\n");
 		} else {
@@ -870,9 +935,16 @@ again:
 				/* folio should have been unlocked */
 				folio_put(folio);
 				folio = NULL;
-
-				if (result == -EAGAIN)
+				size = min_t(unsigned int, len, PAGE_SIZE);
+				if (result == -EAGAIN) {
+					lcc->lcc_page = NULL;
+					cl_page_put(env, cl_page);
+					cl_page = NULL;
+					nowait = fgf_nowait(inode, size);
+					index = pos >> PAGE_SHIFT;
+					from = pos & (PAGE_SIZE - 1);
 					goto again;
+				}
 				GOTO(out, result);
 			}
 		}
@@ -902,14 +974,15 @@ static int ll_tiny_write_end(struct file *file, struct address_space *mapping,
 {
 	struct cl_page *clpage = wbe_folio_get_private(folio);
 	loff_t kms = pos + copied;
-	loff_t to = kms & (PAGE_SIZE - 1) ? kms & (PAGE_SIZE - 1) : PAGE_SIZE;
+	size_t fsize = wbe_folio_size(folio);
+	loff_t to = kms & (fsize - 1) ? kms & (fsize - 1) : fsize;
 	struct lu_env *env;
 	int rc = 0;
 
 	ENTRY;
 
 	/* This page is dirty in cache, so it should have a cl_page pointer
-	 * set in vmpage->private.
+	 * set in folio->private.
 	 */
 	LASSERT(clpage);
 
@@ -951,14 +1024,12 @@ static int ll_write_end(
 	struct cl_io *io;
 	struct vvp_io *vio;
 	struct cl_page *cl_page;
-	unsigned int from = pos & (PAGE_SIZE - 1);
+	unsigned int from = pos - (folio->index << PAGE_SHIFT);
 	enum cl_io_priority prio = IO_PRIO_NORMAL;
 	bool unplug = false;
 	int result = 0;
 
 	ENTRY;
-
-	wbe_folio_put(folio);
 
 	CDEBUG(D_VFSTRACE, "pos %llu, len %u, copied %u\n", pos, len, copied);
 
@@ -969,12 +1040,18 @@ static int ll_write_end(
 	}
 
 	LASSERT(lcc != NULL);
-	env  = lcc->lcc_env;
+	env = lcc->lcc_env;
 	cl_page = lcc->lcc_page;
-	io   = lcc->lcc_io;
-	vio  = vvp_env_io(env);
+	io = lcc->lcc_io;
+	vio = vvp_env_io(env);
 
 	LASSERT(cl_page_is_owned(cl_page, io));
+	/* The folio is written back whole, so it must be all valid */
+	if (copied < len && !wbe_folio_test_uptodate(folio)) {
+		/* the short copy overwrote part of any readahead data */
+		cl_page->cp_defer_uptodate = 0;
+		copied = 0;
+	}
 	if (copied > 0) {
 		struct cl_page_list *plist = &vio->u.readwrite.vui_queue;
 		struct inode *inode = file_inode(file);
@@ -998,8 +1075,11 @@ static int ll_write_end(
 		lcc->lcc_page = NULL; /* cl_page will be queued */
 
 		/* Add it into write queue */
+		cl_page->cp_off = from;
+		cl_page->cp_len = copied;
+
 		cl_page_list_add(plist, cl_page, true);
-		if (plist->pl_nr == 1) /* first cl_page */
+		if (plist->pl_entries == 1) /* first cl_page */
 			vio->u.readwrite.vui_from = from;
 		else
 			LASSERT(from == 0);
@@ -1012,11 +1092,11 @@ static int ll_write_end(
 			unplug = true;
 
 		/* We may have one full RPC, commit it soon */
-		if (plist->pl_nr >= PTLRPC_MAX_BRW_PAGES)
+		if (plist->pl_brw_pgs >= PTLRPC_MAX_BRW_PAGES)
 			unplug = true;
 
 		CL_PAGE_DEBUG(D_VFSTRACE, env, cl_page,
-			      "queued cl_page: %d.\n", plist->pl_nr);
+			      "queued cl_page: %d.\n", plist->pl_entries);
 	} else {
 		cl_page_disown(env, io, cl_page);
 
@@ -1027,8 +1107,8 @@ static int ll_write_end(
 		unplug = true;
 	}
 	/* the last call into ->write_begin() can unplug the queue */
-	if (io->u.ci_wr.wr_sync && pos + len ==
-	    io->u.ci_rw.crw_pos + io->u.ci_rw.crw_bytes)
+	if (io->u.ci_wr.wr_sync &&
+	    (pos + len) == (io->u.ci_rw.crw_pos + io->u.ci_rw.crw_bytes))
 		unplug = true;
 	if (unplug)
 		result = vvp_io_write_commit(env, io, prio);
@@ -1037,6 +1117,8 @@ static int ll_write_end(
 		io->ci_result = result;
 
 out:
+	wbe_folio_put(folio);
+
 	RETURN(result >= 0 ? copied : result);
 }
 

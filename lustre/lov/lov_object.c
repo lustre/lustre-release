@@ -2444,9 +2444,11 @@ static int lov_object_layout_get(const struct lu_env *env,
 	struct lov_stripe_md *lsm = lov_lsm_addref(lov);
 	struct lu_buf *buf = &cl->cl_buf;
 	ssize_t rc;
+	int i;
 
 	ENTRY;
 
+	cl->cl_has_parity = false;
 	if (lsm == NULL) {
 		cl->cl_size = 0;
 		cl->cl_layout_gen = CL_LAYOUT_GEN_EMPTY;
@@ -2459,6 +2461,12 @@ static int lov_object_layout_get(const struct lu_env *env,
 	cl->cl_is_rdonly = lsm->lsm_is_rdonly;
 	cl->cl_is_released = lsm->lsm_is_released;
 	cl->cl_is_composite = lsm_is_composite(lsm->lsm_magic);
+	for (i = 0; i < lsm->lsm_entry_count; i++) {
+		if (lsm_entry_is_parity(lsm, i)) {
+			cl->cl_has_parity = true;
+			break;
+		}
+	}
 
 	rc = lov_lsm_pack(lsm, buf->lb_buf, buf->lb_len);
 	lov_lsm_put(lsm);

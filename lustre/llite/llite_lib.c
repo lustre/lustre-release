@@ -172,6 +172,9 @@ static struct ll_sb_info *ll_init_sbi(struct lustre_sb_info *lsi)
 	set_bit(LL_SBI_VERBOSE, sbi->ll_flags);
 	set_bit(LL_SBI_CHECKSUM, sbi->ll_flags);
 	set_bit(LL_SBI_FLOCK, sbi->ll_flags);
+#ifdef HAVE_MAPPING_SET_FOLIO_ORDER_RANGE
+	set_bit(LL_SBI_LARGE_FOLIOS, sbi->ll_flags);
+#endif
 	set_bit(LL_SBI_LRU_RESIZE, sbi->ll_flags);
 	set_bit(LL_SBI_LAZYSTATFS, sbi->ll_flags);
 
@@ -204,6 +207,9 @@ static struct ll_sb_info *ll_init_sbi(struct lustre_sb_info *lsi)
 	set_bit(LL_SBI_HYBRID_IO, sbi->ll_flags);
 	ll_sbi_set_encrypt(sbi, true);
 	ll_sbi_set_name_encrypt(sbi, true);
+
+	sbi->ll_folio_min = 0;
+	sbi->ll_folio_max = CL_PAGE_FOLIO_MAX_ORDER;
 
 	/* root squash */
 	sbi->ll_squash.rsi_uid = 0;
@@ -1410,6 +1416,7 @@ static const match_table_t ll_sbi_flags_name = {
 	{LL_SBI_FILE_HEAT,		"file_heat"},
 	{LL_SBI_FILE_SECCTX,		"file_secctx"},
 	{LL_SBI_HYBRID_IO,		"hybrid_io"},
+	{LL_SBI_LARGE_FOLIOS,		"large_folios"},
 	{LL_SBI_LAYOUT_LOCK,		"layout"},
 	{LL_SBI_NOROOTSQUASH,		"norootsquash"},
 	{LL_SBI_OST_NO_UNALIGNED_DIO,	"ost_no_unaligned_dio"},
@@ -2502,11 +2509,21 @@ static int ll_io_zero_page(struct inode *inode, pgoff_t index, pgoff_t offset,
 		holdinglock = true;
 
 	/* grab page */
+again:
 	folio = get_folio_nowait(inode->i_mapping, index,
 				 FGP_LOCK | FGP_CREAT | FGP_NOFS | FGP_NOWAIT,
 				 mapping_gfp_mask(inode->i_mapping));
 	if (IS_ERR_OR_NULL(folio))
 		GOTO(rellock, rc = -EOPNOTSUPP);
+
+	/* the lock covers one page, so do not read a large folio */
+	if (folio_nr_pages(folio) > 1 && !folio_test_uptodate(folio) &&
+	    !folio_test_dirty(folio) && !folio_test_writeback(folio)) {
+		cfs_folio_delete_from_cache(folio);
+		folio_unlock(folio);
+		folio_put(folio);
+		goto again;
+	}
 
 	page_locked = true;
 	if (!folio_test_dirty(folio)) {
@@ -2547,10 +2564,13 @@ static int ll_io_zero_page(struct inode *inode, pgoff_t index, pgoff_t offset,
 	/* Thanks to PagePrivate2 flag, ll_io_read_page() did not unlock
 	 * the vmpage, so we are good to proceed and zero range in page.
 	 */
+	offset += (index - folio->index) << PAGE_SHIFT;
 	folio_zero_range(folio, offset, len);
 
 	if (holdinglock && clpage) {
 		/* explicitly write newly modified page */
+		clpage->cp_off = offset & PAGE_MASK;
+		clpage->cp_len = PAGE_SIZE;
 		queue = &io->ci_queue;
 		cl_2queue_init(queue);
 		anchor = &vvp_env_info(env)->vti_anchor;
@@ -3719,6 +3739,11 @@ int ll_read_inode2(struct inode *inode, void *opaque)
 		inode->i_op = &ll_file_inode_operations;
 		inode->i_fop = sbi->ll_fop;
 		inode->i_mapping->a_ops = &ll_aops;
+		mapping_set_folio_order_range(inode->i_mapping,
+					      sbi->ll_folio_min,
+					      test_bit(LL_SBI_LARGE_FOLIOS,
+						       sbi->ll_flags) ?
+					      sbi->ll_folio_max : 0);
 		EXIT;
 	} else if (S_ISDIR(inode->i_mode)) {
 		inode->i_op = &ll_dir_inode_operations;

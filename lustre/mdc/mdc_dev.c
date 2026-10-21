@@ -174,6 +174,7 @@ again:
  * Check if page @page is covered by an extra lock or discard it.
  */
 static bool mdc_check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
+				     loff_t start, loff_t end,
 				     void **pvec, int count, void *cbdata)
 {
 	struct osc_thread_info *info = osc_env_info(env);
@@ -241,8 +242,9 @@ static int mdc_lock_discard_pages(const struct lu_env *env,
 	cb = discard ? osc_discard_cb : mdc_check_and_discard_cb;
 	info->oti_fn_index = info->oti_next_index = start;
 
-	osc_page_gang_lookup(env, io, osc, info->oti_next_index,
-			     end, cb, (void *)osc);
+	osc_page_gang_lookup(env, io, osc, start << PAGE_SHIFT,
+			     end == CL_PAGE_EOF ? OBD_OBJECT_EOF :
+			     ((end + 1) << PAGE_SHIFT) - 1, cb, (void *)osc);
 out:
 	cl_io_fini(env, io);
 	RETURN(result);
@@ -1425,12 +1427,21 @@ static int mdc_io_init(const struct lu_env *env, struct cl_object *obj,
 {
 	struct osc_io *oio = osc_env_io(env);
 	struct osc_object *osc = cl2osc(obj);
+	struct client_obd *cli;
+	u32 wr_max;
 
 	if (IS_ERR(osc))
 		return PTR_ERR(osc);
 
+	cli = osc_cli(osc);
+
 	CL_IO_SLICE_CLEAN(oio, oi_cl);
 	cl_io_slice_add(io, &oio->oi_cl, obj, &mdc_io_ops);
+
+	wr_max = cl_io_top(io)->ci_wr_max;
+	if (wr_max == 0 || wr_max > cli->cl_max_pages_per_rpc_write)
+		wr_max = cli->cl_max_pages_per_rpc_write;
+	cl_io_top(io)->ci_wr_max = wr_max;
 
 	return 0;
 }

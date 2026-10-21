@@ -928,7 +928,7 @@ void obd_pool_put_desc_pages(struct ptlrpc_bulk_desc *desc)
 		return;
 
 	rc = __obd_pool_put_objects((void *)desc, desc->bd_iov_count, 0,
-				      page_from_bulkdesc);
+				    page_from_bulkdesc);
 	if (rc)
 		CDEBUG(D_SEC, "error putting pages in pool: %d\n", rc);
 
@@ -1163,7 +1163,9 @@ void obd_pool_fini(void)
 		pool = page_pools[pool_order];
 		ll_shrinker_free(pool->pool_shrinker);
 		LASSERT(pool->opp_ptr_pages);
-		LASSERT(pool->opp_total_objects == pool->opp_free_objects);
+		LASSERTF(pool->opp_total_objects == pool->opp_free_objects,
+			 "#%d total:%lu free:%lu\n", pool_order,
+			 pool->opp_total_objects, pool->opp_free_objects);
 
 		nptr_pages = nobjects_to_nptr_pages(pool->opp_total_objects);
 		cleaned = pool_cleanup(pool->opp_ptr_pages, nptr_pages, pool);

@@ -56,14 +56,14 @@ static void osc_page_transfer_put(const struct lu_env *env,
 
 int osc_page_cache_add(const struct lu_env *env, struct osc_object *osc,
 		       struct osc_page *opg, struct cl_io *io,
-		       cl_commit_cbt cb)
+		       cl_commit_cbt cb, struct cl_page_batch *cl_batch)
 {
 	int result;
 
 	ENTRY;
 
 	osc_page_transfer_get(opg, "transfer\0cache");
-	result = osc_queue_async_io(env, io, osc, opg, cb);
+	result = osc_queue_async_io(env, io, osc, opg, cb, cl_batch);
 	if (result != 0)
 		osc_page_transfer_put(env, opg);
 	else
@@ -97,9 +97,9 @@ static int osc_page_print(const struct lu_env *env,
 			  list_empty_marker(&oap->oap_pending_item),
 			  list_empty_marker(&oap->oap_rpc_item),
 			  /* 2 */
-			  oap->oap_obj_off, oap->oap_page_off, oap->oap_count,
-			  oap->oap_async_flags, oap->oap_brw_flags,
-			  cli, obj,
+			  oap->oap_obj_off, oap->oap_page_off,
+			  oap->oap_brw.bp_count, oap->oap_async_flags,
+			  oap->oap_brw.bp_flag, cli, obj,
 			  /* 3 */
 			  opg->ops_transfer_pinned,
 			  opg->ops_srvlock,
@@ -171,14 +171,14 @@ static void osc_page_clip(const struct lu_env *env,
 			  const struct cl_page_slice *slice,
 			  int from, int to)
 {
-	struct osc_page       *opg = cl2osc_page(slice);
+	struct osc_page *opg = cl2osc_page(slice);
 	struct osc_async_page *oap = &opg->ops_oap;
 
 	CDEBUG(D_CACHE, "from %d, to %d\n", from, to);
 
 	opg->ops_from = from;
 	/* argument @to is exclusive, but @ops_to is inclusive */
-	opg->ops_to   = to - 1;
+	opg->ops_to = to - 1;
 	oap->oap_async_flags |= ASYNC_COUNT_STABLE;
 }
 
@@ -235,8 +235,12 @@ int osc_page_init(const struct lu_env *env, struct cl_object *obj,
 	struct osc_io *oio = osc_env_io(env);
 	int result;
 
+	if (cl_page->cp_type == CPT_CACHEABLE &&
+	    !osc_folio_fits(osc_cli(osc), index, cl_page->cp_npgs))
+		return -ERANGE;
+
 	opg->ops_from = 0;
-	opg->ops_to = PAGE_SIZE - 1;
+	opg->ops_to = cl_page_size(cl_page) - 1;
 
 	INIT_LIST_HEAD(&opg->ops_lru);
 
@@ -301,7 +305,7 @@ EXPORT_SYMBOL(osc_page_init);
 void osc_page_submit(const struct lu_env *env, struct osc_page *opg,
 		     enum cl_req_type crt, int brw_flags)
 {
-	struct cl_page *page = opg->ops_cl.cpl_page;
+	struct cl_page *cl_page = opg->ops_cl.cpl_page;
 	struct osc_async_page *oap = &opg->ops_oap;
 	struct osc_io *oio = osc_env_io(env);
 
@@ -310,13 +314,44 @@ void osc_page_submit(const struct lu_env *env, struct osc_page *opg,
 
 	oap->oap_cmd = crt == CRT_WRITE ? OBD_BRW_WRITE : OBD_BRW_READ;
 	oap->oap_page_off = opg->ops_from;
-	oap->oap_count = opg->ops_to - opg->ops_from + 1;
-	oap->oap_brw_flags = OBD_BRW_SYNC | brw_flags;
+	oap->oap_brw.bp_count = opg->ops_to - opg->ops_from + 1;
+	oap->oap_brw.bp_flag = OBD_BRW_SYNC | brw_flags;
+	oap->oap_brw.bp_folio = cl_page->cp_folio;
+	if (cl_page->cp_type == CPT_TRANSIENT) {
+		oap->oap_brw.bp_pgno = cl_page->cp_pgno;
+	} else if (crt == CRT_WRITE) {
+		/* bp_pgoff selects the first page and oap_page_off is the
+		 * offset in it; bp_count is measured from the folio start
+		 */
+		oap->oap_page_off = cl_page->cp_off & ~PAGE_MASK;
+		oap->oap_brw.bp_count = cl_page->cp_off + cl_page->cp_len -
+					oap->oap_page_off;
+		oap->oap_brw.bp_flag |= OBD_BRW_SYS_CACHE;
+		oap->oap_brw.bp_pgoff = cl_page->cp_off >> PAGE_SHIFT;
+		oap->oap_brw.bp_npgs = cl_page_npgs_used(cl_page);
+		oap->oap_brw.bp_order = folio_order(cl_page->cp_folio);
+		oap->oap_brw.bp_dirty = oap->oap_brw.bp_npgs;
+	} else {
+		int count = oap->oap_brw.bp_count;
 
+		oap->oap_brw.bp_flag |= OBD_BRW_SYS_CACHE;
+		oap->oap_brw.bp_npgs = cl_page_npgs_used(cl_page);
+		oap->oap_brw.bp_order = folio_order(cl_page->cp_folio);
+		/*
+		 * ops_to is based on folio_size so bp_pgoff is needed
+		 * to adjust bp_count to get the actual count
+		 */
+		oap->oap_brw.bp_pgoff = cl_page->cp_off >> PAGE_SHIFT;
+		oap->oap_brw.bp_dirty = oap->oap_brw.bp_npgs;
+		if (oap->oap_brw.bp_pgoff && cl_page->cp_off >= count) {
+			count += oap->oap_brw.bp_pgoff << PAGE_SHIFT;
+			oap->oap_brw.bp_count = count;
+		}
+	}
 	if (oio->oi_cap_sys_resource)
-		oap->oap_brw_flags |= OBD_BRW_SYS_RESOURCE;
+		oap->oap_brw.bp_flag |= OBD_BRW_SYS_RESOURCE;
 
-	if (page->cp_type != CPT_TRANSIENT) {
+	if (cl_page->cp_type != CPT_TRANSIENT) {
 		osc_page_transfer_get(opg, "transfer\0imm");
 		osc_lru_use(opg);
 	}
@@ -349,6 +384,12 @@ void osc_page_submit(const struct lu_env *env, struct osc_page *opg,
  * between the update and the waitqueue_active() call.
  */
 static DECLARE_WAIT_QUEUE_HEAD(osc_lru_waitq);
+
+/* LRU slots are counted in base pages, so a folio takes one per page */
+static inline long osc_lru_npgs(const struct osc_page *opg)
+{
+	return opg->ops_cl.cpl_page->cp_npgs;
+}
 
 /**
  * Record that @npages LRU slots have been freed, schedule
@@ -477,15 +518,15 @@ void osc_lru_add_batch(struct client_obd *cli, struct list_head *plist)
 		/* osc_lru_del() takes the page off its own OSC's LRU */
 		pcli = osc_cli(osc_page_object(opg));
 		if (likely(pcli == cli)) {
-			++npages;
+			npages += osc_lru_npgs(opg);
 			list_add(&opg->ops_lru, &lru);
 			continue;
 		}
 
 		spin_lock(&pcli->cl_lru_list_lock);
 		list_add_tail(&opg->ops_lru, &pcli->cl_lru_list);
-		atomic_long_dec(&pcli->cl_lru_busy);
-		atomic_long_inc(&pcli->cl_lru_in_list);
+		atomic_long_sub(osc_lru_npgs(opg), &pcli->cl_lru_busy);
+		atomic_long_add(osc_lru_npgs(opg), &pcli->cl_lru_in_list);
 		pcli->cl_lru_last_used = ktime_get_real_seconds();
 		spin_unlock(&pcli->cl_lru_list_lock);
 
@@ -554,15 +595,17 @@ static void osc_lru_add(struct client_obd *cli, struct osc_page *opg)
 
 static void __osc_lru_del(struct client_obd *cli, struct osc_page *opg)
 {
+	long npgs = osc_lru_npgs(opg);
+
 	LASSERT(atomic_long_read(&cli->cl_lru_in_list) >= 0);
 
 	list_del_init(&opg->ops_lru);
 	if (opg->ops_vm_locked) {
-		atomic_long_dec(&cli->cl_unevict_lru_in_list);
-		atomic_long_dec(&cli->cl_cache->ccc_unevict_lru_used);
+		atomic_long_sub(npgs, &cli->cl_unevict_lru_in_list);
+		atomic_long_sub(npgs, &cli->cl_cache->ccc_unevict_lru_used);
 		opg->ops_vm_locked = 0;
 	} else {
-		atomic_long_dec(&cli->cl_lru_in_list);
+		atomic_long_sub(npgs, &cli->cl_lru_in_list);
 	}
 }
 
@@ -574,6 +617,7 @@ static void osc_lru_del(struct osc_page *opg)
 {
 	if (opg->ops_in_lru) {
 		struct client_obd *cli = osc_cli(osc_page_object(opg));
+		long npgs = osc_lru_npgs(opg);
 		bool mlocked = false;
 
 		spin_lock(&cli->cl_lru_list_lock);
@@ -581,13 +625,15 @@ static void osc_lru_del(struct osc_page *opg)
 			mlocked = opg->ops_vm_locked;
 			__osc_lru_del(cli, opg);
 		} else {
-			LASSERT(atomic_long_read(&cli->cl_lru_busy) > 0);
-			atomic_long_dec(&cli->cl_lru_busy);
+			long busy = atomic_long_sub_return(npgs,
+							   &cli->cl_lru_busy);
+
+			LASSERT(busy >= 0);
 		}
 		spin_unlock(&cli->cl_lru_list_lock);
 
 		if (!mlocked) {
-			osc_lru_unreserve(cli, 1);
+			osc_lru_unreserve(cli, npgs);
 			if (osc_cache_too_much(cli))
 				schedule_work(&cli->cl_lru_work);
 		}
@@ -613,7 +659,7 @@ static void osc_lru_use(struct osc_page *opg)
 		spin_lock(&cli->cl_lru_list_lock);
 		if (!list_empty(&opg->ops_lru)) {
 			__osc_lru_del(cli, opg);
-			atomic_long_inc(&cli->cl_lru_busy);
+			atomic_long_add(osc_lru_npgs(opg), &cli->cl_lru_busy);
 		}
 		spin_unlock(&cli->cl_lru_list_lock);
 	}
@@ -659,7 +705,7 @@ static inline bool lru_page_busy(struct client_obd *cli,
 
 		/* folio has two known users: cl_page and system cache */
 		refs -= folio_mapcount(folio);
-		if (refs > 2)
+		if (refs > folio_nr_pages(folio) + 1)
 			return true;
 	}
 	return false;
@@ -835,6 +881,7 @@ static long osc_lru_list_shrink(const struct lu_env *env,
 					    lru_in_list);
 	while (!list_empty(lru_list)) {
 		struct cl_page *page;
+		long npgs;
 
 		if (!force && atomic_read(&cli->cl_lru_shrinkers) > 1)
 			break;
@@ -842,10 +889,10 @@ static long osc_lru_list_shrink(const struct lu_env *env,
 		if (pages_scanned >= max_pages_to_scan)
 			break;
 
-		pages_scanned++;
-
 		opg = list_first_entry(lru_list, struct osc_page, ops_lru);
 		page = opg->ops_cl.cpl_page;
+		npgs = osc_lru_npgs(opg);
+		pages_scanned += npgs;
 		if (lru_page_busy(cli, page) &&
 		    !(reason == SK_REASON_NORMAL_LRU &&
 		      lru_page_unevictable(page))) {
@@ -887,7 +934,7 @@ static long osc_lru_list_shrink(const struct lu_env *env,
 			 * We didn't actually process a page, so adjust the
 			 * count
 			 */
-			--pages_scanned;
+			pages_scanned -= npgs;
 			continue;
 		}
 
@@ -895,12 +942,13 @@ static long osc_lru_list_shrink(const struct lu_env *env,
 		actnum[action]++;
 		if (action == SK_ACTION_UNEVICT_ADD) {
 			if (unevict_delta)
-				(*unevict_delta)++;
+				*unevict_delta += npgs;
 			/*
 			 * The page is moved from the normal LRU list into
 			 * the unevict list.
 			 */
-			if (++count >= target)
+			count += npgs;
+			if (count >= target)
 				break;
 			continue;
 		}
@@ -919,7 +967,8 @@ static long osc_lru_list_shrink(const struct lu_env *env,
 			spin_lock(&cli->cl_lru_list_lock);
 		}
 
-		if (++count >= target)
+		count += npgs;
+		if (count >= target)
 			break;
 	}
 
@@ -1125,6 +1174,20 @@ out:
 	return shrank > 0 ? shrank : rc;
 }
 
+static bool osc_lru_take(struct client_obd *cli, long npgs)
+{
+	long c = atomic_long_read(cli->cl_lru_left);
+
+	while (c >= npgs) {
+		long old = atomic_long_cmpxchg(cli->cl_lru_left, c, c - npgs);
+
+		if (old == c)
+			return true;
+		c = old;
+	}
+	return false;
+}
+
 /**
  * osc_lru_alloc() is called to allocate an LRU slot for a cl_page.
  *
@@ -1136,6 +1199,8 @@ static int osc_lru_alloc(const struct lu_env *env, struct client_obd *cli,
 			 struct osc_page *opg)
 {
 	struct osc_io *oio = osc_env_io(env);
+	long npgs = osc_lru_npgs(opg);
+	long need;
 	int rc = 0;
 
 	ENTRY;
@@ -1143,22 +1208,34 @@ static int osc_lru_alloc(const struct lu_env *env, struct client_obd *cli,
 	if (cli->cl_cache == NULL) /* shall not be in LRU */
 		RETURN(0);
 
-	if (oio->oi_lru_reserved > 0) {
-		--oio->oi_lru_reserved;
+	if (oio->oi_lru_reserved >= npgs) {
+		oio->oi_lru_reserved -= npgs;
 		goto out;
 	}
 
+	need = npgs - oio->oi_lru_reserved;
+	if (oio->oi_lru_reserved > 0) {
+		if (osc_lru_take(cli, need)) {
+			oio->oi_lru_reserved = 0;
+			goto out;
+		}
+		/* do not wait for LRU slots while holding a reservation */
+		osc_lru_unreserve(cli, oio->oi_lru_reserved);
+		oio->oi_lru_reserved = 0;
+		need = npgs;
+	}
+
 	LASSERT(atomic_long_read(cli->cl_lru_left) >= 0);
-	while (!atomic_long_add_unless(cli->cl_lru_left, -1, 0)) {
+	while (!osc_lru_take(cli, need)) {
 		/* run out of LRU spaces, try to drop some by itself */
-		rc = osc_lru_reclaim(cli, 1);
+		rc = osc_lru_reclaim(cli, need);
 		if (rc < 0)
 			break;
 		if (rc > 0)
 			continue;
 		/* IO issued by readahead, don't try hard */
 		if (oio->oi_is_readahead) {
-			if (atomic_long_read(cli->cl_lru_left) > 0)
+			if (atomic_long_read(cli->cl_lru_left) >= need)
 				continue;
 			rc = -EBUSY;
 			break;
@@ -1167,7 +1244,7 @@ static int osc_lru_alloc(const struct lu_env *env, struct client_obd *cli,
 		cond_resched();
 		rc = l_wait_event_abortable(
 			osc_lru_waitq,
-			atomic_long_read(cli->cl_lru_left) > 0);
+			atomic_long_read(cli->cl_lru_left) >= need);
 		if (rc < 0) {
 			rc = -EINTR;
 			break;
@@ -1176,7 +1253,7 @@ static int osc_lru_alloc(const struct lu_env *env, struct client_obd *cli,
 
 out:
 	if (rc >= 0) {
-		atomic_long_inc(&cli->cl_lru_busy);
+		atomic_long_add(npgs, &cli->cl_lru_busy);
 		opg->ops_in_lru = 1;
 		rc = 0;
 	}

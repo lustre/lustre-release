@@ -237,6 +237,11 @@ int lov_page_init_composite(const struct lu_env *env, struct cl_object *obj,
 		entry = lov_io_layout_at(lio, offset);
 		if (entry < 0)
 			RETURN(-ENODATA);
+		/* faults can create folios across a component */
+		if (page->cp_type == CPT_CACHEABLE && page->cp_npgs > 1 &&
+		    !lov_io_layout_at_confirm(lio, entry, offset +
+					      cl_page_size(page) - PAGE_SIZE))
+			RETURN(-ERANGE);
 		if (!lsm_entry_inited(loo->lo_lsm, entry)) {
 			lov_page_init_empty(env, obj, page, index);
 			RETURN(0);
@@ -270,6 +275,17 @@ int lov_page_init_composite(const struct lu_env *env, struct cl_object *obj,
 
 	CDEBUG(D_PAGE, "offset %llu, entry %d, stripe %d, suboff %llu\n",
 	       offset, entry, stripe, suboff);
+
+	if (page->cp_type == CPT_CACHEABLE && page->cp_npgs > 1) {
+		loff_t last = offset + cl_page_size(page) - PAGE_SIZE;
+		loff_t last_suboff;
+
+		/* faults can create folios across a stripe */
+		if (lov_stripe_offset(loo->lo_lsm, entry, last, stripe,
+				      &last_suboff) != 0 ||
+		    last_suboff - suboff != last - offset)
+			RETURN(-ERANGE);
+	}
 
 	page->cp_lov_index = lov_comp_index(entry, stripe);
 	LASSERT(page->cp_lov_index != CP_LOV_INDEX_EMPTY);
@@ -311,15 +327,14 @@ int lov_dio_pages_init_empty(const struct lu_env *env, struct cl_object *obj,
 int lov_page_init_empty(const struct lu_env *env, struct cl_object *obj,
 			struct cl_page *cl_page, pgoff_t index)
 {
-	void *addr;
+	size_t off = cl_page->cp_off;
 
 	ENTRY;
 	BUILD_BUG_ON(!__same_type(cl_page->cp_lov_index, CP_LOV_INDEX_EMPTY));
 	cl_page->cp_lov_index = CP_LOV_INDEX_EMPTY;
 
-	addr = cl_kmap_local(cl_page);
-	memset(addr, 0, PAGE_SIZE);
-	kunmap_local(addr);
+	off += cl_page_pgno(cl_page) << PAGE_SHIFT;
+	folio_zero_range(cl_page->cp_folio, off, cl_page->cp_len);
 	folio_mark_uptodate(cl_page->cp_folio);
 	RETURN(0);
 }

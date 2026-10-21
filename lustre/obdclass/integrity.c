@@ -42,7 +42,7 @@ int obd_page_dif_generate_buffer(const char *obd_name, struct folio *folio,
 	int guard_used = 0;
 	int rc = 0;
 
-	addr = kmap_local_folio(folio, (pgno > 0 ? pgno : 0) * PAGE_SIZE);
+	addr = kmap_local_folio(folio, (size_t)pgno << PAGE_SHIFT);
 	data_buf = addr + start;
 	while (off < end) {
 		if (guard_used >= guard_number) {

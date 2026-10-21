@@ -1,0 +1,79 @@
+.TH LLITE.*.LARGE_FOLIOS 4 2026-10-15 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+llite.large_folios \- allocate large folios for buffered I/O
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param llite." INSTANCE .large_folios
+.SY
+.BI "lctl set_param llite." INSTANCE .large_folios= ENABLE
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per client mountpoint
+.TP
+.B Config
+.br
+Always present on client
+.TP
+.B Default
+.br
+.RB llite.*.large_folios= 1
+(ENABLED)
+.br
+0 on kernels without multi-order folio mapping support
+.br
+.TP
+.B Valid Range
+.br
+.RB llite.*.large_folios= 0
+.br
+.RB llite.*.large_folios= 1
+.SH DESCRIPTION
+The
+.BR llite.large_folios (4)
+tunable parameter enables folios larger than a page for buffered
+writes, readahead and page faults.
+When
+.IB ENABLE =1
+then higher order folios are allocated.
+.PP
+With the default
+.IB ENABLE =1
+setting, folios are allocated up to the limit of 1M or RPC,
+as determined by
+.BR osc.max_pages_per_rpc (4),
+whichever is smaller.
+.PP
+Inodes already in cache keep the maximum folio order they were set up
+with, so enabling applies only to inodes instantiated afterwards.
+Disabling takes effect at once: writes and readahead use base pages, and
+a large folio a page fault allocates is dropped and the fault is retried
+with a base page.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.large_folios
+.EE
+.SH EXAMPLES
+Enable large folio allocation for buffered i/o on the local client:
+.EX
+.RB "client# " "lctl set_param llite.*.large_folios=1"
+.EE
+.SH AVAILABILITY
+.B llite.*.large_folios
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_61
+.SH SEE ALSO
+.BR llite.folio_order_max (4),
+.BR llite.folio_order_min (4),
+.BR osc.max_pages_per_rpc (4),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

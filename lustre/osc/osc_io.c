@@ -123,9 +123,9 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 	bool sync_queue = false;
 	bool transient = false;
 
-	LASSERT(qin->pl_nr > 0);
+	LASSERT(qin->pl_entries > 0);
 
-	CDEBUG(D_CACHE|D_READA, "%d %d\n", qin->pl_nr, crt);
+	CDEBUG(D_CACHE|D_READA, "%d %d\n", qin->pl_brw_pgs, crt);
 
 	osc = cl2osc(ios->cis_obj);
 	cli = osc_cli(osc);
@@ -153,7 +153,7 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 		brw_flags |= OBD_BRW_NOCACHE;
 		transient = true;
 	}
-	if (lnet_is_rdma_only_page(cl_folio_page(page)))
+	if (lnet_is_rdma_only_page(cl_page_folio_page(page)))
 		brw_flags |= OBD_BRW_RDMA_ONLY;
 
 	/*
@@ -162,6 +162,7 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 	 */
 	cl_page_list_for_each_safe(page, tmp, qin) {
 		struct osc_async_page *oap;
+		int npgs = cl_page_npgs_used(page);
 
 		LASSERT(top_io != NULL);
 
@@ -176,6 +177,14 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 			break;
 		}
 
+		if (queued > 0 && (queued + npgs) > max_pages) {
+			result = osc_queue_sync_pages(env, top_io, osc, &list,
+						      brw_flags);
+			queued = 0;
+			if (result < 0)
+				break;
+			sync_queue = false;
+		}
 		if (!transient) {
 			result = cl_page_prep(env, top_io, page, crt);
 			if (result != 0) {
@@ -204,8 +213,8 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 		else /* async IO */
 			cl_page_list_del(env, qin, page, true);
 
-		queued++;
-		if (queued == max_pages) {
+		queued += npgs;
+		if (queued >= max_pages) {
 			sync_queue = true;
 		} else if (crt == CRT_WRITE) {
 			unsigned int chunks;
@@ -224,9 +233,9 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 		if (sync_queue) {
 			result = osc_queue_sync_pages(env, top_io, osc, &list,
 						      brw_flags);
+			queued = 0;
 			if (result < 0)
 				break;
-			queued = 0;
 			sync_queue = false;
 		}
 	}
@@ -236,7 +245,7 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 					      brw_flags);
 
 	/* Update c/mtime for sync write. LU-7310 */
-	if (crt == CRT_WRITE && qout->pl_nr > 0 && result == 0) {
+	if (crt == CRT_WRITE && qout->pl_entries > 0 && result == 0) {
 		struct cl_object *obj   = ios->cis_obj;
 		struct cl_attr *attr = &osc_env_info(env)->oti_attr;
 
@@ -246,8 +255,8 @@ int osc_io_submit(const struct lu_env *env, struct cl_io *io,
 		cl_object_attr_unlock(obj);
 	}
 
-	CDEBUG(D_INFO, "%d/%d %d\n", qin->pl_nr, qout->pl_nr, result);
-	return qout->pl_nr > 0 ? 0 : result;
+	CDEBUG(D_INFO, "%d/%d %d\n", qin->pl_brw_pgs, qout->pl_brw_pgs, result);
+	return qout->pl_entries > 0 ? 0 : result;
 }
 EXPORT_SYMBOL(osc_io_submit);
 
@@ -332,13 +341,23 @@ int osc_dio_submit(const struct lu_env *env, struct cl_io *io,
 
 		to = i;
 		if (sync_queue) {
+			/* May return -ENOMEM if an ext cannot be allocated,
+			 * in such a case the list is emptied, ensure queued
+			 * is updated accordingly on failure.
+			 */
 			result = osc_queue_dio_pages(env, top_io, osc, cdp,
 						     &list, from, to,
 						     brw_flags);
-			if (result < 0)
-				break;
-			from = -1;
 			queued = 0;
+			if (result < 0) {
+				/* the caller counted every page in @cdp */
+				for (i = to + 1; i < cdp->cdp_page_count; i++)
+					cl_page_complete(env,
+							 cdp->cdp_cl_pages[i],
+							 crt, result);
+				break;
+			}
+			from = -1;
 			sync_queue = false;
 		}
 	}
@@ -352,7 +371,7 @@ int osc_dio_submit(const struct lu_env *env, struct cl_io *io,
 	/* Update c/mtime for sync write. LU-7310 */
 	if (crt == CRT_WRITE && total_queued > 0 && result == 0) {
 		struct cl_attr *attr = &osc_env_info(env)->oti_attr;
-		struct cl_object *obj   = ios->cis_obj;
+		struct cl_object *obj = ios->cis_obj;
 
 		cl_object_attr_lock(obj);
 		attr->cat_mtime = attr->cat_ctime = ktime_get_real_seconds();
@@ -422,33 +441,36 @@ void osc_page_touch_at(const struct lu_env *env, struct cl_object *obj,
  * @env: execution environment
  * @io: client I/O
  * @osc: object receiving the pages
- * @to: exclusive end within the last page
+ * @batch: pages to release
+ * @to: exclusive end within the last page, or 0 for the whole page
  * @cb: callback that releases the pages
  *
  * The batch is ordered by object offset.  Publish its end before the callback
  * makes the pages available to writeback and glimpse callbacks.
  */
 void osc_io_commit_batch(const struct lu_env *env, struct cl_io *io,
-			 struct osc_object *osc, size_t to, cl_commit_cbt cb)
+			 struct osc_object *osc, struct cl_page_batch *batch,
+			 size_t to, cl_commit_cbt cb)
 {
-	struct cl_page_batch *batch = &osc_env_info(env)->oti_cl_batch;
-	struct osc_page *opg;
+	struct cl_page *last;
 	unsigned int count;
 
 	count = cl_page_batch_count(batch);
 	if (!count)
 		return;
 
-	opg = osc_cl_page_osc(cl_page_batch_at(batch, count - 1), osc);
-	osc_page_touch_at(env, osc2cl(osc), osc_index(opg), to);
+	last = cl_page_batch_at(batch, count - 1);
+	osc_page_touch_at(env, osc2cl(osc),
+			  osc_index(osc_cl_page_osc(last, osc)),
+			  to ?: cl_page_size(last));
 	cb(env, io, batch);
-	cl_page_batch_reinit(batch);
+	cl_page_batch_init(batch);
 }
 
 int osc_io_commit_async(const struct lu_env *env,
 			const struct cl_io_slice *ios,
 			struct cl_page_list *qin, int from, int to,
-			cl_commit_cbt cb, enum cl_io_priority prio)
+			cl_commit_cbt commit_cb, enum cl_io_priority prio)
 {
 	struct cl_io *io = ios->cis_io;
 	struct osc_io *oio = cl2osc_io(env, ios);
@@ -456,33 +478,26 @@ int osc_io_commit_async(const struct lu_env *env,
 	struct cl_page *cl_page;
 	struct cl_page *last_page;
 	struct osc_page *opg;
+	struct osc_async_page *oap;
 	struct cl_page_batch *cl_batch = &osc_env_info(env)->oti_cl_batch;
-	size_t batch_to = PAGE_SIZE;
-	int result = 0;
+	size_t batch_to = 0;
+	int rc = 0;
 
 	ENTRY;
 
-	LASSERT(qin->pl_nr > 0);
+	LASSERT(qin->pl_entries > 0);
 
 	/* Handle partial cl_page cases */
 	last_page = cl_page_list_last(qin);
-	if (oio->oi_lockless) {
-		cl_page = cl_page_list_first(qin);
-		if (cl_page == last_page) {
-			cl_page_clip(env, cl_page, from, to);
-		} else {
-			if (from != 0)
-				cl_page_clip(env, cl_page, from, PAGE_SIZE);
-			if (to != PAGE_SIZE)
-				cl_page_clip(env, last_page, 0, to);
-		}
-	}
+	if (oio->oi_lockless)
+		cl_page_list_clip(env, qin, from, to);
 
 	cl_page_batch_init(cl_batch);
+	while (qin->pl_entries > 0) {
+		unsigned int pg_size;
+		int pg_to;
 
-	while (qin->pl_nr > 0) {
-		struct osc_async_page *oap;
-
+		/* add entire folio */
 		cl_page = cl_page_list_first(qin);
 		opg = osc_cl_page_osc(cl_page, osc);
 		oap = &opg->ops_oap;
@@ -490,33 +505,36 @@ int osc_io_commit_async(const struct lu_env *env,
 		if (!list_empty(&oap->oap_rpc_item)) {
 			CDEBUG(D_CACHE, "Busy oap %p osc_page %p for submit.\n",
 			       oap, opg);
-			result = -EBUSY;
+			rc = -EBUSY;
 			break;
 		}
-
 		/* The cl_page may be already in dirty cache. */
 		if (list_empty(&oap->oap_pending_item)) {
 			/* osc_page_cache_add() may modify oti_cl_batch */
-			result = osc_page_cache_add(env, osc, opg, io, cb);
-			if (result != 0)
+			rc = osc_page_cache_add(env, osc, opg, io, commit_cb,
+						cl_batch);
+			if (rc)
 				break;
 		}
+		pg_to = pg_size = cl_page_size(cl_page);
+		if (cl_page == last_page)
+			pg_to = to & (pg_size - 1) ?: pg_size;
 
-		batch_to = cl_page == last_page ? to : PAGE_SIZE;
+		batch_to = pg_to;
 		cl_page_list_del(env, qin, cl_page, true);
 
-		/* if there are no more slots, do the callback & reinit */
+		/* if there are no more slots, flush the batch */
 		if (!cl_page_batch_add(cl_batch, cl_page))
-			osc_io_commit_batch(env, io, osc, batch_to, cb);
+			osc_io_commit_batch(env, io, osc, cl_batch, batch_to,
+					    commit_cb);
 	}
 	/* The shrink interval is in seconds, so we can update it once per
 	 * write, rather than once per page.
 	 */
 	osc_update_next_shrink(osc_cli(osc));
 
-
 	/* Clean up any partially full folio_batches */
-	osc_io_commit_batch(env, io, osc, batch_to, cb);
+	osc_io_commit_batch(env, io, osc, cl_batch, batch_to, commit_cb);
 
 	/* Can't access these pages any more. Page can be in transfer and
 	 * complete at any time. */
@@ -529,8 +547,8 @@ int osc_io_commit_async(const struct lu_env *env,
 		oio->oi_active = NULL;
 	}
 
-	CDEBUG(D_INFO, "%d %d\n", qin->pl_nr, result);
-	RETURN(result);
+	CDEBUG(D_INFO, "%d %d %d\n", qin->pl_entries, qin->pl_brw_pgs, rc);
+	RETURN(rc);
 }
 EXPORT_SYMBOL(osc_io_commit_async);
 
@@ -607,6 +625,7 @@ void osc_io_rw_iter_fini(const struct lu_env *env,
 	struct osc_object *osc = cl2osc(ios->cis_obj);
 
 	if (oio->oi_lru_reserved > 0) {
+		CFS_FAIL_TIMEOUT(OBD_FAIL_OSC_LRU_UNRESERVE_DELAY, 1);
 		osc_lru_unreserve(osc_cli(osc), oio->oi_lru_reserved);
 		oio->oi_lru_reserved = 0;
 	}
@@ -640,7 +659,6 @@ int osc_io_fault_start(const struct lu_env *env, const struct cl_io_slice *ios)
 }
 EXPORT_SYMBOL(osc_io_fault_start);
 
-
 static int osc_async_upcall(void *a, int rc)
 {
 	struct osc_async_cbargs *args = a;
@@ -655,31 +673,42 @@ static int osc_async_upcall(void *a, int rc)
  *                    extent being truncated.
  * @env: lustre execution environment
  * @io: Pointer to the cl_io struct.
+ * @begin: byte offset of truncate start
+ * @end: byte offset of truncate end (OBD_OBJECT_EOF)
  * @pvec: Array of osc_page struct to check.
  * @count: number of osc_page struct in pvec.
- * @cbdata: This isstart of the truncated extent.
+ * @cbdata: pointer to the truncate size in bytes
  *
  * Returns Always returns %true
  */
 static bool trunc_check_cb(const struct lu_env *env, struct cl_io *io,
+			   loff_t begin, loff_t end,
 			   void **pvec, int count, void *cbdata)
 {
+	__u64 start = *(__u64 *)cbdata;
+	pgoff_t trunc = begin >> PAGE_SHIFT;
 	int i;
 
 	for (i = 0; i < count; i++) {
 		struct osc_page *ops = pvec[i];
-		struct cl_page *page = ops->ops_cl.cpl_page;
+		pgoff_t index = osc_index(ops);
+		struct cl_page *cl_page = ops->ops_cl.cpl_page;
 		struct osc_async_page *oap;
-		__u64 start = *(__u64 *)cbdata;
+
+		if (IS_ERR_OR_NULL(cl_page))
+			continue;
 
 		oap = &ops->ops_oap;
 		if (oap->oap_cmd & OBD_BRW_WRITE &&
-		    !list_empty(&oap->oap_pending_item))
-			CL_PAGE_DEBUG(D_ERROR, env, page, "exists %llu/%s.\n",
-				      start, current->comm);
+		    !list_empty(&oap->oap_pending_item) &&
+		    (index + oap->oap_brw.bp_pgoff) >= trunc)
+			CL_PAGE_DEBUG(D_ERROR, env, cl_page,
+				      "exists %llu/%s. index:%lu cp_len:%d trunc:%lu\n",
+				      start, current->comm, index,
+				      cl_page->cp_len, trunc);
 
-		if (folio_test_locked(page->cp_folio))
-			CDEBUG(D_CACHE, "page %p index %lu locked for cmd=%d\n",
+		if (folio_test_locked(cl_page->cp_folio))
+			CDEBUG(D_CACHE, "cl_page %p index %lu locked for cmd=%d\n",
 			       ops, osc_index(ops), oap->oap_cmd);
 	}
 	return true;
@@ -698,8 +727,102 @@ static void osc_trunc_check(const struct lu_env *env, struct cl_io *io,
 
 	/* Complain if there are pages in the truncated region. */
 	osc_page_gang_lookup(env, io, cl2osc(clob),
-				start + partial, CL_PAGE_EOF,
-				trunc_check_cb, (void *)&size);
+			     (start + partial) << PAGE_SHIFT, OBD_OBJECT_EOF,
+			     trunc_check_cb, (void *)&size);
+}
+
+static void osc_adjust_size(struct cl_page *cl_page, size_t off, size_t len)
+{
+	if (off == 0 || off + len == folio_size(cl_page->cp_folio))
+		cl_page_trim_range(cl_page, off, len);
+}
+
+/* own the folio so a read in flight cannot complete after the zeroing */
+static void osc_punch_zero(const struct lu_env *env, struct cl_io *io,
+			   struct cl_page *cl_page, size_t off, size_t len,
+			   bool adjust)
+{
+	if (cl_page_own(env, io, cl_page) == 0) {
+		folio_zero_range(cl_page->cp_folio, off, len);
+		if (adjust)
+			osc_adjust_size(cl_page, off, len);
+		cl_page_disown(env, io, cl_page);
+	} else {
+		LASSERT(cl_page->cp_state == CPS_FREEING);
+	}
+}
+
+static bool osc_punch_cb(const struct lu_env *env, struct cl_io *io,
+			 loff_t start, loff_t end,
+			 void **pvec, int count, void *cbdata)
+{
+	struct osc_thread_info *info = osc_env_info(env);
+	bool zero = *(bool *)cbdata;
+	pgoff_t begin = start >> PAGE_SHIFT;
+	pgoff_t finish = end >> PAGE_SHIFT;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct osc_page *ops = pvec[i];
+		struct cl_page *cl_page = ops->ops_cl.cpl_page;
+		pgoff_t index = osc_index(ops);
+		struct folio *folio;
+		int npgs;
+
+		if (IS_ERR_OR_NULL(cl_page))
+			continue;
+		folio = cl_page->cp_folio;
+		npgs = folio_nr_pages(folio);
+		info->oti_next_index = index + npgs;
+
+		/* first page */
+		if (index <= begin && begin < info->oti_next_index) {
+			size_t off = start - (index << PAGE_SHIFT);
+			size_t len = end - (index << PAGE_SHIFT) - off + 1;
+
+			if (unlikely(len > (folio_size(folio) - off)))
+				len = folio_size(folio) - off;
+
+			/* a fully covered folio is discarded below */
+			if (off != 0 || len != folio_size(folio)) {
+				if (zero)
+					osc_punch_zero(env, io, cl_page, off,
+						       len, true);
+				continue;
+			}
+		}
+		/* last page */
+		if ((npgs > 1 && (index + npgs) > finish) ||
+		    (index == finish && npgs == 1)) {
+			size_t len = end - (index << PAGE_SHIFT) + 1;
+
+			if (len > folio_size(folio))
+				len = folio_size(folio);
+
+			/* only drop a fully covered folio */
+			if (len != folio_size(folio)) {
+				if (zero)
+					osc_punch_zero(env, io, cl_page, 0,
+						       len, false);
+				continue;
+			}
+		}
+
+		if (cl_page_own(env, io, cl_page) == 0) {
+			if (!ergo(cl_page->cp_type == CPT_CACHEABLE,
+				  !folio_test_dirty(folio)))
+				CL_PAGE_DEBUG(D_ERROR, env, cl_page,
+					      "discard dirty folio?\n");
+
+			/* discard the cl_page */
+			cl_page_discard(env, io, cl_page);
+			cl_page_disown(env, io, cl_page);
+		} else {
+			LASSERT(cl_page->cp_state == CPS_FREEING);
+		}
+	}
+
+	return true;
 }
 
 /**
@@ -722,6 +845,7 @@ int osc_punch_start(const struct lu_env *env, struct cl_io *io,
 	struct osc_object *osc = cl2osc(obj);
 	pgoff_t pg_start = io->u.ci_setattr.sa_falloc_offset >> PAGE_SHIFT;
 	pgoff_t pg_end = (io->u.ci_setattr.sa_falloc_end - 1) >> PAGE_SHIFT;
+	bool zero = false;
 	int rc;
 
 	ENTRY;
@@ -730,8 +854,10 @@ int osc_punch_start(const struct lu_env *env, struct cl_io *io,
 	if (rc < 0)
 		RETURN(rc);
 
-	osc_page_gang_lookup(env, io, osc, pg_start, pg_end, osc_discard_cb,
-			     osc);
+	osc_page_gang_lookup(env, io, osc, io->u.ci_setattr.sa_falloc_offset,
+			     io->u.ci_setattr.sa_falloc_end - 1,
+			     osc_punch_cb, &zero);
+	osc_env_io(env)->oi_punched = 1;
 	RETURN(0);
 }
 EXPORT_SYMBOL(osc_punch_start);
@@ -931,6 +1057,26 @@ void osc_io_setattr_end(const struct lu_env *env,
 		osc_cache_truncate_end(env, oio->oi_trunc);
 		oio->oi_trunc = NULL;
 	}
+
+	/* partly punched folios are zeroed only once the server has punched,
+	 * and dropped if it failed, as it may have changed part of the range
+	 */
+	if (oio->oi_punched && cbargs->opc_rpc_sent) {
+		loff_t start = io->u.ci_setattr.sa_falloc_offset;
+		loff_t end = io->u.ci_setattr.sa_falloc_end - 1;
+		bool zero = true;
+
+		if (result == 0)
+			osc_page_gang_lookup(env, io, cl2osc(obj), start, end,
+					     osc_punch_cb, &zero);
+		else if (osc_cache_writeback_range(env, cl2osc(obj),
+						   start >> PAGE_SHIFT,
+						   end >> PAGE_SHIFT, 1, 0,
+						   IO_PRIO_NORMAL) >= 0)
+			osc_page_gang_lookup(env, io, cl2osc(obj), start, end,
+					     osc_discard_cb, cl2osc(obj));
+	}
+	oio->oi_punched = 0;
 
 	if (cl_io_is_fallocate(io)) {
 		if (result == 0) {
@@ -1612,12 +1758,19 @@ int osc_io_init(const struct lu_env *env,
 	struct osc_io *oio = osc_env_io(env);
 	struct osc_object *osc = cl2osc(obj);
 	struct obd_export *exp = osc_export(osc);
+	struct client_obd *cli = &exp->exp_obd->u.cli;
+	u32 wr_max;
 
 	CL_IO_SLICE_CLEAN(oio, oi_cl);
 	cl_io_slice_add(io, &oio->oi_cl, obj, &osc_io_ops);
 
 	if (!exp_connect_unaligned_dio(exp))
 		cl_io_top(io)->ci_allow_unaligned_dio = false;
+
+	wr_max = cl_io_top(io)->ci_wr_max;
+	if (wr_max == 0 || wr_max > cli->cl_max_pages_per_rpc_write)
+		wr_max = cli->cl_max_pages_per_rpc_write;
+	cl_io_top(io)->ci_wr_max = wr_max;
 
 	return 0;
 }

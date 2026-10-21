@@ -559,7 +559,10 @@ static inline int do_dom_read_folio(void *data, struct folio *folio)
 	int rc = 0;
 	size_t pgno = drfp->drfp_index - folio->index;
 
-	LASSERT(folio_nr_pages(folio) == 1);
+	if (folio_nr_pages(folio) != 1) {
+		folio_unlock(folio);
+		return -EAGAIN;
+	}
 	inode = folio2inode(folio);
 
 	/* note that caller caps lnb_len to at most one page */
@@ -700,6 +703,16 @@ void ll_dom_finish_open(struct inode *inode, struct ptlrpc_request *req)
 		if (drfp.drfp_lnb.lnb_len > PAGE_SIZE)
 			drfp.drfp_lnb.lnb_len = PAGE_SIZE;
 		drfp.drfp_index = index + start;
+
+		/* inline data fills base pages: drop an unread large folio */
+		folio = get_folio_lock(mapping, drfp.drfp_index, FGP_LOCK, 0);
+		if (!IS_ERR_OR_NULL(folio)) {
+			if (folio_nr_pages(folio) > 1 &&
+			    !folio_test_uptodate(folio))
+				cfs_folio_delete_from_cache(folio);
+			folio_unlock(folio);
+			folio_put(folio);
+		}
 
 		folio = ll_read_cache_folio(mapping, drfp.drfp_index,
 					    ll_dom_read_folio, &drfp);
@@ -7632,6 +7645,10 @@ int ll_layout_conf(struct inode *inode, const struct cl_object_conf *conf)
 		       DFID": layout version change: %u -> %u\n",
 		       PFID(&lli->lli_fid), ll_layout_version_get(lli),
 		       cl.cl_layout_gen);
+		if (cl.cl_has_parity)
+			set_bit(LLIF_LAYOUT_HAS_PARITY, &lli->lli_flags);
+		else
+			clear_bit(LLIF_LAYOUT_HAS_PARITY, &lli->lli_flags);
 		ll_layout_version_set(lli, cl.cl_layout_gen);
 	}
 

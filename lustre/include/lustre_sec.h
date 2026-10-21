@@ -31,7 +31,7 @@ struct obd_export;
 struct ptlrpc_request;
 struct ptlrpc_reply_state;
 struct ptlrpc_bulk_desc;
-struct brw_page;
+struct brw_ext;
 struct lu_env;
 /* Linux specific */
 struct key;
