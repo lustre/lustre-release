@@ -27,6 +27,9 @@ always_except LU-18751 410
 [[ -z $LNETCTL ]] && skip "Need lnetctl"
 
 restore_mounts=false
+# Lustre stays stopped. Do not mount it again after a subtest from
+# sanity-lnet.d.
+LTSH_RESTORE_MOUNT=false
 
 if is_mounted $MOUNT || is_mounted $MOUNT2; then
 	cleanupall || error "Failed cleanup prior to test execution"
@@ -459,6 +462,7 @@ if $FORCE_LARGE_NID; then
 	always_except LU-19314 228
 	always_except LU-5960 230
 	always_except LU-9680 231
+	always_except LU-19314 244
 	always_except LU-17457 255
 	always_except LU-19334 257
 	always_except LU-19363 270

@@ -2703,9 +2703,14 @@ __must_hold(&lp->lp_lock)
 {
 	bool rc;
 
+	/* lnet_peer_needs_push() checks LNET_PEER_FORCE_PUSH. It ignores the
+	 * flag for a non-MR peer and while a push is in flight. In both
+	 * cases the discovery thread marks the peer discovered, and the flag
+	 * stays set. A direct check of the flag here would queue the peer
+	 * again for each message. The discovery thread would never sleep.
+	 */
 	if (lp->lp_state & (LNET_PEER_DISCOVERING |
-			    LNET_PEER_FORCE_PING |
-			    LNET_PEER_FORCE_PUSH)) {
+			    LNET_PEER_FORCE_PING)) {
 		rc = false;
 	} else if (lp->lp_state & LNET_PEER_REDISCOVER) {
 		rc = false;

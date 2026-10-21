@@ -1,0 +1,102 @@
+# ---
+# summary: Forced push in flight must not make discovery spin
+# jira: LU-21013
+# description: >
+#   A peer gets FORCE_PUSH while its push is in flight.  Then the
+#   discovery thread must not spin.  The test drops each ACK from the
+#   peer, so that the push stays in flight.  It then sends an lst RPC
+#   to the peer and checks the CPU time of lnet_discovery.
+# keywords: [lnet, discovery, multi-rail]
+# duration: 15
+# start: stopped
+# modifies: [lnet, tunables]
+# observes: []
+# ...
+
+test_244() {
+	# A push that gets no ACK fails after transaction_timeout. The push
+	# must stay in flight until the last state check, which comes up to
+	# 21 s after the first push. A short timeout ends a spin early, so
+	# that cleanup does not wait long. Set it at load time. A later
+	# change applies only after the next check for expired responses,
+	# up to 75 s later.
+	local MODOPTS_LNET="$MODOPTS_LNET lnet_transaction_timeout=40"
+
+	setup_health_test false || return $?
+
+	local lnid=${LNIDS[0]}
+	local rnid=${RNIDS[0]}
+	local mr=$($LNETCTL peer show --nid $rnid |
+		   awk '/Multi-Rail/{print $NF}')
+
+	if [[ ${mr,,} != true ]]; then
+		cleanup_health_test
+		skip "Need MR peer"
+	fi
+
+	do_rpc_nodes $HOSTNAME,$RNODE load_module \
+		../lnet/selftest/lnet_selftest ||
+			error "Failed to load lnet-selftest module"
+
+	local pid=$(pgrep -x lnet_discovery)
+	local hz=$(getconf CLK_TCK)
+
+	[[ -n $pid ]] || error "No lnet_discovery thread"
+
+	# Drop each ACK from the peer, so that a push to it stays in flight.
+	# The second forced push sets FORCE_PUSH while PUSH_SENT is set.
+	add_drop_rule -s $rnid -d $lnid -m ACK -r 1
+	timeout 2 $LNETCTL discover --force $rnid
+	timeout 2 $LNETCTL discover --force $rnid
+
+	# A push from the peer starts discovery again. Discovery completes
+	# with PUSH_SENT and FORCE_PUSH set.
+	do_node $RNODE "timeout 5 $LNETCTL discover --force $lnid"
+
+	# The peer state must have FORCE_PUSH 0x4000, PUSH_SENT 0x400,
+	# NIDS_UPTODATE 0x100 and DISCOVERED 0x10. It must not have
+	# DISCOVERING 0x40.
+	local want=0x4510
+	local busy=0x40
+	local state i
+
+	for ((i = 0; i < 10; i++)); do
+		state=$($LNETCTL peer show -v 4 --nid $rnid |
+			awk '/peer state:/{print $NF}')
+		(( (state & want) == want && !(state & busy) )) && break
+		sleep 0.5
+	done
+
+	# A message to the peer must not make the discovery thread spin.
+	local t0=$(awk '{print $14 + $15}' /proc/$pid/stat)
+	local rc
+
+	export LST_SESSION=$$
+	$LST new_session --timeout 30 tst_244 ||
+		error "Failed to create lst session"
+	timeout -k 1 5 $LST add_group rnode $rnid
+	rc=$?
+	sleep 2
+
+	local ticks=$(( $(awk '{print $14 + $15}' /proc/$pid/stat) - t0 ))
+	# The first push must still be in flight, with the forced push
+	# pending. Else the window closed early and the spin did not start.
+	local inflight=0x4400
+	local state2=$($LNETCTL peer show -v 4 --nid $rnid |
+		       awk '/peer state:/{print $NF}')
+
+	del_drop_rule -a
+	$LST end_session
+	unset LST_SESSION
+	cleanup_health_test
+
+	printf "peer state %#x, lnet_discovery used %d ticks, %d ticks/s\n" \
+		$state $ticks $hz
+	(( (state & want) == want && !(state & busy) )) ||
+		error "Peer state $(printf %#x $state): want $want, not $busy"
+	(( (state2 & inflight) == inflight )) ||
+		error "State $(printf %#x $state2) after lst: want $inflight"
+	(( ticks < hz )) ||
+		error "lnet_discovery spun: $ticks ticks, limit $hz"
+	(( rc == 0 )) || error "lst add_group failed rc = $rc"
+}
