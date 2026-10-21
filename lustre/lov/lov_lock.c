@@ -173,6 +173,10 @@ static struct lov_lock *lov_lock_sub_init(const struct lu_env *env,
 		struct lov_layout_raid0 *r0 = lov_r0(lov, index);
 		struct lov_stripe_md_entry *lsme;
 
+		/* the other mirrors only get a best-effort setattr */
+		if (lov_io_other_mirror(lio, index))
+			continue;
+
 		lsme = lov->lo_lsm->lsm_entries[index];
 		/* A glimpse spans every component for the size. The
 		 * designated stripe only binds the components the I/O
@@ -210,6 +214,9 @@ static struct lov_lock *lov_lock_sub_init(const struct lu_env *env,
 	lov_foreach_io_layout(index, lov_env_io(env), &ext) {
 		struct lov_layout_raid0 *r0 = lov_r0(lov, index);
 		struct lov_stripe_md_entry *lsme;
+
+		if (lov_io_other_mirror(lio, index))
+			continue;
 
 		lsme = lov->lo_lsm->lsm_entries[index];
 		lov_foreach_io_stripe(io, lsme, i, r0->lo_nr) {

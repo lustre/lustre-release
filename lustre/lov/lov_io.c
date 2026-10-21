@@ -115,7 +115,7 @@ static int lov_io_sub_init(const struct lu_env *env, struct lov_io *lio,
 		     !lov_r0(lov, index)->lo_sub[stripe]))
 		RETURN(-EIO);
 
-	LASSERTF(ergo(lov_is_flr(lov),
+	LASSERTF(ergo(lov_is_flr(lov) && !lio->lis_all_mirrors,
 		      /* within data mirror */
 		      is_index_within_mirror(lov, index,
 					     lio->lis_mirror_index) ||
@@ -1512,6 +1512,9 @@ static int lov_io_slice_init(const struct lu_env *env, struct lov_io *lio,
 		} else {
 			lio->lis_pos = 0;
 			lio->lis_endpos = OBD_OBJECT_EOF;
+			/* stat merges the times of all mirrors (LU-21006) */
+			lio->lis_all_mirrors = lov_is_flr(obj) &&
+					       !io->ci_designated_mirror;
 		}
 		break;
 
@@ -1810,7 +1813,8 @@ static int lov_io_iter_init(const struct lu_env *env,
 			    const struct cl_io_slice *ios)
 {
 	struct lov_io *lio = cl2lov_io(env, ios);
-	struct lov_stripe_md *lsm = lio->lis_object->lo_lsm;
+	struct lov_object *lov = lio->lis_object;
+	struct lov_stripe_md *lsm = lov->lo_lsm;
 	bool is_trunc = cl_io_is_trunc(ios->cis_io);
 	struct lov_io_sub *sub;
 	struct lu_extent ext;
@@ -1835,6 +1839,7 @@ static int lov_io_iter_init(const struct lu_env *env,
 		struct lov_stripe_md_entry *lsme;
 		u64 start;
 		u64 end;
+		int sub_index;
 		int stripe;
 		bool tested_trunc_stripe = false;
 
@@ -1854,7 +1859,9 @@ static int lov_io_iter_init(const struct lu_env *env,
 		if (lsm_entry_is_foreign(lsm, index))
 			continue;
 
-		if (!le->lle_valid && !ios->cis_io->ci_designated_mirror) {
+		/* lov_io_layout_all_next() also takes stale entries */
+		if (!le->lle_valid && !ios->cis_io->ci_designated_mirror &&
+		    !lio->lis_all_mirrors) {
 			CERROR("I/O to invalid component: %d, mirror: %d\n",
 			       index, lio->lis_mirror_index);
 			RETURN(-EIO);
@@ -1947,12 +1954,20 @@ static int lov_io_iter_init(const struct lu_env *env,
 			    lio->lis_trunc_stripe_index[index] == stripe)
 				lio->lis_trunc_stripe_index[index] = -1;
 
-			sub = lov_sub_get(env, lio,
-					  lov_comp_index(index, stripe));
+			sub_index = lov_comp_index(index, stripe);
+			sub = lov_sub_get(env, lio, sub_index);
 			if (IS_ERR(sub))
-				return PTR_ERR(sub);
-
-			rc = lov_io_add_sub(env, lio, sub, start, end);
+				rc = PTR_ERR(sub);
+			else
+				rc = lov_io_add_sub(env, lio, sub, start, end);
+			/* the times of the other mirrors are best effort */
+			if (rc != 0 && lov_io_other_mirror(lio, index)) {
+				CDEBUG(D_INODE, DFID": skip sub %x: rc = %d\n",
+				       PFID(lu_object_fid(lov2lu(lov))),
+				       sub_index, rc);
+				rc = 0;
+				continue;
+			}
 			if (rc != 0)
 				break;
 		}
@@ -2511,6 +2526,8 @@ static int lov_io_ec_rd_iter_init(const struct lu_env *env,
  * Still block for truncate/fallocate, times earlier than ctime or than old
  * inode/cached OST times (else a skipped OST keeps a newer value that max()
  * never drops), and OP_XVALID_FLAGS (MDS never pushes flags to OSTs).
+ * The other mirrors of an FLR file never block (lov_io_setattr_iter_init()),
+ * so an earlier time can be lost on a mirror whose OST is down.
  */
 static bool lov_io_setattr_ndelay(const struct cl_io *io)
 {
@@ -2548,6 +2565,13 @@ static int lov_io_setattr_iter_init(const struct lu_env *env,
 		list_for_each_entry(sub, &lio->lis_active, sub_linkage)
 			sub->sub_io.ci_ndelay = 1;
 
+	/* the other mirrors get the times only if their OSTs are up, so an
+	 * earlier time can be lost on an OST that is down until the next one
+	 */
+	list_for_each_entry(sub, &lio->lis_active, sub_linkage)
+		if (lov_sub_other_mirror(lio, sub))
+			sub->sub_io.ci_ndelay = 1;
+
 	RETURN(0);
 }
 
@@ -2561,6 +2585,16 @@ static int lov_io_call(const struct lu_env *env, struct lov_io *lio,
 	ENTRY;
 	list_for_each_entry(sub, &lio->lis_active, sub_linkage) {
 		rc = iofunc(sub->sub_env, &sub->sub_io);
+		/* the times of the other mirrors are best effort */
+		if ((rc || sub->sub_io.ci_result) &&
+		    lov_sub_other_mirror(lio, sub)) {
+			CDEBUG(D_INODE, DFID": skip sub %x: rc = %d/%d\n",
+			       PFID(lu_object_fid(&parent->ci_obj->co_lu)),
+			       sub->sub_subio_index, rc, sub->sub_io.ci_result);
+			sub->sub_io.ci_result = 0;
+			rc = 0;
+			continue;
+		}
 		if (rc) {
 			/**
 			 * fsync race with truncate, we'd continue to other

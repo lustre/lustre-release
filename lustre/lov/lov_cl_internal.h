@@ -625,6 +625,8 @@ struct lov_io {
 
 	/* Pointer to obj slice. Duplicate of lov_io::lis_cl::cis_object. */
 	struct lov_object *lis_object;
+	/* FLR: setattr of times/flags, sent to every mirror */
+	bool			lis_all_mirrors;
 	/*
 	 * Original end-of-io position for this IO, set by the upper layer as
 	 * cl_io::u::ci_rw::pos + cl_io::u::ci_rw::count. lov remembers this,
@@ -810,8 +812,68 @@ static inline struct lu_extent *lov_io_extent(struct lov_io *io, int i)
 	     ind = lov_io_layout_at_mirror(lio,				\
 			lov_io_extent(lio, ind)->e_end, mir_idx))
 
+/**
+ * lov_io_layout_all_next() - Next entry of any mirror within @ext
+ * @lio: lov_io with lis_all_mirrors set
+ * @ext: extent the entry must overlap
+ * @index: previous entry index, or -1 to start
+ *
+ * A stale entry is included if its pattern and magic are supported: "lfs
+ * mirror resync" sets the times of the file before it clears the stale flag
+ * of the mirror it has just written, and a later resync rewrites it anyway.
+ *
+ * Return: entry index, or -1 if there is none after @index
+ */
+static inline int lov_io_layout_all_next(struct lov_io *lio,
+					 struct lu_extent *ext,
+					 int index)
+{
+	struct lov_object *lov = lio->lis_object;
+
+	while (++index < lov->u.composite.lo_entry_count) {
+		struct lov_layout_entry *lle = lov_entry(lov, index);
+
+		if (lov_pattern_supported(lle->lle_lsme->lsme_pattern) &&
+		    lov_supported_comp_magic(lle->lle_lsme->lsme_magic) &&
+		    !lsme_is_foreign(lle->lle_lsme) &&
+		    lu_extent_is_overlapped(lle->lle_extent, ext))
+			return index;
+	}
+
+	return -1;
+}
+
+/* FLR: component @index is outside the mirror picked for lis_all_mirrors IO */
+static inline bool lov_io_other_mirror(struct lov_io *lio, int index)
+{
+	struct lov_mirror_entry *lre;
+
+	if (!lio->lis_all_mirrors)
+		return false;
+
+	lre = lov_mirror_entry(lio->lis_object, lio->lis_mirror_index);
+	return index < lre->lre_start || index > lre->lre_end;
+}
+
+/* FLR: @sub is outside the mirror picked for lis_all_mirrors IO */
+static inline bool lov_sub_other_mirror(struct lov_io *lio,
+					const struct lov_io_sub *sub)
+{
+	return lov_io_other_mirror(lio, lov_comp_entry(sub->sub_subio_index));
+}
+
 #define lov_foreach_io_layout(ind, lio, ext)				\
-	lov_foreach_io_layout_mirror(ind, lio, ext, (lio)->lis_mirror_index)
+	for (ind = (lio)->lis_all_mirrors ?				\
+		   lov_io_layout_all_next(lio, ext, -1) :		\
+		   lov_io_layout_at_mirror(lio, (ext)->e_start,		\
+					   (lio)->lis_mirror_index);	\
+	     ind >= 0 &&						\
+	     lu_extent_is_overlapped(lov_io_extent(lio, ind), ext);	\
+	     ind = (lio)->lis_all_mirrors ?				\
+		   lov_io_layout_all_next(lio, ext, ind) :		\
+		   lov_io_layout_at_mirror(lio,				\
+				lov_io_extent(lio, ind)->e_end,		\
+				(lio)->lis_mirror_index))
 
 /*
  * Type conversions.

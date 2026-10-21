@@ -4118,6 +4118,115 @@ test_61d() {
 }
 run_test 61d "DoM mirror split and migrate off DoM preserve timestamps"
 
+test_61e() { # LU-21006
+	(( OSTCOUNT >= 2 )) || skip_env "needs >= 2 OSTs"
+
+	local file=$DIR/$tdir/$tfile
+	local pfl="-E1M -c1 -i0 -Eeof -c1 -i1 -N -E1M -c1 -i1 -Eeof -c1 -i0"
+	local -a layouts=("-c1 -i0 -N -c1 -i1" "$pfl")
+	local mtime=1000000000
+
+	mkdir -p $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+	# each mirror must hold the new mtime, so split off either one
+	local i
+	for ((i = 0; i < ${#layouts[@]}; i++)); do
+		local id
+		for id in 1 2; do
+			local f=$file-$i-$id
+			local t
+			$LFS mirror create -N ${layouts[i]} $f ||
+				error "create mirrored $f failed"
+			dd if=/dev/zero of=$f bs=1M count=2 conv=notrunc ||
+				error "write $f failed"
+			$LFS mirror resync $f || error "resync $f failed"
+
+			touch -m -d @$mtime $f || error "touch $f failed"
+			cancel_lru_locks osc
+			t=$(stat -c %Y $f) || error "stat $f failed"
+			(( t == mtime )) || error "$f: mtime $t != $mtime"
+
+			$LFS mirror split -d --mirror-id=$id $f ||
+				error "split mirror $id off $f failed"
+			cancel_lru_locks osc
+			t=$(stat -c %Y $f) || error "stat $f failed"
+			(( t == mtime )) || error "$f: split mtime $t != $mtime"
+		done
+	done
+}
+run_test 61e "setattr of times reaches all mirrors"
+
+test_61f() { # LU-21006
+	(( OSTCOUNT >= 2 )) || skip_env "needs >= 2 OSTs"
+	remote_ost_nodsh && skip "remote OST with nodsh"
+
+	local file=$DIR/$tdir/$tfile
+	local start_time
+
+	mkdir -p $DIR/$tdir
+	$LFS mirror create -N -c1 -i0 --flags=prefer -N -c1 -i1 $file ||
+		error "create mirrored $file failed"
+	dd if=/dev/zero of=$file bs=1M count=1 conv=notrunc ||
+		error "write $file failed"
+	$LFS mirror resync $file || error "resync $file failed"
+
+	# an OST of the other mirror is down, mirror 1 is used for I/O, and
+	# no cached lock of the resync covers the other mirror
+	cancel_lru_locks osc
+	stop ost2 || error "stop ost2 failed"
+	stack_trap "facet_up ost2 || start ost2 $(ostdevname 2) $OST_MOUNT_OPTS"
+	wait_osc_import_state client ost2 "\(DISCONN\|IDLE\)"
+
+	# a mtime in the past takes a write lock, but not on the other mirror
+	start_time=$SECONDS
+	touch -m -d @1000000000 $file || error "touch $file failed"
+	(( SECONDS - start_time < 10 )) ||
+		error "touch took $((SECONDS - start_time))s"
+	start ost2 $(ostdevname 2) $OST_MOUNT_OPTS || error "start ost2 failed"
+	wait_recovery_complete ost2
+
+	# the OSC of the other mirror's OST is deactivated on the client
+	local osc="osc.$FSNAME-OST0001-osc-[^M]*"
+
+	$LCTL set_param $osc.active=0 || error "deactivate $osc failed"
+	stack_trap "$LCTL set_param $osc.active=1"
+	touch -m -d @1000000000 $file || error "touch $file inactive failed"
+	chmod 600 $file || error "chmod $file inactive failed"
+}
+run_test 61f "setattr of times skips a mirror with an OST down"
+
+test_61g() { # LU-21006
+	(( OSTCOUNT >= 2 )) || skip_env "needs >= 2 OSTs"
+
+	local file=$DIR/$tdir/$tfile
+	local mtime
+	local t
+
+	mkdir -p $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+	$LFS mirror create -N -c1 -i0 --flags=prefer -N -c1 -i1 $file ||
+		error "create mirrored $file failed"
+	dd if=/dev/urandom of=$file bs=1M count=8 || error "write $file failed"
+	$LFS mirror resync $file || error "resync $file failed"
+
+	# the write makes mirror 2 stale, and the resync sets the mtime of the
+	# write again before mirror 2 is in sync
+	sleep 2
+	dd if=/dev/urandom of=$file bs=4k count=1 seek=10 conv=notrunc ||
+		error "rewrite $file failed"
+	cancel_lru_locks osc
+	mtime=$(stat -c %Y $file) || error "stat $file failed"
+	sleep 2
+	$LFS mirror resync $file || error "second resync $file failed"
+
+	$LFS mirror split -d --mirror-id=1 $file ||
+		error "split mirror 1 off $file failed"
+	cancel_lru_locks osc
+	t=$(stat -c %Y $file) || error "stat $file failed"
+	(( t == mtime )) || error "$file: split mtime $t != $mtime"
+}
+run_test 61g "mirror resync keeps the mtime of the write on every mirror"
+
 test_62() {
 	local file=$DIR/$tdir/$tfile
 
