@@ -1345,18 +1345,16 @@ int llapi_layout_mirror_inherit(struct llapi_layout *f_layout,
 int llapi_mirror_find_stale(struct llapi_layout *layout,
 			    struct llapi_resync_comp *comp, size_t comp_size,
 			    __u16 *mirror_ids, int ids_nr);
-int llapi_ec_find_stale(struct llapi_layout *layout,
-			struct llapi_resync_comp *comp, size_t comp_size,
-			__u16 *mirror_ids, int ids_nr);
+int llapi_mirror_find_stale_flags(struct llapi_layout *layout,
+				  struct llapi_resync_comp *comp,
+				  size_t comp_size, __u16 *mirror_ids,
+				  int ids_nr,
+				  uint32_t flags);
 int llapi_mirror_resync_many_params(int fd, struct llapi_layout *layout,
 				    struct llapi_resync_comp *comp_array,
 				    int comp_size, uint64_t start, uint64_t end,
 				    unsigned long stats_interval_sec,
 				    uint64_t bandwidth_bytes_sec);
-int llapi_ec_resync_many_params(int fd, struct llapi_layout *layout,
-				struct llapi_resync_comp *comp_array,
-				int comp_size, unsigned long stats_interval_sec,
-				uint64_t bandwidth_bytes_sec);
 int llapi_ec_verify_comps(int fd, struct llapi_layout *layout,
 			  __u32 *ecs, int ec_count);
 int llapi_mirror_resync_many(int fd, struct llapi_layout *layout,
