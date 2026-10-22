@@ -2627,6 +2627,27 @@ restart:
 			io->ci_bytes = 0;
 			io->ci_ndelay_tried = 0;
 			rc = 0;
+		} else if (rc == -EAGAIN && iot == CIT_READ && io->ci_ndelay &&
+			   !io->ci_iocb_nowait && !io->ci_tried_all_mirrors) {
+			/* A no-delay DIO read of an FLR file failed late the
+			 * same way, typically because its OST died with the
+			 * BRW in flight.  cl_io_loop() would have moved to the
+			 * next mirror had the error come before cl_io_end();
+			 * restart so lov_io_mirror_init() does it now, rather
+			 * than return -EAGAIN to the application.
+			 */
+			CDEBUG(D_VFSTRACE,
+			       "DIO read failed rc=%d, trying the next mirror\n",
+			       rc);
+			io->ci_need_restart = 1;
+			/* the wait recycled the anchor, but not its error */
+			anchor->csi_sync_rc = 0;
+			rc2 = 0;
+			iov_iter_revert(args->u.normal.via_iter, io->ci_bytes);
+			iov_iter_reexpand(args->u.normal.via_iter, bytes);
+			args->u.normal.via_iocb->ki_pos -= io->ci_bytes;
+			io->ci_bytes = 0;
+			rc = 0;
 		}
 	}
 

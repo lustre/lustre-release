@@ -2042,6 +2042,36 @@ test_34b() {
 }
 run_test 34b "read mirrored file with multiple components"
 
+test_34c() {
+	(( OSTCOUNT >= 2 )) || skip "need >= 2 OSTs"
+
+	local tf=$DIR/$tfile
+
+	stack_trap "rm -f $tf"
+	$LFS setstripe -N -Eeof -o0 -N -Eeof -o1 $tf ||
+		error "setstripe $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "write $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	local sum=$(md5sum < $tf)
+
+	# Fail the first no-delay read RPC, as when its OST dies with the
+	# RPC in flight: the -EAGAIN reaches an O_DIRECT read only after
+	# cl_io_end(), and was returned to the application instead of
+	# the read moving to the other mirror.
+	cancel_lru_locks osc
+	#define OBD_FAIL_OSC_NDELAY_READ_FAIL	0x422
+	$LCTL set_param fail_loc=0x80000422
+	stack_trap "$LCTL set_param fail_loc=0"
+
+	local got=$(dd if=$tf bs=1M iflag=direct status=none | md5sum)
+	local cfs_failed=0x40000000
+	local fl=$($LCTL get_param -n fail_loc)
+
+	(( (fl & cfs_failed) != 0 )) || error "fail_loc 0x422 was not hit"
+	[[ "$got" == "$sum" ]] || error "DIO read '$got' != '$sum'"
+}
+run_test 34c "O_DIRECT read moves to another mirror on a late error"
+
 test_35() {
 	local tf=$DIR/$tfile
 

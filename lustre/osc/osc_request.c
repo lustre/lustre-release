@@ -2805,6 +2805,11 @@ static int brw_interpret(const struct lu_env *env,
 	ext = list_first_entry(&aa->aa_exts, struct osc_extent, oe_link);
 
 	rc = osc_brw_fini_request(req, rc);
+	/* fail a no-delay read as when its OST dies with it in flight */
+	if (rc == 0 && req->rq_no_delay &&
+	    lustre_msg_get_opc(req->rq_reqmsg) == OST_READ &&
+	    CFS_FAIL_CHECK(OBD_FAIL_OSC_NDELAY_READ_FAIL))
+		rc = -ETIMEDOUT;
 	CDEBUG(D_INODE, "request %p aa %p rc %d\n", req, aa, rc);
 
 	/* Publish the slow mark before any page completes, so the reader's
