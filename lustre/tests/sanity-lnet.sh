@@ -229,12 +229,82 @@ create_base_yaml_file() {
 	append_global_yaml
 }
 
+# Print the primary NIDs in a yaml file that belong to foreign nodes. A
+# foreign node is on a local subnet, but it is not in this test session.
+# Such a node can connect at any time, for example from a test session
+# on a shared subnet. LNet then adds a peer for that node.
+foreign_peer_nids() {
+	local yfile="$1"
+	local session nid addr node
+
+	for nid in $(awk '/primary nid:/{print $NF}' $yfile | sort -u); do
+		addr=${nid%@*}
+		ip_is_v4 "$addr" || ip_is_v6 "$addr" || continue
+		# Keep a local address, and an address behind a gateway
+		ip route get "$addr" 2>/dev/null | head -n 1 |
+			grep -qvE '^local | via ' || continue
+		if [[ -z $session ]]; then
+			session=" $(for node in $(nodes_list) ${ROUTERS[@]} \
+				    ${RPEERS[@]}; do
+					getent ahosts $node | awk '{print $1}'
+				    done | sort -u | xargs echo) "
+		fi
+		[[ $session == *" $addr "* ]] || echo "$nid"
+	done
+}
+
+# Delete the peers of foreign nodes from a yaml file
+remove_foreign_peers() {
+	local yfile="$1"
+	local foreign=$(foreign_peer_nids "$yfile" | xargs echo)
+
+	[[ -n $foreign ]] || return 0
+
+	echo "Ignore peers of foreign nodes in $yfile: $foreign"
+	awk -v foreign=" $foreign " '
+		function flush() {
+			if (entry != "" && !drop) {
+				if (hdr != "")
+					print hdr
+				hdr = ""
+				printf "%s", entry
+			}
+			entry = ""
+			drop = 0
+		}
+		/^[^[:space:]-]/ {
+			if (in_peer)
+				flush()
+			hdr = ""
+			in_peer = ($1 == "peer:")
+			if (in_peer) {
+				hdr = $0
+				next
+			}
+		}
+		in_peer && /^[[:space:]]*-[[:space:]]+primary nid:/ {
+			flush()
+			drop = index(foreign, " " $NF " ") > 0
+		}
+		in_peer {
+			entry = entry $0 "\n"
+			next
+		}
+		{ print }
+		END {
+			if (in_peer)
+				flush()
+		}' $yfile > $yfile.tmp && mv $yfile.tmp $yfile
+}
+
 compare_yaml_files() {
 	local expected="$TMP/sanity-lnet-$testnum-expected.yaml"
 	local actual="$TMP/sanity-lnet-$testnum-actual.yaml"
 	local rc=0
 	! [[ -e $expected ]] && echo "$expected not found" && return 1
 	! [[ -e $actual ]] && echo "$actual not found" && return 1
+	remove_foreign_peers $expected
+	remove_foreign_peers $actual
 	if [ verify_yaml_available ]; then
 		verify_compare_yaml $actual $expected || rc=$?
 	else
