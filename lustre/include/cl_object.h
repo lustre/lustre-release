@@ -910,6 +910,15 @@ struct cl_page_operations {
 	void (*cpo_page_touch)(const struct lu_env *env,
 			       const struct cl_page_slice *slice, size_t to);
 	/**
+	 * The page stays cached, but was not filled by a transfer (EC
+	 * recovery rebuilt it from parity), so no transfer completion will
+	 * make it reclaimable.  Called with the page locked.  Optional.
+	 *
+	 * \see cl_page_lru_add(), osc_page_lru_add()
+	 */
+	void (*cpo_lru_add)(const struct lu_env *env,
+			    const struct cl_page_slice *slice);
+	/**
 	 * Page destruction.
 	 */
 
@@ -2448,6 +2457,7 @@ void cl_page_clip(const struct lu_env *env, struct cl_page *pg, int from,
 void cl_page_discard(const struct lu_env *env, struct cl_io *io,
 		     struct cl_page *pg);
 void cl_page_delete(const struct lu_env *env, struct cl_page *pg);
+void cl_page_lru_add(const struct lu_env *env, const struct cl_page *pg);
 void cl_page_touch(const struct lu_env *env, const struct cl_page *pg,
 		   size_t to);
 void cl_lock_print(const struct lu_env *env, void *cookie,

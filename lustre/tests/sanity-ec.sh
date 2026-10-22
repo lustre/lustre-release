@@ -9287,6 +9287,106 @@ test_51a() {
 }
 run_test 51a "test EC recovery with EOF inside RAID / stripe sets"
 
+test_51b() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local out=$TMP/$tfile.tail
+
+	stack_trap "rm -f $tf $out"
+	# [8M, 9M) is on stripe 0 alone, so with its OST deactivated the
+	# file's KMS ends short of 9M, at most at 8M
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=9 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	local want=$(dd if=$tf bs=1M skip=8 status=none | md5sum)
+
+	ec_data_stripe_osts $tf 0
+	local osc=$(ostname_from_index ${EC_STRIPE_OSTS[0]})
+	osc=$osc-osc-$($LFS getname -i $MOUNT)
+
+	cancel_lru_locks osc
+	$LCTL --device $osc deactivate || error "deactivate $osc failed"
+	stack_trap "$LCTL --device $osc activate || true"
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+
+	# Pause the EC read of [8M, 9M) after it has the file size from
+	# the MDT (0x1441), or after it raised i_size for its copy-out
+	# (0x1442), while a read inside the KMS writes that KMS to i_size.
+	# The EC read used to stop at the KMS and return no data (LU-12669).
+	local fl
+
+	for fl in 0x1441 0x1442; do
+		cancel_lru_locks osc
+		#define OBD_FAIL_LLITE_EC_RD_SIZE_PAUSE	0x1441
+		#define OBD_FAIL_LLITE_EC_RD_COPY_PAUSE	0x1442
+		$LCTL set_param fail_loc=$((0x80000000 | fl)) fail_val=3
+		dd if=$tf of=$out bs=1M skip=8 count=1 iflag=direct \
+			status=none &
+		local pid=$!
+
+		sleep 1
+		dd if=$tf of=/dev/null bs=4k skip=$((5 * 256)) count=1 \
+			iflag=direct status=none || error "read at 5M failed"
+		wait $pid || error "fail_loc $fl: EC read of [8M, 9M) failed"
+		$LCTL set_param fail_loc=0 fail_val=0
+
+		local got=$(md5sum < $out)
+		local bytes=$(stat -c %s $out)
+
+		[[ "$got" == "$want" ]] ||
+			error "fail_loc $fl: read $bytes bytes, $got != $want"
+	done
+}
+run_test 51b "EC read at end of file not cut short by a concurrent read"
+
+test_51c() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local cache_mb=64
+
+	stack_trap "rm -f $tf"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	# the lost stripe is a quarter of the file: twice the page cache
+	dd if=/dev/urandom of=$tf bs=1M count=$((cache_mb * 8)) ||
+		error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	local sum=$(md5sum < $tf)
+
+	ec_classify_osts $tf
+	local ost=${data_osts[0]}
+	[[ " ${safe_osts[*]} " == *" $ost "* ]] ||
+		skip_env "stripe 0 OST$ost also holds parity"
+	local osc=$(ostname_from_index $ost)-osc-$($LFS getname -i $MOUNT)
+
+	local max_cached_mb=$($LCTL get_param llite.*.max_cached_mb |
+			      awk '/^max_cached_mb/ { print $2 }')
+	stack_trap "$LCTL set_param -n llite.*.max_cached_mb=$max_cached_mb"
+	$LCTL set_param -n llite.*.max_cached_mb=$cache_mb
+
+	# deactivate, so the lost stripe's pages are rebuilt without any
+	# read RPC (a failed RPC would put them in the LRU list)
+	cancel_lru_locks osc
+	$LCTL --device $osc deactivate || error "deactivate $osc failed"
+	stack_trap "$LCTL --device $osc activate || true"
+
+	# Rebuilt pages used to stay busy until their lock was cancelled,
+	# so this read waited for page cache space forever (LU-12669).
+	local sum1=$(timeout -s KILL 300 dd if=$tf bs=4M iflag=direct \
+		     status=none | md5sum)
+	[[ "$sum1" == "$sum" ]] || error "degraded read '$sum1' != '$sum'"
+
+	local busy=$($LCTL get_param -n osc.$osc.osc_cached_mb |
+		     awk '/^busy_cnt:/ { print $2 }')
+	(( busy == 0 )) || error "$busy rebuilt pages still busy on $osc"
+}
+run_test 51c "rebuilt EC pages do not pin the page cache"
+
 test_52b() {
 	(( OSTCOUNT >= 8 )) || skip_env "needs >= 8 OSTs"
 	enable_ec

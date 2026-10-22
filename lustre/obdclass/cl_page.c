@@ -1065,6 +1065,31 @@ void cl_page_touch(const struct lu_env *env,
 }
 EXPORT_SYMBOL(cl_page_touch);
 
+/**
+ * cl_page_lru_add() - Let a page that no transfer filled be reclaimed
+ * @env: execution environment
+ * @cl_page: locked cached page, rebuilt by EC recovery
+ *
+ * A cached page counts against the client's page cache until a transfer
+ * completes on it.  Pages that EC recovery rebuilds from parity have no
+ * transfer, so without this they stay busy until their lock is cancelled.
+ */
+void cl_page_lru_add(const struct lu_env *env, const struct cl_page *cl_page)
+{
+	const struct cl_page_slice *slice;
+	int i;
+
+	ENTRY;
+
+	cl_page_slice_for_each(cl_page, slice, i) {
+		if (slice->cpl_ops->cpo_lru_add != NULL)
+			(*slice->cpl_ops->cpo_lru_add)(env, slice);
+	}
+
+	EXIT;
+}
+EXPORT_SYMBOL(cl_page_lru_add);
+
 static enum cl_page_state cl_req_type_state(enum cl_req_type crt)
 {
 	ENTRY;

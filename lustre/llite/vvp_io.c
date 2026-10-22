@@ -1432,7 +1432,7 @@ static void vvp_io_write_end(const struct lu_env *env,
 		ll_merge_attr_try(env, inode);
 }
 
-static int vvp_update_inode_size(struct inode *inode)
+static int vvp_update_inode_size(struct inode *inode, loff_t *mdt_size)
 {
 	struct ll_sb_info *sbi = ll_i2sbi(inode);
 	struct ptlrpc_request *req = NULL;
@@ -1454,6 +1454,8 @@ static int vvp_update_inode_size(struct inode *inode)
 		RETURN(rc);
 
 	body = req_capsule_server_get(&req->rq_pill, &RMF_MDT_BODY);
+	if (body && (body->mbo_valid & OBD_MD_FLSIZE))
+		*mdt_size = body->mbo_size;
 	if (body && (body->mbo_valid & OBD_MD_FLSIZE) &&
 	    body->mbo_size > i_size_read(inode)) {
 		ll_inode_size_lock(inode);
@@ -1495,6 +1497,43 @@ static int vvp_io_ec_rd_start(const struct lu_env *env,
 	RETURN(rc);
 }
 
+/* end of the user's read, or of the file as this EC read found it */
+static loff_t vvp_io_ec_rd_end_pos(const struct cl_io *io)
+{
+	return min_t(loff_t, io->u.ci_ec.ec_outer.crw_pos +
+			     io->u.ci_ec.ec_outer.crw_bytes,
+		     io->u.ci_ec.ec_inode_size);
+}
+
+/**
+ * vvp_io_ec_rd_short() - restart an EC read that i_size cut short
+ * @io: the CIT_EC_RD IO, after its copy-out
+ * @vio: VVP slice of @io
+ * @inode: the file
+ *
+ * While the stripe at end of file is unavailable, the file's KMS is short,
+ * and vvp_prep_size() of any concurrent read writes it to i_size.  If that
+ * happened before or during the copy-out, the read stopped before the size
+ * this IO got from the MDT.  Restart for the rest rather than return a short
+ * read, which the caller would take for end of file.
+ */
+static void vvp_io_ec_rd_short(struct cl_io *io, struct vvp_io *vio,
+			       struct inode *inode)
+{
+	loff_t end = vvp_io_ec_rd_end_pos(io);
+
+	if (vio->vui_iocb->ki_pos >= end || i_size_read(inode) >= end)
+		return;
+
+	CDEBUG(D_VFSTRACE,
+	       DFID": i_size %lld cut EC read short at %lld of %lld, restart\n",
+	       PFID(ll_inode2fid(inode)), i_size_read(inode),
+	       vio->vui_iocb->ki_pos, end);
+	io->ci_need_restart = 1;
+	io->ci_switch_ec_io = 1;
+	io->ci_continue = 0;
+}
+
 static void vvp_io_ec_rd_end(const struct lu_env *env,
 			    const struct cl_io_slice *ios)
 {
@@ -1526,12 +1565,16 @@ static void vvp_io_ec_rd_end(const struct lu_env *env,
 	cl_page_list_for_each(cl_page, &io->u.ci_ec.ec_page_list)
 		cl_page_disown(env, io, cl_page);
 
-	if (vio->vui_iocb->ki_pos >= i_size_read(inode) &&
-	    io->u.ci_ec.ec_inode_size > i_size_read(inode)) {
+	/* raise i_size to cover the read; vvp_io_ec_rd_short() checks that
+	 * no concurrent read cut it back to the KMS before the copy
+	 */
+	if (vvp_io_ec_rd_end_pos(io) > i_size_read(inode)) {
 		ll_inode_size_lock(inode);
-		i_size_write(inode, io->u.ci_ec.ec_inode_size);
+		if (io->u.ci_ec.ec_inode_size > i_size_read(inode))
+			i_size_write(inode, io->u.ci_ec.ec_inode_size);
 		ll_inode_size_unlock(inode);
 	}
+	CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_EC_RD_COPY_PAUSE, cfs_fail_val);
 
 	/* If ki_pos is at or beyond EOF, skip the page cache read.
 	 * In some kernels generic_file_read_iter() still tries to read
@@ -1540,8 +1583,10 @@ static void vvp_io_ec_rd_end(const struct lu_env *env,
 	 * lcc_end_index (no DLM lock coverage), and that -EIO is
 	 * propagated to userspace instead of the expected 0 (EOF).
 	 */
-	if (vio->vui_iocb->ki_pos >= i_size_read(inode))
+	if (vio->vui_iocb->ki_pos >= i_size_read(inode)) {
+		vvp_io_ec_rd_short(io, vio, inode);
 		goto out;
+	}
 
 	iter = *vio->vui_iter;
 	/* The user's iocb may have IOCB_DIRECT set (this is the EC
@@ -1560,6 +1605,7 @@ static void vvp_io_ec_rd_end(const struct lu_env *env,
 	if (result >= 0) {
 		CDEBUG(D_VFSTRACE, "ec read result %zd\n", result);
 		io->ci_bytes += result;
+		vvp_io_ec_rd_short(io, vio, inode);
 	} else if (result == -EAGAIN && io->ci_ndelay && !io->ci_iocb_nowait) {
 		/* an NDELAY read RPC failed, retry it as cl_io_loop() does */
 		if (io->ci_tried_all_mirrors) {
@@ -1609,6 +1655,13 @@ out:
 		/* pairs with wait_var_event() in vvp_io_ec_rd_iter_fini() */
 		smp_mb();
 		wake_up_var(cl_page);
+		/* No transfer filled this page, so none will make it
+		 * reclaimable.  Left busy, rebuilt pages fill the client's
+		 * page cache until a read waits for space forever.  A page
+		 * already deleted has given back its LRU slot.
+		 */
+		if (cl_page->cp_state != CPS_FREEING)
+			cl_page_lru_add(env, cl_page);
 		if (owned)
 			cl_page_disown(env, io, cl_page);
 		else
@@ -1975,6 +2028,7 @@ static int vvp_io_ec_rd_iter_init(const struct lu_env *env,
 	struct cl_io *io = ios->cis_io;
 	struct cl_object *obj = io->ci_obj;
 	struct inode *inode = vvp_object_inode(obj);
+	loff_t size = 0;
 	int rc = 0;
 
 	ENTRY;
@@ -1988,12 +2042,20 @@ static int vvp_io_ec_rd_iter_init(const struct lu_env *env,
 	 */
 	if (io->u.ci_ec.ec_inner.crw_pos + io->u.ci_ec.ec_inner.crw_bytes >=
 	    i_size_read(inode)) {
-		rc = vvp_update_inode_size(inode);
+		rc = vvp_update_inode_size(inode, &size);
 		if (rc < 0)
 			RETURN(rc);
 	}
-	if (io->u.ci_ec.ec_inode_size < i_size_read(inode))
-		io->u.ci_ec.ec_inode_size = i_size_read(inode);
+	/* Use the MDT's size if it is larger than i_size: while the stripe
+	 * at end of file is unavailable its KMS is unknown, so the file's
+	 * KMS is short, and vvp_prep_size() of any concurrent read may
+	 * write it to i_size meanwhile.  This read would then stop at that
+	 * KMS and return no data (LU-12669).
+	 */
+	CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_EC_RD_SIZE_PAUSE, cfs_fail_val);
+	size = max_t(loff_t, size, i_size_read(inode));
+	if (io->u.ci_ec.ec_inode_size < size)
+		io->u.ci_ec.ec_inode_size = size;
 
 	RETURN(rc);
 }

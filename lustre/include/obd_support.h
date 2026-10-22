@@ -676,6 +676,8 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_LLITE_DIO_DRAIN_RETRY		    0x1439
 #define OBD_FAIL_LLITE_DIO_FALLBACK		    0x143a
 #define OBD_FAIL_LLITE_DIO_COPY_SHORT		    0x143b
+#define OBD_FAIL_LLITE_EC_RD_SIZE_PAUSE		    0x1441
+#define OBD_FAIL_LLITE_EC_RD_COPY_PAUSE		    0x1442
 
 #define OBD_FAIL_FID_INDIR			0x1501
 #define OBD_FAIL_FID_INLMA			0x1502

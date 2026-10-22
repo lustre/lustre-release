@@ -25,6 +25,7 @@ static void osc_lru_del(struct osc_page *opg);
 static void osc_lru_use(struct osc_page *opg);
 static int osc_lru_alloc(const struct lu_env *env, struct client_obd *cli,
 			 struct osc_page *opg);
+static void osc_lru_add(struct client_obd *cli, struct osc_page *opg);
 
 /** \addtogroup osc
  *  @{
@@ -190,6 +191,20 @@ static void osc_page_touch(const struct lu_env *env,
 	osc_page_touch_at(env, obj, osc_index(opg), to);
 }
 
+static void osc_page_lru_add(const struct lu_env *env,
+			     const struct cl_page_slice *slice)
+{
+	struct osc_page *opg = cl2osc_page(slice);
+
+	/* A transfer queued on the page since it was rebuilt puts it in the
+	 * LRU list when it completes; new ones wait for the page lock.
+	 */
+	if (opg->ops_transfer_pinned)
+		return;
+
+	osc_lru_add(osc_cli(osc_page_object(opg)), opg);
+}
+
 static const struct cl_page_operations osc_transient_page_ops = {
 	.cpo_print         = osc_page_print,
 	.cpo_clip           = osc_page_clip,
@@ -200,6 +215,7 @@ static const struct cl_page_operations osc_page_ops = {
 	.cpo_delete        = osc_page_delete,
 	.cpo_clip           = osc_page_clip,
 	.cpo_page_touch	   = osc_page_touch,
+	.cpo_lru_add	   = osc_page_lru_add,
 };
 
 int osc_dio_pages_init(const struct lu_env *env, struct cl_object *obj,
@@ -504,6 +520,36 @@ void osc_lru_add_batch(struct client_obd *cli, struct list_head *plist)
 		}
 
 	}
+}
+
+/**
+ * osc_lru_add() - Put a busy page that no transfer filled in the LRU list
+ * @cli: client of the page's OSC
+ * @opg: the page
+ *
+ * As osc_lru_add_batch() does when a transfer completes: until then the page
+ * holds an LRU slot as busy, which neither the LRU shrinker nor
+ * osc_lru_reclaim() can free.
+ */
+static void osc_lru_add(struct client_obd *cli, struct osc_page *opg)
+{
+	if (!opg->ops_in_lru)
+		return;
+
+	spin_lock(&cli->cl_lru_list_lock);
+	if (!list_empty(&opg->ops_lru)) {
+		spin_unlock(&cli->cl_lru_list_lock);
+		return;
+	}
+	list_add_tail(&opg->ops_lru, &cli->cl_lru_list);
+	atomic_long_dec(&cli->cl_lru_busy);
+	atomic_long_inc(&cli->cl_lru_in_list);
+	cli->cl_lru_last_used = ktime_get_real_seconds();
+	spin_unlock(&cli->cl_lru_list_lock);
+
+	/* a reader may wait in osc_lru_alloc() for this page's slot */
+	if (waitqueue_active(&osc_lru_waitq))
+		schedule_work(&cli->cl_lru_work);
 }
 
 static void __osc_lru_del(struct client_obd *cli, struct osc_page *opg)
