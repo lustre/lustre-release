@@ -510,8 +510,21 @@ static void lnet_peer_cancel_discovery(struct lnet_peer *lp)
 
 static int
 lnet_peer_del(struct lnet_peer *peer)
+__must_hold(&the_lnet.ln_api_mutex)
 {
 	int rc;
+
+	/* lnet_peer_ni_del_locked() keeps each peer NI of a gateway. Thus do
+	 * not mark a gateway deleted. Discovery ignores a peer with
+	 * LNET_PEER_MARK_DELETED set. A message to the peer can then queue
+	 * the peer again without end. The discovery thread never sleeps.
+	 */
+	if (peer->lp_rtr_refcount > 0) {
+		rc = -EBUSY;
+		CERROR("%s: cannot delete a gateway peer: rc = %d\n",
+		       libcfs_nidstr(&peer->lp_primary_nid), rc);
+		return rc;
+	}
 
 	lnet_peer_cancel_discovery(peer);
 	lnet_net_lock(LNET_LOCK_EX);

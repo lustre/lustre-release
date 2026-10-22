@@ -1,0 +1,66 @@
+# ---
+# summary: Discovery must not spin on a gateway peer after peer add
+# jira: LU-19309
+# description: >
+#   A peer add with a locked primary NID names a gateway.  LNet must
+#   not mark the gateway peer deleted, else the discovery thread spins
+#   on each message to it.  The test sends an lst RPC to the gateway
+#   and checks the CPU time of lnet_discovery.
+# keywords: [lnet, discovery, routing]
+# duration: 10
+# start: stopped
+# modifies: [lnet, tunables]
+# observes: []
+# ...
+
+test_116() {
+	[[ ${NETTYPE} == tcp* ]] || skip "Need tcp NETTYPE"
+	[[ -n $LST ]] || skip "Need lst"
+
+	cleanup_lnet || return $?
+
+	reinit_dlc || return $?
+	# Stop the router checker. Messages to the gateway then start the
+	# discovery of the gateway.
+	echo 0 > /sys/module/lnet/parameters/alive_router_check_interval ||
+		error "Failed to set alive_router_check_interval"
+	add_net "${NETTYPE}" "${INTERFACES[0]}" || return $?
+	load_module ../lnet/selftest/lnet_selftest ||
+		error "Failed to load lnet_selftest module"
+
+	# No LNet listens on this NID. A connection to it fails at once.
+	local gw=127.0.0.2@${NETTYPE}
+
+	do_lnetctl route add --net ${NETTYPE}99 --gateway $gw ||
+		error "Failed to add route rc = $?"
+
+	# A Lustre mount adds the peer with a locked primary NID. LNet must
+	# not delete a gateway peer for this.
+	do_lnetctl peer add --prim_nid $gw --lock_prim &&
+		error "peer add of a gateway should fail"
+
+	local pid=$(pgrep -x lnet_discovery)
+
+	[[ -n $pid ]] || error "No lnet_discovery thread"
+
+	local t0=$(awk '{ print $14 + $15 }' /proc/$pid/stat)
+
+	# lst sends a message to the gateway. The message starts discovery.
+	export LST_SESSION=$$
+	$LST new_session --timeout 10 lnet_$testnum > /dev/null
+	timeout 10 $LST add_group gw $gw > /dev/null 2>&1 &
+	sleep 5
+
+	local t1=$(awk '{ print $14 + $15 }' /proc/$pid/stat)
+	local hz=$(getconf CLK_TCK)
+
+	# Without the fix the spin can cause a soft lockup before lst exits
+	echo "lnet_discovery used $((t1 - t0)) ticks in 5 s (HZ $hz)"
+	wait
+	$LST end_session > /dev/null 2>&1
+	unset LST_SESSION
+
+	(( t1 - t0 < hz )) || error "lnet_discovery spins on gateway $gw"
+
+	cleanup_lnet
+}
