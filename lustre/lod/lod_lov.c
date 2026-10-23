@@ -2019,8 +2019,16 @@ int lod_striping_load(const struct lu_env *env, struct lod_object *lo)
 			 * stripe loading especially for non-stripe directory,
 			 * which can hurt performance. (See LU-9840)
 			 */
-			if (rc == 0)
+			if (rc == 0) {
+				/*
+				 * The LMV may have been removed since it was
+				 * parsed, e.g. by mdd_1sd_collapse() at the end
+				 * of a migration, so reset its layout version
+				 * to that of a plain directory.
+				 */
+				lo->ldo_dir_layout_version = 1;
 				lo->ldo_dir_stripe_loaded = 1;
+			}
 			GOTO(unlock, rc = rc > 0 ? -EINVAL : rc);
 		}
 		*buf = info->lti_ea_buf;

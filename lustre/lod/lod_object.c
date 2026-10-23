@@ -8749,7 +8749,20 @@ static int lod_dir_layout_check(const struct lu_env *env,
 		       PFID(lu_object_fid(&dt->do_lu)), mlc->mlc_layout_ver,
 		       lo->ldo_dir_layout_version, lo->ldo_dir_striped,
 		       lo->ldo_dir_slave_stripe);
-		RETURN(lod_dir_layout_version_check(env, dt, mlc));
+		rc = lod_dir_layout_version_check(env, dt, mlc);
+		/*
+		 * The LMV of a remote directory may have been parsed before
+		 * it changed. A remote lock invalidates OSP's cache, but the
+		 * next attr_get clears opo_stale, so the check above can miss
+		 * it. Reload the LMV once before rejecting the client.
+		 */
+		if (rc == -ESTALE && dt_object_remote(dt_object_child(dt))) {
+			lod_striping_free(env, lo);
+			rc = lod_striping_load(env, lo);
+			if (!rc)
+				rc = lod_dir_layout_version_check(env, dt, mlc);
+		}
+		RETURN(rc);
 	}
 
 	lum_stripe_count = le32_to_cpu(lum->lum_stripe_count);
