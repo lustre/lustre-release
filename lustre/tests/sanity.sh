@@ -17330,6 +17330,41 @@ test_118d()
 }
 run_test 118d "Fsync validation inject a delay of the bulk =========="
 
+test_118e() {
+	[[ "$ost1_FSTYPE" == zfs ]] ||
+		skip "ZFS commit callbacks can run after a sync returns"
+	(( $OST1_VERSION >= $(version_code 2.17.62.63) )) ||
+		skip "need OST >= 2.17.62.63 for OBD_FAIL_OSD_COMMIT_CB_DELAY"
+
+	local import="osc.$FSNAME-OST0000-osc-[^M]*.import"
+	local before
+	local after
+
+	stack_trap "rm -f $DIR/$tfile"
+	$LFS setstripe -i 0 -c 1 $DIR/$tfile || error "setstripe failed"
+	dd if=/dev/zero of=$DIR/$tfile bs=1M count=1 oflag=direct ||
+		error "first write failed"
+	# after its callbacks run, any reply brings the new last_committed
+	sleep 1
+	$LFS data_version $DIR/$tfile > /dev/null || error "data_version failed"
+	before=$($LCTL get_param -n $import |
+		awk '/peer_committed:/ { print $2 }')
+
+	#define OBD_FAIL_OSD_COMMIT_CB_DELAY	0x1a3
+	do_facet ost1 "$LCTL set_param fail_loc=0x1a3 fail_val=2"
+	stack_trap "do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0"
+	# a direct write is a sync write, which waits for its commit
+	dd if=/dev/zero of=$DIR/$tfile bs=1M count=1 oflag=direct \
+		conv=notrunc || error "second write failed"
+	after=$($LCTL get_param -n $import |
+		awk '/peer_committed:/ { print $2 }')
+	do_facet ost1 "$LCTL set_param fail_loc=0 fail_val=0"
+	echo "peer_committed before write: $before, after: $after"
+	(( after > before )) ||
+		error "sync write reply had last_committed $after <= $before"
+}
+run_test 118e "reply to a sync write shows it committed"
+
 test_118f() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 

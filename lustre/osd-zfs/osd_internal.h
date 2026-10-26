@@ -543,6 +543,25 @@ static inline struct osd_device *osd_obj2dev(const struct osd_object *o)
 	return osd_dev(o->oo_dt.do_lu.lo_dev);
 }
 
+/**
+ * osd_wait_commit_cb() - Wait for the commit callbacks of a txg
+ * @osd: OSD device
+ * @txg: txg whose callbacks to wait for
+ *
+ * txg_wait_synced() returns before the commit callbacks of the txg run, and
+ * those move last_committed past its transactions, so a reply sent right
+ * after a sync would not show the client that its update committed.  A slot
+ * is shared by txgs OSD_TXG_MAP_SIZE apart, so this may also wait for the
+ * callbacks of a later txg.
+ */
+static inline void osd_wait_commit_cb(struct osd_device *osd, uint64_t txg)
+{
+	int slot = txg & OSD_TXG_MAP_MASK;
+
+	io_wait_event(osd->od_commit_cb_waitq,
+		      !atomic_read(&osd->od_commit_cb_in_txg[slot]));
+}
+
 static inline struct lu_device *osd2lu_dev(struct osd_device *osd)
 {
 	return &osd->od_dt_dev.dd_lu_dev;

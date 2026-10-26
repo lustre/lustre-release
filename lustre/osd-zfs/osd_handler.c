@@ -124,6 +124,7 @@ static void osd_trans_commit_cb(void *cb_data, int error)
 	int slot;
 
 	ENTRY;
+	CFS_FAIL_TIMEOUT(OBD_FAIL_OSD_COMMIT_CB_DELAY, cfs_fail_val);
 	if (error) {
 		if (error == ECANCELED)
 			CWARN("%s: transaction @0x%p was aborted\n",
@@ -332,10 +333,12 @@ static int osd_trans_stop(const struct lu_env *env, struct dt_device *dt,
 	osd_unlinked_list_emptify(env, osd, &unlinked, true);
 
 	if (sync) {
-		if (osd_txg_sync_delay_us < 0)
+		if (osd_txg_sync_delay_us < 0) {
 			txg_wait_synced(dmu_objset_pool(osd->od_os), txg);
-		else
+			osd_wait_commit_cb(osd, txg);
+		} else {
 			udelay(osd_txg_sync_delay_us);
+		}
 	}
 
 	RETURN(rc);
@@ -681,7 +684,7 @@ static void osd_conf_get(const struct lu_env *env,
 static int osd_sync(const struct lu_env *env, struct dt_device *d)
 {
 	struct osd_device *osd = osd_dt_dev(d);
-	int slot = atomic64_read(&osd->od_last_txg) & OSD_TXG_MAP_MASK;
+	uint64_t txg = atomic64_read(&osd->od_last_txg);
 
 	if (!d->dd_rdonly) {
 		struct osd_device  *osd = osd_dt_dev(d);
@@ -691,8 +694,7 @@ static int osd_sync(const struct lu_env *env, struct dt_device *d)
 		CDEBUG(D_CACHE, "synced OSD %s\n", LUSTRE_OSD_ZFS_NAME);
 	}
 
-	io_wait_event(osd->od_commit_cb_waitq,
-		      atomic_read(&osd->od_commit_cb_in_txg[slot]) == 0);
+	osd_wait_commit_cb(osd, txg);
 	return 0;
 }
 

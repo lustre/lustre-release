@@ -2181,10 +2181,12 @@ static int osd_object_sync(const struct lu_env *env, struct dt_object *dt,
 	txg = osd_db_dirty_txg(osd_dt_obj(dt)->oo_dn->dn_dbuf);
 	if (txg) {
 		/* the object is dirty or being synced */
-		if (osd_object_sync_delay_us < 0)
+		if (osd_object_sync_delay_us < 0) {
 			txg_wait_synced(dmu_objset_pool(osd->od_os), txg);
-		else
+			osd_wait_commit_cb(osd, txg);
+		} else {
 			udelay(osd_object_sync_delay_us);
+		}
 	}
 
 	RETURN(0);
