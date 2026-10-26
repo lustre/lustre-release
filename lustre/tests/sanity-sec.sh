@@ -12735,8 +12735,13 @@ test_82() {
 	local client_ip=$(host_nids_address $HOSTNAME $NETTYPE)
 	local client_nid=$(h2nettype $client_ip)
 	local tf=$DIR/$tdir/$tfile
+	local check_revoke=false
 	local nm1=c0
 	local nm2=c1
+	local evicted
+	local before
+	local inst
+	local cmd
 
 	(( $MDS1_VERSION >= $(version_code 2.16.58) )) ||
 		skip "Need MDS version >= 2.16.58 for export lock revoke"
@@ -12744,6 +12749,11 @@ test_82() {
 	if $SHARED_KEY; then
 		skip "Conflicting test with SSK"
 	fi
+
+	# locks are revoked with a blocking AST since 2.17.60.1, and never
+	# for a client on the MDS node (0@lo)
+	(( $MDS1_VERSION >= $(version_code 2.17.60.1) )) &&
+		remote_node $(facet_active_host mds1) && check_revoke=true
 
 	stack_trap cleanup_local_client_nodemap_with_mounts EXIT
 	stack_trap "cleanup_local_client_nodemap $nm2" EXIT
@@ -12764,11 +12774,33 @@ test_82() {
 	cancel_lru_locks
 	cat $tf || error "from $nm1, cat $tf failed"
 
+	inst=$($LFS getname -i $MOUNT)
+	cmd="$LCTL get_param -n ldlm.namespaces.$FSNAME-MDT0000-mdc-$inst"
+	if $check_revoke; then
+		(( $($cmd.lock_count) > 0 )) ||
+			error "no MDT0000 lock cached on client"
+	fi
+
 	# remove admin from nm1
+	before=$(date +%s)
 	do_facet mgs $LCTL nodemap_modify --name $nm1 \
 		--property admin --value 0 ||
 		error "modify admin=0 on $nm1 failed"
 	wait_nm_sync $nm1 admin_nodemap
+
+	if $check_revoke; then
+		# the MDT revokes the locks with a blocking AST in an ldlm_bl
+		# thread, so the client drops them and its cached state
+		wait_update $HOSTNAME "$cmd.lock_count" 0 $((TIMEOUT * 2)) ||
+			error "client holds $($cmd.lock_count) MDT0000 locks"
+		# the locks were cancelled by the client, not by an eviction
+		cmd="$LCTL get_param -n mdc.$FSNAME-MDT0000-mdc-$inst.state"
+		evicted=$($cmd | awk -F"[ ,]" '/EVICTED/ { if (m < $4) m = $4 }
+			END { print m + 0 }')
+		(( evicted < before )) || error "client was evicted at $evicted"
+		$cmd | grep "current_state:" | grep -q FULL ||
+			error "MDT0000 import is not FULL"
+	fi
 
 	# access test file, should now fail
 	cat $tf && error "cat $tf should fail"

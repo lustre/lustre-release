@@ -222,6 +222,8 @@ struct obd_export {
 	struct ptlrpc_connection *exp_connection;
 	/** Connection count value from last successful reconnect rpc */
 	__u32			  exp_conn_cnt;
+	/** Lock revoke is queued to an ldlm_bl thread, not yet started */
+	atomic_t		  exp_revoke_queued;
 	/** Hash list of all ldlm locks granted on this export */
 	struct cfs_hash		 *exp_lock_hash;
 	/**

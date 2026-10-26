@@ -76,6 +76,16 @@ struct ldlm_bl_pool {
 	 */
 	struct list_head	blp_list;
 
+	/*
+	 * blp_revoke_list holds exports whose locks are revoked (nodemap
+	 * change).  The revoke waits for client replies, so at most
+	 * blp_revoke_max threads take this work at once, and the other
+	 * threads the pool may start stay free for eviction and callbacks.
+	 */
+	struct list_head	blp_revoke_list;
+	atomic_t		blp_revoke_active;
+	int			blp_revoke_max;
+
 	wait_queue_head_t	blp_waitq;
 	struct completion	blp_comp;
 	atomic_t		blp_num_threads;
@@ -96,6 +106,8 @@ struct ldlm_bl_work_item {
 	struct completion	blwi_comp;
 	enum ldlm_cancel_flags	blwi_flags;
 	int			blwi_mem_pressure;
+	/* export whose locks are revoked, holds a reference */
+	struct obd_export	*blwi_exp;
 };
 
 #if IS_ENABLED(CONFIG_LUSTRE_FS_SERVER)
@@ -2400,6 +2412,9 @@ static int __ldlm_bl_to_thread(struct ldlm_bl_work_item *blwi,
 	     ldlm_is_bl_ast(blwi->blwi_lock))) {
 		list_add_tail(&blwi->blwi_entry, &blp->blp_prio_list);
 		prio = "priority";
+	} else if (blwi->blwi_exp) {
+		list_add_tail(&blwi->blwi_entry, &blp->blp_revoke_list);
+		prio = "revoke";
 	} else {
 		/* other blocking callbacks are added to the regular list */
 		list_add_tail(&blwi->blwi_entry, &blp->blp_list);
@@ -2960,41 +2975,271 @@ static int ldlm_hpreq_handler(struct ptlrpc_request *req)
 	RETURN(0);
 }
 
-void ldlm_revoke_export_locks(struct obd_export *exp)
+struct ldlm_revoke_data {
+	struct ldlm_lock	**lrd_locks;
+	unsigned int		  lrd_count;
+	unsigned int		  lrd_max;
+	bool			  lrd_full;
+};
+
+/*
+ * Called with the exp_lock_hash bucket lock held, so it must not take the
+ * lock or resource spinlock: ldlm_lock_destroy_internal() takes the bucket
+ * lock while holding those.  Only take a reference here.
+ */
+static int ldlm_revoke_lock_cb(struct cfs_hash *hs, struct cfs_hash_bd *bd,
+			       struct hlist_node *hnode, void *data)
 {
-	struct lu_env *env = lu_env_find();
-	struct lu_env _env;
+	struct ldlm_revoke_data *lrd = data;
+
+	/* the array has some slack for locks added during the scan */
+	if (lrd->lrd_count >= lrd->lrd_max) {
+		lrd->lrd_full = true;
+		return 1;
+	}
+
+	lrd->lrd_locks[lrd->lrd_count++] =
+		ldlm_lock_get(cfs_hash_object(hs, hnode));
+
+	return 0;
+}
+
+/* granted lock of a type that is revoked, caller holds the resource lock */
+static bool ldlm_revoke_lock_eligible(struct ldlm_lock *lock)
+{
+	/* flock and group locks are held by the application and can not be
+	 * cancelled on request, so do not revoke them
+	 */
+	return ldlm_is_granted(lock) &&
+	       !(lock->l_flags & LDLM_FL_DESTROYED) && lock->l_blocking_ast &&
+	       (lock->l_resource->lr_type == LDLM_IBITS ||
+		lock->l_resource->lr_type == LDLM_EXTENT) &&
+	       lock->l_granted_mode != LCK_GROUP;
+}
+
+/*
+ * Only a live client gets revoke ASTs.  The locks of an evicted or
+ * disconnected export are cancelled by ldlm_bl_thread_exports() or the
+ * disconnect, without ASTs.
+ */
+static bool ldlm_revoke_export_live(struct obd_export *exp)
+{
+	bool live;
+
+	spin_lock(&exp->exp_lock);
+	live = !exp->exp_failed && !exp->exp_disconnected &&
+	       exp->exp_connection;
+	spin_unlock(&exp->exp_lock);
+
+	return live;
+}
+
+/**
+ * ldlm_revoke_export_work() - send a blocking AST for each lock of an export
+ * @exp: export whose locks are revoked
+ *
+ * Send a blocking AST for every granted lock held by @exp, so that the
+ * client drops its cached state (e.g. permissions after a nodemap change)
+ * and cancels the locks.  A client that does not cancel is evicted by the
+ * usual lock callback timeout.  The locks must not be cancelled on the
+ * server only: the client would keep using them and its cache would no
+ * longer be invalidated by conflicting operations.
+ *
+ * Context: ldlm_bl thread, which waits for the AST replies.  The caller
+ * holds a reference on @exp.
+ */
+static void ldlm_revoke_export_work(struct obd_export *exp)
+{
+	struct ldlm_revoke_data lrd = { NULL };
+	struct ldlm_namespace *ns = NULL;
+	unsigned int revoked = 0;
+	unsigned int count;
+	LIST_HEAD(rpc_list);
+	bool requeue = false;
+	unsigned int i;
 	int rc = 0;
 
 	ENTRY;
 
-	if (!env) {
-		rc = lu_env_init(&_env, LCT_DT_THREAD);
-		if (rc)
-			RETURN_EXIT;
-		env = &_env;
-		rc = lu_env_add(env);
-		if (rc)
-			GOTO(out_env_fini, rc);
+	/* clear before the scan (full barrier), so a later revoke is queued */
+	atomic_xchg(&exp->exp_revoke_queued, 0);
+
+	if (!ldlm_revoke_export_live(exp))
+		RETURN_EXIT;
+
+	if (!exp->exp_lock_hash)
+		RETURN_EXIT;
+
+	count = atomic_read(&exp->exp_lock_hash->hs_count);
+	if (count == 0)
+		RETURN_EXIT;
+	lrd.lrd_max = count + count / 8 + 16;
+
+	OBD_ALLOC_PTR_ARRAY_LARGE(lrd.lrd_locks, lrd.lrd_max);
+	if (!lrd.lrd_locks) {
+		CWARN("%s: cannot revoke %u locks of export %s: rc = %d\n",
+		      exp->exp_obd->obd_name, count, obd_export_nid2str(exp),
+		      -ENOMEM);
+		RETURN_EXIT;
 	}
 
-	/* From ldlm_bl_thread_exports:
-	 * If the given export has blocked locks, the next in the list may have
-	 * them too, thus cancel regular locks only if the current export has
-	 * no blocked locks.
+	cfs_hash_for_each(exp->exp_lock_hash, ldlm_revoke_lock_cb, &lrd);
+
+	/*
+	 * Move the revoked locks to the front of lrd_locks[], and keep the
+	 * locks with a blocking AST already in flight after them, so both can
+	 * be checked once the revoke ASTs are done.  Drop all other locks.
 	 */
-	rc = ldlm_export_cancel_blocked_locks(exp);
-	if (rc == 0)
-		ldlm_export_cancel_locks(exp);
+	for (i = 0; i < lrd.lrd_count; i++) {
+		struct ldlm_lock *lock = lrd.lrd_locks[i];
 
-	if (env == &_env) {
-		lu_env_remove(env);
-out_env_fini:
-		lu_env_fini(env);
+		lock_res_and_lock(lock);
+		if (!ldlm_revoke_lock_eligible(lock)) {
+			unlock_res_and_lock(lock);
+			ldlm_lock_put(lock);
+			lrd.lrd_locks[i] = NULL;
+			continue;
+		}
+		if (lock->l_flags & (LDLM_FL_AST_SENT | LDLM_FL_CBPENDING) ||
+		    !list_empty(&lock->l_rk_ast)) {
+			unlock_res_and_lock(lock);
+			continue;
+		}
+		lock->l_flags |= LDLM_FL_AST_SENT;
+		/* ldlm_work_revoke_ast_lock() drops this reference, the one
+		 * in lrd_locks[] is kept for the checks below
+		 */
+		list_add_tail(&ldlm_lock_get(lock)->l_rk_ast, &rpc_list);
+		unlock_res_and_lock(lock);
+
+		/*
+		 * Take the namespace from a referenced lock rather than from
+		 * the obd: the lock pins its resource and thus the namespace,
+		 * which may be under teardown if the export was disconnected
+		 * after the check above.
+		 */
+		if (!ns)
+			ns = ldlm_lock_to_ns(lock);
+		lrd.lrd_locks[i] = lrd.lrd_locks[revoked];
+		lrd.lrd_locks[revoked++] = lock;
 	}
+
+	CDEBUG(D_DLMTRACE, "%s: export %s revoking %u of %u locks\n",
+	       exp->exp_obd->obd_name, obd_export_nid2str(exp), revoked,
+	       lrd.lrd_count);
+
+	if (revoked)
+		rc = ldlm_run_ast_work(ns, &rpc_list, LDLM_WORK_REVOKE_AST);
+	/* the ASTs could not be sent, the AST_SENT flag is cleared below */
+	while (!list_empty(&rpc_list)) {
+		struct ldlm_lock *lock = list_first_entry(&rpc_list,
+							  struct ldlm_lock,
+							  l_rk_ast);
+
+		lock_res_and_lock(lock);
+		list_del_init(&lock->l_rk_ast);
+		unlock_res_and_lock(lock);
+		ldlm_lock_put(lock);
+	}
+
+	for (i = 0; i < lrd.lrd_count; i++) {
+		struct ldlm_lock *lock = lrd.lrd_locks[i];
+		bool reprocess = false;
+
+		if (!lock)
+			continue;
+
+		lock_res_and_lock(lock);
+		if (i >= revoked) {
+			/*
+			 * The client may have answered the earlier blocking
+			 * AST with a lock convert, which leaves the lock
+			 * granted, so revoke it again.  A convert after this
+			 * check is not caught, so it is a best effort.
+			 */
+			if (ldlm_revoke_lock_eligible(lock) &&
+			    !(lock->l_flags & (LDLM_FL_AST_SENT |
+					       LDLM_FL_CBPENDING)))
+				requeue = true;
+		} else if (lock->l_flags & LDLM_FL_DESTROYED) {
+			/*
+			 * A lock the client no longer had was cancelled on
+			 * the AST error (-ERESTART).  Its AST_SENT flag kept
+			 * conflicting enqueues from sending their own AST,
+			 * so wake them rather than the whole namespace.
+			 */
+			reprocess = rc == -ERESTART;
+		} else if (!(lock->l_flags & LDLM_FL_CBPENDING)) {
+			/*
+			 * CBPENDING was clear when the lock was selected, so
+			 * the AST was not sent (e.g. -ENOMEM): allow it to be
+			 * sent later.  The rescan sends the ASTs of IBITS
+			 * enqueues that conflicted meanwhile; EXTENT waiters
+			 * wait for the next conflicting enqueue.
+			 */
+			lock->l_flags &= ~LDLM_FL_AST_SENT;
+			reprocess = true;
+		}
+		unlock_res_and_lock(lock);
+
+		if (reprocess)
+			ldlm_reprocess_all(lock->l_resource, 0);
+		ldlm_lock_put(lock);
+	}
+
+	OBD_FREE_PTR_ARRAY_LARGE(lrd.lrd_locks, lrd.lrd_max);
+
+	/* locks granted during the scan filled the array, so scan again */
+	if (lrd.lrd_full) {
+		CDEBUG(D_DLMTRACE, "%s: export %s has more than %u locks\n",
+		       exp->exp_obd->obd_name, obd_export_nid2str(exp),
+		       lrd.lrd_max);
+		requeue = true;
+	}
+	if (requeue)
+		ldlm_revoke_export_locks(exp);
+	EXIT;
+}
+
+/**
+ * ldlm_revoke_export_locks() - queue revocation of all locks of an export
+ * @exp: export whose locks are revoked
+ *
+ * Queue @exp to an ldlm_bl thread, which sends a blocking AST for each
+ * granted lock of @exp (see ldlm_revoke_export_work()).  This returns
+ * without waiting for the ASTs, so the caller may hold locks that a slow
+ * client must not stall.  An export that is already queued and not yet
+ * scanned is not queued again.
+ */
+void ldlm_revoke_export_locks(struct obd_export *exp)
+{
+	struct ldlm_bl_work_item *blwi;
+
+	ENTRY;
+
+	if (!ldlm_revoke_export_live(exp) ||
+	    atomic_cmpxchg(&exp->exp_revoke_queued, 0, 1) != 0)
+		RETURN_EXIT;
+
+	OBD_ALLOC_PTR(blwi);
+	if (!blwi) {
+		atomic_set(&exp->exp_revoke_queued, 0);
+		CWARN("%s: cannot queue lock revoke for export %s: rc = %d\n",
+		      exp->exp_obd->obd_name, obd_export_nid2str(exp),
+		      -ENOMEM);
+		RETURN_EXIT;
+	}
+
+	init_blwi(blwi, NULL, NULL, NULL, 0, NULL, LCF_ASYNC);
+	blwi->blwi_exp = class_export_get(exp);
+	__ldlm_bl_to_thread(blwi, LCF_ASYNC);
 	EXIT;
 }
 EXPORT_SYMBOL(ldlm_revoke_export_locks);
+#else /* !CONFIG_LUSTRE_FS_SERVER */
+static void ldlm_revoke_export_work(struct obd_export *exp)
+{
+}
 #endif /* CONFIG_LUSTRE_FS_SERVER */
 
 static int ldlm_bl_get_work(struct ldlm_bl_pool *blp,
@@ -3004,6 +3249,7 @@ static int ldlm_bl_get_work(struct ldlm_bl_pool *blp,
 	struct ldlm_bl_work_item *blwi = NULL;
 	static unsigned int num_bl;
 	static unsigned int num_stale;
+	static unsigned int num_rk;
 	int num_th = atomic_read(&blp->blp_num_threads);
 
 	*p_exp = obd_stale_export_get();
@@ -3028,8 +3274,28 @@ static int ldlm_bl_get_work(struct ldlm_bl_pool *blp,
 						struct ldlm_bl_work_item,
 						blwi_entry);
 
+	/*
+	 * Take revoke work only below its thread limit, when there is no
+	 * other work or at least every blp_num_threads requests.  Otherwise
+	 * leave it queued: ldlm_bl_thread_blwi() wakes a thread when a
+	 * revoke finishes, so an idle pool does not spin on it.
+	 */
+	if (!list_empty(&blp->blp_revoke_list)) {
+		if ((!blwi || num_rk == 0) &&
+		    atomic_read(&blp->blp_revoke_active) <
+		    blp->blp_revoke_max) {
+			blwi = list_first_entry(&blp->blp_revoke_list,
+						struct ldlm_bl_work_item,
+						blwi_entry);
+			atomic_inc(&blp->blp_revoke_active);
+		}
+		if (++num_rk >= num_th)
+			num_rk = 0;
+	}
+
 	if (blwi) {
-		if (++num_bl >= num_th)
+		/* a revoke does not use up the blp_list rotation */
+		if (!blwi->blwi_exp && ++num_bl >= num_th)
 			num_bl = 0;
 		list_del(&blwi->blwi_entry);
 		blp->blp_total_locks -= blwi->blwi_lock ? 1 : blwi->blwi_count;
@@ -3110,8 +3376,8 @@ static int ldlm_bl_thread_need_create(struct ldlm_bl_pool *blp,
 	    atomic_read(&blp->blp_num_threads))
 		return 0;
 
-	if (blwi != NULL && (blwi->blwi_ns == NULL ||
-			     blwi->blwi_mem_pressure))
+	if (blwi && ((!blwi->blwi_ns && !blwi->blwi_exp) ||
+		     blwi->blwi_mem_pressure))
 		return 0;
 
 	return 1;
@@ -3124,6 +3390,17 @@ static int ldlm_bl_thread_blwi(struct ldlm_bl_pool *blp,
 	unsigned int mpflags = 1;
 
 	ENTRY;
+
+	if (blwi->blwi_exp) {
+		/* added by ldlm_revoke_export_locks() */
+		ldlm_revoke_export_work(blwi->blwi_exp);
+		class_export_put(blwi->blwi_exp);
+		OBD_FREE_PTR(blwi);
+		/* let a sleeping thread take the next queued revoke */
+		atomic_dec(&blp->blp_revoke_active);
+		wake_up(&blp->blp_waitq);
+		RETURN(0);
+	}
 
 	if (blwi->blwi_ns == NULL)
 		/* added by ldlm_cleanup() */
@@ -3754,6 +4031,8 @@ static int ldlm_setup(void)
 	spin_lock_init(&blp->blp_lock);
 	INIT_LIST_HEAD(&blp->blp_list);
 	INIT_LIST_HEAD(&blp->blp_prio_list);
+	INIT_LIST_HEAD(&blp->blp_revoke_list);
+	atomic_set(&blp->blp_revoke_active, 0);
 	init_waitqueue_head(&blp->blp_waitq);
 	atomic_set(&blp->blp_num_threads, 0);
 	atomic_set(&blp->blp_busy_threads, 0);
@@ -3768,6 +4047,12 @@ static int ldlm_setup(void)
 			min_t(int, LDLM_NTHRS_MAX, max_t(int, LDLM_NTHRS_INIT,
 							 ldlm_num_threads));
 	}
+	/*
+	 * At most blp_max_threads - 1 threads run (ldlm_bl_thread_start()),
+	 * keep about half of them free of revoke work.  A pool of one thread
+	 * is not protected.
+	 */
+	blp->blp_revoke_max = max((blp->blp_max_threads - 1) / 2, 1);
 
 	for (i = 0; i < blp->blp_min_threads; i++) {
 		rc = ldlm_bl_thread_start(blp, false);
@@ -3841,6 +4126,21 @@ static int ldlm_cleanup(void)
 			spin_unlock(&blp->blp_lock);
 
 			wait_for_completion(&blp->blp_comp);
+		}
+
+		/*
+		 * Nothing should be left: a queued revoke holds an export,
+		 * and its obd waits for that before freeing its namespace.
+		 */
+		while (!list_empty(&blp->blp_revoke_list)) {
+			struct ldlm_bl_work_item *blwi;
+
+			blwi = list_first_entry(&blp->blp_revoke_list,
+						struct ldlm_bl_work_item,
+						blwi_entry);
+			list_del(&blwi->blwi_entry);
+			class_export_put(blwi->blwi_exp);
+			OBD_FREE_PTR(blwi);
 		}
 
 		OBD_FREE(blp, sizeof(*blp));

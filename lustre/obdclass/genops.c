@@ -1004,6 +1004,7 @@ static struct obd_export *__class_new_export(struct obd_device *obd,
 	atomic_set(&export->exp_rpc_count, 0);
 	atomic_set(&export->exp_cb_count, 0);
 	atomic_set(&export->exp_locks_count, 0);
+	atomic_set(&export->exp_revoke_queued, 0);
 #if LUSTRE_TRACKS_LOCK_EXP_REFS
 	INIT_LIST_HEAD(&export->exp_locks_list);
 	spin_lock_init(&export->exp_locks_list_guard);
