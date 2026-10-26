@@ -34,6 +34,8 @@ int linkea_init(struct linkea_data *ldata)
 	struct link_ea_header *leh;
 
 	LASSERT(ldata->ld_buf != NULL);
+	if (ldata->ld_buf->lb_len < sizeof(struct link_ea_header))
+		return -EINVAL;
 	leh = ldata->ld_buf->lb_buf;
 	if (leh->leh_magic == __swab32(LINK_EA_MAGIC)) {
 		leh->leh_magic = LINK_EA_MAGIC;
@@ -45,6 +47,10 @@ int linkea_init(struct linkea_data *ldata)
 	}
 
 	if (leh->leh_magic != LINK_EA_MAGIC)
+		return -EINVAL;
+
+	if (leh->leh_len < sizeof(*leh) ||
+	    leh->leh_len > ldata->ld_buf->lb_len)
 		return -EINVAL;
 
 	if (leh->leh_reccount == 0 && leh->leh_overflow_time == 0)
