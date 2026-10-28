@@ -1283,11 +1283,14 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 		 * can stand in for rather than wait on their OSTs; with no
 		 * intact mirror left the read reconstructs below.  One whose
 		 * parity cannot stand in for any of them is read like a plain
-		 * mirror.
+		 * mirror.  A read that llite restarted without the no-delay
+		 * flag waits for the OSTs, e.g. O_CIPHERTEXT DIO, which
+		 * CIT_EC_RD cannot rebuild.
 		 */
 		ec_wait = false;
 		io->ci_no_soft_tmo = 0;
-		if (found && io->ci_type == CIT_READ && io->ci_cross_ec) {
+		if (found && io->ci_type == CIT_READ && io->ci_cross_ec &&
+		    io->ci_ndelay) {
 			enum lov_ec_route route;
 			bool busy = false;
 
