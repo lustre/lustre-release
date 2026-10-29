@@ -5904,9 +5904,9 @@ llapi_ec_resync_or_verify_comp(int fd, struct llapi_layout *layout,
 
 	/*
 	 * We have now split the total number of data stripes into
-	 * c0 number of raidsets with k stripes each and
-	 * c1 number of raidsets with k-1 stripes each.
-	 * c1 may be 0.
+	 * esc_n0 raidsets with esc_k0 stripes each and
+	 * esc_n1 raidsets with esc_k1 = esc_k0 - 1 stripes each.
+	 * esc_n1 may be 0.
 	 * Compute and update the parities one raid set at a time.
 	 */
 	k = g.epg_split.esc_k0;

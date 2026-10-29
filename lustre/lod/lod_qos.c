@@ -551,11 +551,10 @@ out:
  * EC-protected data components (llc_dstripe_count != 0):
  * - single raid set: stripe_count, plus cstripe when @include_cstripe
  * - multi-set with overstriping: esc_k0, plus cstripe when @include_cstripe
- * - multi-set without overstriping: prefer fewer raid sets over a smaller k:
- *   nsets >= 4 → (nsets - nsets/4) * esc_k0
- *   nsets <  4 → esc_k0 - esc_k0/4
- *   then plus cstripe when @include_cstripe. Uses x - x/4 so values under
- *   4 do not collapse to 0 the way (x * 3 / 4) would.
+ * - multi-set without overstriping: 3/4 of the stripes, stripe_count less
+ *   stripe_count/4 so that values under 4 do not collapse to 0 the way
+ *   (x * 3 / 4) would, as the RR shrink, and at least esc_k0 plus cstripe
+ *   when @include_cstripe, as the parity can use the OSTs of other sets.
  *
  * Plain (non-EC) components:
  * - LOD_USES_DEFAULT_STRIPE: stripe_count - stripe_count/4
@@ -570,7 +569,7 @@ static int lod_stripe_count_min(struct lod_layout_component *lod_comp,
 {
 	__u32 stripe_count = lod_comp->llc_stripe_count;
 	int maybe_cstripe;
-	int nsets, min_stripes;
+	int min_stripes;
 
 	/* This is an EC components */
 	if (lod_comp->llc_flags & LCME_FL_PARITY) {
@@ -592,25 +591,14 @@ static int lod_stripe_count_min(struct lod_layout_component *lod_comp,
 		 * Multi-raidset without overstriping: allowing a reduced
 		 * minimum means create can still succeed (and shrink via
 		 * lod_ec_shrink_data_geometry) when some OSTs are offline,
-		 * e.g. --ec 6+2 on 8 OSTs with one down. Prefer fewer raid
-		 * sets over fewer stripes per set.
-		 *
-		 * nsets >= 4: keep at least 3/4 of the raid sets (at esc_k0)
-		 * nsets <  4: keep at least 3/4 of esc_k0
-		 * (stripe - stripe/4 avoids *3/4 == 0 when value < 4)
+		 * e.g. --ec 6+2 on 16 OSTs with two down, but keep at least
+		 * 3/4 of the data stripes, as the RR shrink does.  The parity
+		 * can use the OSTs of the other raid sets, so only the largest
+		 * raid set needs separate OSTs for its parity.
 		 */
-		nsets = ec_raidset_count(sc);
-		if (nsets >= 4)
-			min_stripes = (nsets - nsets / 4) * sc->esc_k0;
-		else
-			min_stripes = sc->esc_k0 - sc->esc_k0 / 4;
+		min_stripes = max(stripe_count - stripe_count / 4, 1U);
 
-		if (min_stripes > stripe_count)
-			min_stripes = stripe_count;
-		if (min_stripes < 1)
-			min_stripes = 1;
-
-		return min_stripes + maybe_cstripe;
+		return max_t(int, min_stripes, sc->esc_k0 + maybe_cstripe);
 	}
 
 	return (flags & LOD_USES_DEFAULT_STRIPE ?
@@ -1260,10 +1248,10 @@ static int lod_ec_comp_raidset_range(struct lod_layout_component *lod_comp,
  * into raid sets again after its stripes are placed, see
  * lod_ec_shrink_data_geometry().  The data stripes are then kept in
  * different domains within a sliding window of consecutive stripes as
- * long as the largest raid set ec_split_stripes() can make, which is a
- * single raid set of up to EC_MIN_SPLIT_SIZE - 1 stripes for a small
- * component unless K is 1, so that every raid set of the new split is in
- * different domains too.
+ * long as the largest raid set ec_split_stripes() can make, which is 3
+ * stripes when K is 2, or a single raid set of up to EC_MIN_SPLIT_SIZE - 1
+ * stripes for a small component unless K is 1, so that every raid set of
+ * the new split is in different domains too.
  *
  * Return: true if the failure domain of @ost may be used, false if it
  *	   would collide with an existing stripe.
@@ -1327,80 +1315,6 @@ static bool lod_fdom_check_ec_allowed(struct lod_object *lo,
 }
 
 /**
- * lod_ec_shrink_data_geometry() - Shrink EC data layout to @nfound OSTs.
- * @nfound: number of unique OSTs already allocated
- * @data_comp: EC-protected data component being allocated
- * @sc: raid-set split describing the current layout (updated in place)
- *
- * When not enough unique OSTs are available for the requested data stripe
- * count, convert esc_k0 raidsets into esc_k1 raidsets one stripe at a time
- * until the geometry fits in @nfound OSTs. This avoids failing create when
- * some OSTs are offline for a multi-raidset EC layout without overstriping.
- *
- * Objects already placed in stripe[0..nfound) form a dense prefix of the
- * layout, so after reducing the total stripe count no raidset reorder is
- * required — esc_k1 sets naturally sit at the end of the resplit geometry.
- *
- * Return: new stripe count (== @nfound) if the layout can be shrunk to fit,
- *         otherwise the original stripe count (caller should still fail).
- */
-static __u32 lod_ec_shrink_data_geometry(__u32 nfound,
-					struct lod_layout_component *data_comp,
-					struct ec_split_comp *sc)
-{
-	__u32 stripe_count = data_comp->llc_stripe_count;
-	__u32 suggested = data_comp->llc_dstripe_count;
-	__u32 orig = stripe_count;
-
-	if (nfound == 0 || nfound >= stripe_count || suggested == 0)
-		return stripe_count;
-
-	/*
-	 * Convert one esc_k0 raidset to an esc_k1 raidset per step
-	 * (drop one data stripe). Standard split has esc_k0 == esc_k1 + 1
-	 * when both sizes are present; a uniform layout has esc_n1 == 0.
-	 */
-	while (stripe_count > nfound && sc->esc_n0 > 0 && sc->esc_k0 > 1) {
-		if (sc->esc_n1 == 0) {
-			/* Uniform k0 sets → first k1 set of size k0 - 1 */
-			sc->esc_k1 = sc->esc_k0 - 1;
-			sc->esc_n0--;
-			sc->esc_n1 = 1;
-		} else if (sc->esc_k1 == sc->esc_k0 - 1) {
-			sc->esc_n0--;
-			sc->esc_n1++;
-		} else {
-			/* Unexpected geometry; fall back to a full resplit */
-			break;
-		}
-
-		/* Normalize once every set is the smaller size */
-		if (sc->esc_n0 == 0) {
-			sc->esc_k0 = sc->esc_k1;
-			sc->esc_n0 = sc->esc_n1;
-			sc->esc_k1 = 0;
-			sc->esc_n1 = 0;
-		}
-		stripe_count--;
-	}
-
-	if (stripe_count > nfound) {
-		/* Resplit from scratch around the OST count we actually have */
-		stripe_count = nfound;
-		ec_split_stripes(stripe_count, suggested, sc);
-	}
-
-	if (stripe_count != orig)
-		CDEBUG(D_OTHER,
-		       "EC data geometry shrunk %u -> %u stripes (n0=%d k0=%d n1=%d k1=%d) to fit %u OSTs\n",
-		       orig, stripe_count, sc->esc_n0, sc->esc_k0,
-		       sc->esc_n1, sc->esc_k1, nfound);
-
-	data_comp->llc_stripe_count = stripe_count;
-	return stripe_count;
-}
-
-/**
  * lod_comp_find_linked() - Find the data/parity component linked to @comp.
  * @lo: LOD object
  * @comp: an EC data or parity component
@@ -1450,6 +1364,119 @@ lod_comp_find_linked(struct lod_object *lo, struct lod_layout_component *comp)
 	}
 
 	return NULL;
+}
+
+/**
+ * lod_ec_shrink_count() - Count of data stripes an EC layout shrinks to
+ * @nfound: data stripes placed
+ * @orig: data stripes of the layout
+ * @k: K of the layout, may be reduced
+ * @kmax: most data stripes a raid set may have
+ * @sc: returns the raid sets of the new count
+ *
+ * Deliberately conservative: keep raid sets to the largest one that was
+ * fitted, since the parity of a larger raid set needs more OSTs or domains
+ * than lod_ec_fit_fdoms() checked.  Use that as K if a single raid set of
+ * @k would be larger, and leave out stripes until the raid sets are no
+ * larger, e.g. one more if K is 2 and the count is odd.
+ *
+ * Return: the new count, or 0 if it is less than 3/4 of @orig
+ */
+static __u32 lod_ec_shrink_count(__u32 nfound, __u32 orig, __u32 *k,
+				 int kmax, struct ec_split_comp *sc)
+{
+	__u32 count = nfound;
+
+	ec_split_stripes(count, *k, sc);
+	if (sc->esc_k0 > kmax && *k > kmax) {
+		*k = kmax;
+		ec_split_stripes(count, *k, sc);
+	}
+	while (sc->esc_k0 > kmax && count > 1) {
+		count--;
+		ec_split_stripes(count, *k, sc);
+	}
+
+	/* keep 3/4 of the stripes, as the allocators require to shrink */
+	return count < orig - orig / 4 ? 0 : count;
+}
+
+/**
+ * lod_ec_shrink_data_geometry() - Shrink EC data layout to @nfound OSTs.
+ * @env: execution environment
+ * @lo: LOD object
+ * @nfound: number of unique OSTs already allocated
+ * @data_comp: EC-protected data component being allocated
+ * @sc: raid-set split describing the current layout (updated in place)
+ * @stripe: OST objects allocated for @data_comp
+ *
+ * When not enough unique OSTs are available for the requested data stripe
+ * count, resplit the layout for @nfound stripes with ec_split_stripes(), the
+ * same split that clients compute from the layout.  This avoids failing create
+ * when some OSTs are offline for a multi-raidset EC layout without
+ * overstriping.
+ *
+ * lod_ec_fit_fdoms() checked that the raid sets of @sc fit into the failure
+ * domains, so no raid set may get more data stripes than the largest one in
+ * @sc, see lod_ec_shrink_count().  If that leaves fewer than 3/4 of the
+ * stripes, the layout is not shrunk.  The objects of stripes left out are
+ * released.  A parity component that is already placed keeps its raid sets,
+ * so the data component is not shrunk then.
+ *
+ * Objects already placed in stripe[0..nfound) form a dense prefix of the
+ * layout, so no objects need to move after reducing the total stripe count.
+ *
+ * Return: new stripe count (<= @nfound) if the layout can be shrunk to fit,
+ *         otherwise the original stripe count (caller should still fail).
+ */
+static __u32 lod_ec_shrink_data_geometry(const struct lu_env *env,
+					 struct lod_object *lo, __u32 nfound,
+					 struct lod_layout_component *data_comp,
+					 struct ec_split_comp *sc,
+					 struct dt_object **stripe)
+{
+	struct lod_layout_component *parity;
+	__u32 stripe_count = data_comp->llc_stripe_count;
+	__u32 suggested = data_comp->llc_dstripe_count;
+	struct ec_split_comp orig_sc = *sc;
+	int kmax = sc->esc_k0;
+	__u32 orig = stripe_count;
+	__u32 i;
+
+	/* without raid sets in @sc there is no K to keep the new split to */
+	if (nfound == 0 || nfound >= stripe_count || suggested == 0 ||
+	    kmax < 1)
+		return stripe_count;
+
+	/* a placed parity has its raid sets, but llapi places it after data */
+	parity = lod_comp_find_linked(lo, data_comp);
+	if (parity && parity->llc_stripe)
+		return stripe_count;
+
+	stripe_count = lod_ec_shrink_count(nfound, orig, &suggested, kmax, sc);
+	if (!stripe_count) {
+		*sc = orig_sc;
+		return orig;
+	}
+
+	if (suggested != data_comp->llc_dstripe_count) {
+		data_comp->llc_dstripe_count = suggested;
+		if (parity)
+			parity->llc_dstripe_count = suggested;
+	}
+
+	for (i = stripe_count; i < nfound; i++) {
+		dt_object_put(env, stripe[i]);
+		stripe[i] = NULL;
+	}
+
+	CDEBUG(D_OTHER,
+	       "EC data geometry shrunk %u -> %u stripes (n0=%d k0=%d n1=%d k1=%d) to fit %u OSTs\n",
+	       orig, stripe_count, sc->esc_n0, sc->esc_k0,
+	       sc->esc_n1, sc->esc_k1, nfound);
+
+	data_comp->llc_stripe_count = stripe_count;
+	return stripe_count;
 }
 
 /**
@@ -1789,6 +1816,27 @@ static __u64 lod_rr_key(const struct lu_env *env, struct lod_object *lo,
 	return key;
 }
 
+/*
+ * An EC -c data component with too few OSTs for the stripes placed to be
+ * shrunk, see lod_ec_shrink_count(), so RR tries slower OSTs first, such as
+ * those with no precreated objects yet.
+ */
+static bool lod_ec_rr_short(struct lod_layout_component *lod_comp,
+			    struct ec_split_comp *sc, __u32 nfound,
+			    bool overstriping)
+{
+	__u32 k = lod_comp->llc_dstripe_count;
+	struct ec_split_comp tmp;
+
+	if (!lod_comp->llc_cstripe_count || overstriping || !k ||
+	    (lod_comp->llc_flags & LCME_FL_PARITY) || sc->esc_k0 < 1 ||
+	    !nfound || nfound >= lod_comp->llc_stripe_count)
+		return false;
+
+	return !lod_ec_shrink_count(nfound, lod_comp->llc_stripe_count, &k,
+				    sc->esc_k0, &tmp);
+}
+
 /**
  * lod_ost_alloc_rr() - Allocate a striping using round-robin algorithm.
  * @env: execution environment for this thread
@@ -2009,7 +2057,9 @@ repeat_find:
 		ost_connecting = 0;
 		goto repeat_find;
 	}
-	if ((speed < 2) && (stripe_idx < stripe_count_min)) {
+	if ((speed < 2) && (stripe_idx < stripe_count_min ||
+			    lod_ec_rr_short(lod_comp, sc, stripe_idx,
+					    want_overstriping))) {
 		/* Try again, allowing slower OSCs */
 		speed++;
 
@@ -2026,19 +2076,22 @@ repeat_find:
 	if (!overstriped)
 		lod_comp->llc_pattern &= ~LOV_PATTERN_OVERSTRIPING;
 
+	/* the only shrink of a -c EC layout, keeping 3/4 of the stripes */
 	if (lod_comp->llc_cstripe_count &&
 	    !(lod_comp->llc_flags & LCME_FL_PARITY) &&
 	    !want_overstriping &&
 	    stripe_idx > 0 && stripe_idx < stripe_count &&
-	    4 * stripe_idx >= 3 * stripe_count) {
-		CDEBUG(D_OTHER,
-		       "EC RR: shrink data stripes %u -> %u (>= 75%% of request)\n",
-		       stripe_count, stripe_idx);
-		stripe_count = stripe_idx;
+	    stripe_idx >= stripe_count - stripe_count / 4) {
+		__u32 placed = stripe_idx;
+
+		stripe_count = lod_ec_shrink_data_geometry(env, lo, stripe_idx,
+							   lod_comp, sc,
+							   stripe);
+		stripe_idx = min(stripe_idx, stripe_count);
+		CDEBUG(D_OTHER, "EC RR: %u data stripes placed, now %u\n",
+		       placed, stripe_count);
+		/* fail if the shrink was refused */
 		stripe_count_min = stripe_count;
-		lod_comp->llc_stripe_count = stripe_count;
-		ec_split_stripes(lod_comp->llc_stripe_count,
-				 lod_comp->llc_dstripe_count, sc);
 	}
 
 	if (stripe_idx) {
@@ -2078,35 +2131,15 @@ repeat_find:
 		/*
 		 * EC-protected data component is short of unique OSTs.
 		 * With overstriping (-C) reuse OSTs from earlier raid
-		 * sets. Without it (-c), shrink the EC geometry by
-		 * converting esc_k0 raidsets into esc_k1 until the
-		 * allocated OST count is enough — prefer a smaller
-		 * layout over failing create when OSTs are offline.
+		 * sets.  Without it (-c) the shrink above already left
+		 * out the data stripes that could not be placed.
 		 */
 		if (!(lod_comp->llc_flags & LCME_FL_PARITY) &&
 		    (ec_raidset_count(sc) > 1) &&
-		    stripe_idx >= stripe_count_min) {
-			if (want_overstriping) {
-				stripe_idx = lod_ec_add_data(env, lo,
-							     th,
-							     stripe_idx, sc,
-							     lod_comp,
-							     stripe,
-							     ost_indices);
-			} else {
-				/*
-				 * Shrink sets llc_stripe_count and sc
-				 * to a geometry that fits stripe_idx
-				 * unique OSTs. stripe_count tracks
-				 * the new target for the equality
-				 * check below.
-				 */
-				stripe_count =
-				  lod_ec_shrink_data_geometry(stripe_idx,
-							      lod_comp,
-							      sc);
-			}
-		}
+		    stripe_idx >= stripe_count_min && want_overstriping)
+			stripe_idx = lod_ec_add_data(env, lo, th, stripe_idx,
+						     sc, lod_comp, stripe,
+						     ost_indices);
 
 		if (stripe_idx == stripe_count) {
 			lod_comp->llc_stripe_count = stripe_idx;
@@ -2887,6 +2920,8 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 	__u32 nfound, good_osts, stripe_count, stripe_count_min;
 	bool overstriped = false;
 	int stripes_per_ost = 1;
+	__u32 orig_count, orig_dstripe, orig_pdstripe = 0;
+	struct ec_split_comp orig_sc = *sc;
 	__u32 ost_avail;
 	bool slow = false;
 	int rc = 0;
@@ -2901,8 +2936,12 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 	lod_comp = &lo->ldo_comp_entries[comp_idx];
 	stripe_count_min = lod_stripe_count_min(lod_comp, flags, sc, true);
 	stripe_count = lod_comp->llc_stripe_count;
+	orig_count = stripe_count;
+	orig_dstripe = lod_comp->llc_dstripe_count;
 	if (lo->ldo_mirror_count > 1)
 		linked_comp = lod_comp_find_linked(lo, lod_comp);
+	if (linked_comp)
+		orig_pdstripe = linked_comp->llc_dstripe_count;
 	ost_avail = lag->lag_ost_avail;
 
 	/* Orphaned parity component? */
@@ -3013,7 +3052,7 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 	    good_osts < (lod_comp->llc_stripe_count +
 			 lod_comp->llc_cstripe_count) &&
 	    4 * good_osts >= (3 * lod_comp->llc_stripe_count +
-			      4 * lod_comp->llc_cstripe_count)){
+			      4 * lod_comp->llc_cstripe_count)) {
 		stripe_count = good_osts - lod_comp->llc_cstripe_count;
 		stripe_count_min = stripe_count;
 		lod_comp->llc_stripe_count = stripe_count;
@@ -3172,15 +3211,16 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 						 lod_comp, stripe, ost_indices);
 		} else {
 			/*
-			 * No overstriping (-c): shrink the EC geometry by
-			 * converting esc_k0 raidsets into esc_k1 until the
-			 * unique OSTs already allocated are enough. Prefer
+			 * No overstriping (-c): shrink the EC geometry to
+			 * the unique OSTs already allocated. Prefer
 			 * a smaller layout over failing create when OSTs
 			 * are offline.
 			 */
 			stripe_count =
-				lod_ec_shrink_data_geometry(nfound,
-							    lod_comp, sc);
+				lod_ec_shrink_data_geometry(env, lo, nfound,
+							    lod_comp, sc,
+							    stripe);
+			nfound = min(nfound, stripe_count);
 		}
 		if (nfound == lod_comp->llc_stripe_count)
 			rc = 0;
@@ -3225,6 +3265,15 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 		lod_comp->llc_pattern &= ~LOV_PATTERN_OVERSTRIPING;
 
 out:
+	/* RR starts again from the EC layout that QoS may have shrunk */
+	if (rc == -EAGAIN && lod_comp->llc_cstripe_count &&
+	    !(lod_comp->llc_flags & LCME_FL_PARITY)) {
+		lod_comp->llc_stripe_count = orig_count;
+		lod_comp->llc_dstripe_count = orig_dstripe;
+		if (linked_comp && (linked_comp->llc_flags & LCME_FL_PARITY))
+			linked_comp->llc_dstripe_count = orig_pdstripe;
+		*sc = orig_sc;
+	}
 	up_write(&lod->lod_ost_descs.ltd_qos.lq_rw_sem);
 
 out_nolock:
@@ -4225,23 +4274,34 @@ static void lod_collect_avoidance(struct lod_object *lo,
  * @lod: LOD device
  * @pool_name: pool of the layout component, or NULL for all OSTs
  * @limit: stop counting at this many domains
+ * @avoid: OSTs used by other mirrors, or NULL
+ * @nost: returns the number of active OSTs in the pool that the data may use
  *
  * Count the different failure domains of the active OSTs in the pool, up
  * to @limit.  An OST without a failure domain counts as a domain of its
- * own.
+ * own.  EC data never uses an OST in @avoid, so it is not counted in @nost,
+ * and neither data nor parity use a failure domain of such an OST, so no
+ * OST of that domain is counted.  An OST in @avoid without a domain is
+ * still counted as a domain, as parity may use it.
  *
- * Return: number of domains, at most @limit, or 0 if no OST has one
+ * Context: the caller holds lod_getref() on the OSTs, which @avoid is
+ * sized for.
+ *
+ * Return: number of domains, at most @limit, or 0 if none is active or
+ * on allocation failure
  */
 static unsigned int lod_ec_fdom_count(struct lod_device *lod,
 				      const char *pool_name,
-				      unsigned int limit)
+				      unsigned int limit,
+				      const unsigned long *avoid,
+				      unsigned int *nost)
 {
 	struct lod_pool_desc *pool = NULL;
-	unsigned int count = 0, i, j;
+	unsigned int count = 0, navoid = 0, nalloc = 0, i, j;
 	struct lu_tgt_pool *osts;
-	bool fdom_set = false;
-	__u32 *fdoms;
+	__u32 *fdoms, *avoided = NULL;
 
+	*nost = 0;
 	OBD_ALLOC_PTR_ARRAY(fdoms, limit);
 	if (!fdoms)
 		return 0;
@@ -4249,9 +4309,24 @@ static unsigned int lod_ec_fdom_count(struct lod_device *lod,
 	if (pool_name)
 		pool = lod_find_pool(lod, pool_name);
 	osts = pool ? &pool->pool_obds : &lod->lod_ost_descs.ltd_tgt_pool;
-	lod_getref(&lod->lod_ost_descs);
 	down_read(&osts->op_rw_sem);
-	for (i = 0; i < osts->op_count && count < limit; i++) {
+	if (avoid && lod->lod_ost_count) {
+		nalloc = lod->lod_ost_count;
+		OBD_ALLOC_PTR_ARRAY(avoided, nalloc);
+	}
+	/* the domains of OSTs that other mirrors use, in any pool */
+	for_each_set_bit(i, avoid, avoided ? lod->lod_ost_size : 0) {
+		__u32 fdom;
+
+		if (!test_bit(i, lod->lod_ost_bitmap) || navoid == nalloc)
+			continue;
+		fdom = OST_TGT(lod, i)->ltd_qos.ltq_failure_domain;
+		for (j = 0; fdom && j < navoid && avoided[j] != fdom; j++)
+			;
+		if (fdom && j == navoid)
+			avoided[navoid++] = fdom;
+	}
+	for (i = 0; i < osts->op_count; i++) {
 		struct lod_tgt_desc *ost;
 		__u32 fdom;
 
@@ -4261,23 +4336,31 @@ static unsigned int lod_ec_fdom_count(struct lod_device *lod,
 		if (!ost->ltd_active)
 			continue;
 		fdom = ost->ltd_qos.ltq_failure_domain;
+		for (j = 0; fdom && j < navoid && avoided[j] != fdom; j++)
+			;
+		if (fdom && j < navoid)
+			continue;
+		if (!avoid || !test_bit(osts->op_array[i], avoid))
+			(*nost)++;
+		if (count == limit)
+			continue;
 		if (!fdom) {
 			fdoms[count++] = 0;
 			continue;
 		}
-		fdom_set = true;
 		for (j = 0; j < count && fdoms[j] != fdom; j++)
 			;
 		if (j == count)
 			fdoms[count++] = fdom;
 	}
 	up_read(&osts->op_rw_sem);
-	lod_putref(lod, &lod->lod_ost_descs);
 	if (pool)
 		lod_pool_putref(pool);
+	if (avoided)
+		OBD_FREE_PTR_ARRAY(avoided, nalloc);
 	OBD_FREE_PTR_ARRAY(fdoms, limit);
 
-	return fdom_set ? count : 0;
+	return count;
 }
 
 /**
@@ -4285,67 +4368,103 @@ static unsigned int lod_ec_fdom_count(struct lod_device *lod,
  * @lod: LOD device
  * @data: EC-protected data component
  * @parity: parity component of @data
+ * @avoid: OSTs used by overlapping components of other mirrors, or NULL
  *
  * Each raid set needs its data and M parity stripes in different failure
- * domains.  If there are fewer domains than the largest raid set of the
- * data stripes needs, use raid sets of only as many data stripes as fit,
- * down to K - K/4 as in lod_stripe_count_min(), for the requested K or
- * the largest raid set if that is smaller.  A single raid set gets fewer
- * data stripes, several are split again into smaller raid sets.
+ * domains.  Without failure domains each active OST is one, so RR and QoS
+ * fit the same K.  A -c component first gets at most one data stripe per
+ * active OST.  If the largest raid set of the data stripes does not fit
+ * into the domains with its parity, or a -c holds data on all OSTs in raid
+ * sets smaller than K, use raid sets as large as the domains allow, at most
+ * K and at least K - K/4 (or 3/4 of the stripes if fewer than K), as many
+ * as there are data stripes for at K - K/4 each, and leave out the other
+ * data stripes, see ec_split_stripes().  Otherwise keep the raid sets of K
+ * if they fit.  This only depends on the stripe count that fits the OSTs,
+ * not on a larger one requested.
  *
  * Return:
  * * %0 if the raid sets fit, possibly with fewer data stripes each
- * * %-ENOSPC if there are too few failure domains
+ * * %-ENOSPC if there are too few OSTs or failure domains
  */
 static int lod_ec_fit_fdoms(struct lod_device *lod,
 			    struct lod_layout_component *data,
-			    struct lod_layout_component *parity)
+			    struct lod_layout_component *parity,
+			    const unsigned long *avoid)
 {
+	unsigned int count = data->llc_stripe_count;
+	unsigned int orig = count;
+	unsigned int kreq = parity->llc_dstripe_count;
 	unsigned int p = parity->llc_cstripe_count;
 	struct ec_split_comp sc = { 0 };
-	unsigned int nfdom, k, kmin, k2;
-	bool single;
+	unsigned int nfdom, nost, k, kmin, k2;
+	bool fitted = false;
+	bool fits;
 
-	/* the largest raid set, which can differ from the requested K */
-	ec_split_stripes(data->llc_stripe_count, parity->llc_dstripe_count,
-			 &sc);
-	k = sc.esc_k0;
-	single = ec_raidset_count(&sc) == 1;
-	nfdom = lod_ec_fdom_count(lod, data->llc_pool,
-				  max_t(unsigned int, k,
-					 parity->llc_dstripe_count) + p);
-	if (!nfdom)
+	/* a placed parity has its raid sets, but llapi places it after data */
+	if (parity->llc_stripe)
 		return 0;
-	if (nfdom >= k + p) {
+
+	/* the largest raid set is at most K, or a small single raid set */
+	nfdom = lod_ec_fdom_count(lod, data->llc_pool,
+				  max_t(unsigned int, kreq,
+					min_t(unsigned int, count,
+					      EC_MIN_SPLIT_SIZE - 1)) + p,
+				  avoid, &nost);
+	if (!nfdom || !nost)
+		return 0;
+	/* -c places at most one data stripe per OST, see the RR shrink */
+	if (!(data->llc_pattern & LOV_PATTERN_OVERSTRIPING))
+		count = min(count, nost);
+	/* the largest raid set, which can differ from the requested K */
+	ec_split_stripes(count, kreq, &sc);
+	k = sc.esc_k0;
+	fits = k + p <= nfdom;
+	if (!fits || (!(data->llc_pattern & LOV_PATTERN_OVERSTRIPING) &&
+		      count >= nost && k < kreq)) {
+		/*
+		 * the raid sets do not fit, or a -c holds data on all OSTs in
+		 * raid sets smaller than K: use raid sets as large as the
+		 * OSTs or domains allow with the parity, down to 3/4 of K, as
+		 * many as there are stripes for, and leave out the other data
+		 * stripes, or keep the raid sets of K if they fit
+		 */
+		kmin = max(min(kreq, count) - min(kreq, count) / 4, 1U);
+		k2 = min(kreq, nfdom > p ? nfdom - p : 0);
+		if (k2 >= kmin) {
+			count = min(count, max(count / kmin, 1U) * k2);
+			/* at most LOV_MAX_STRIPE_COUNT parity stripes */
+			count = min(count, LOV_MAX_STRIPE_COUNT / p * k2);
+			ec_split_stripes(count, k2, &sc);
+			/* an odd count with k2 == 2 puts 3 in a raid set */
+			while (sc.esc_k0 > k2) {
+				count--;
+				ec_split_stripes(count, k2, &sc);
+			}
+			fitted = true;
+		} else if (!fits) {
+			CDEBUG(D_LAYOUT, "%s: EC %u+%u needs %u OSTs or domains, has %u\n",
+			       lod2obd(lod)->obd_name, kreq, p, kmin + p,
+			       nfdom);
+			return -ENOSPC;
+		}
+	}
+	if (!fitted) {
 		/*
 		 * the data stripes of a -c layout need different domains in
 		 * runs of K, and a later re-split can make raid sets of K
 		 * again, so use the smaller raid sets of the same split
 		 */
-		if (k < parity->llc_dstripe_count &&
-		    nfdom < parity->llc_dstripe_count + p) {
-			parity->llc_dstripe_count = k;
-			data->llc_dstripe_count = k;
-		}
-		return 0;
+		k2 = kreq;
+		if (k < kreq && nfdom < kreq + p && ec_raidset_count(&sc) > 1)
+			k2 = k;
 	}
 
-	kmin = min_t(unsigned int, k, parity->llc_dstripe_count);
-	kmin -= kmin / 4;
-	k2 = nfdom > p ? nfdom - p : 0;
-	if (k2 && !single) {
-		ec_split_stripes(data->llc_stripe_count, k2, &sc);
-		k2 = sc.esc_k0;
-	}
-	if (!k2 || k2 + p > nfdom || k2 < kmin) {
-		CDEBUG(D_LAYOUT, "%s: EC %u+%u needs %u failure domains, has %u\n",
-		       lod2obd(lod)->obd_name, k, p, k + p, nfdom);
-		return -ENOSPC;
-	}
-	CDEBUG(D_LAYOUT, "%s: EC %u+%u reduced to %u+%u for %u failure domains\n",
-	       lod2obd(lod)->obd_name, k, p, k2, p, nfdom);
-	if (single)
-		data->llc_stripe_count = k2;
+	if (k2 != kreq || count != orig)
+		CDEBUG(D_LAYOUT,
+		       "%s: EC %u stripes %u+%u reduced to %u stripes %u+%u for %u OSTs or domains\n",
+		       lod2obd(lod)->obd_name, orig, kreq, p, count, k2, p,
+		       nfdom);
+	data->llc_stripe_count = count;
 	parity->llc_dstripe_count = k2;
 	data->llc_dstripe_count = k2;
 
@@ -4461,6 +4580,10 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 		if (linked) {
 			data = is_parity ? linked : lod_comp;
 			parity = is_parity ? lod_comp : linked;
+			/* a layout from disk is not checked for this */
+			if (!parity->llc_dstripe_count ||
+			    !parity->llc_cstripe_count)
+				GOTO(out, rc = -EINVAL);
 
 			/* before RR or QoS place new data stripes */
 			if (!is_parity && !lod_comp->llc_stripe &&
@@ -4469,7 +4592,16 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 				/* with the current failure domains */
 				lod_qos_statfs_update(env, d,
 						      &d->lod_ost_descs);
-				rc = lod_ec_fit_fdoms(d, data, parity);
+				/* and the OSTs other mirrors leave free */
+				lod_getref(&d->lod_ost_descs);
+				rc = lod_prepare_avoidance(env, lo);
+				if (!rc) {
+					lod_collect_avoidance(lo, lag,
+							      comp_idx);
+					rc = lod_ec_fit_fdoms(d, data, parity,
+						lag->lag_ost_avoid_bitmap);
+				}
+				lod_putref(d, &d->lod_ost_descs);
 				if (rc)
 					GOTO(out, rc);
 			}
@@ -4532,6 +4664,14 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 				ec_raidset_count(&sc) *
 				lod_comp->llc_cstripe_count;
 			GOTO(out, rc = 0);
+		} else {
+			/*
+			 * A data component without a parity component, which
+			 * llapi does not make, has no parity to fit.  Split it
+			 * by its own K, so a shrink keeps to its raid sets.
+			 */
+			ec_split_stripes(lod_comp->llc_stripe_count,
+					 lod_comp->llc_dstripe_count, &sc);
 		}
 	}
 
@@ -4546,14 +4686,14 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 		 */
 		lod_qos_statfs_update(env, d, &d->lod_ost_descs);
 		/*
-		 * For EC components keep the requested stripe count (the
-		 * RR/QoS paths may shrink geometry if OSTs are short).
-		 * Only reject here when the LOV EA cannot hold that many
-		 * stripes. lod_get_stripe_count() normally also clamps to
+		 * An EC stripe count was already fitted to the OSTs by
+		 * lod_ec_fit_fdoms(), unless OSTs were given with -i or -o,
+		 * and RR/QoS may still shrink the geometry.  Only reject
+		 * here when the LOV EA cannot hold that many stripes.
+		 * lod_get_stripe_count() normally also clamps to
 		 * ld_active_tgt_count when overstriping is false; pass
 		 * overstriping=true so max_stripes is the EA capacity, not
-		 * the OST count. A plain -c 24 on 16 OSTs is clamped; an
-		 * EC -c 24 must not hard-fail with -E2BIG for the same.
+		 * the OST count.
 		 * Use a local flags so LOD_USES_DEFAULT_STRIPE is not set
 		 * on the caller's flags as a side effect.
 		 */

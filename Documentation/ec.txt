@@ -92,7 +92,13 @@ Create a file layout using 8 stripes for the data mirror and using
 4+2 for the erasure code protection.
 
 4 means we want to split the number of data stripes (8 in this case)
-into smaller raid-sets of 4, or fewer, data stripes.
+into smaller raid-sets of 4, or fewer, data stripes.  Except for 1+N or a
+1-stripe file, a raid set never has a single data stripe, so with 2+N an
+odd stripe count puts 3 data stripes into the first raid set, e.g. 5
+stripes are split into 3+N and 2+N.  A 3+N raid set needs N+3 OSTs or
+failure domains, so with only N+2 the MDS leaves out one data stripe when
+creating the file, and "-c 5 --ec 2+2" with 4 OSTs or failure domains is
+created with 4 data stripes in two 2+2 raid sets.
 
 +2 means that we want 2 parity stripes for each raid set.
 

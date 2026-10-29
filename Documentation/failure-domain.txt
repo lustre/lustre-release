@@ -145,12 +145,13 @@ reused by different raid sets (data vs data, and parity vs data of another
 raid set).  A layout therefore needs as many failure domains as the data
 plus parity stripes of its largest raid set, not of the whole component.
 A -c layout that is short of OSTs may be split into raid sets again, of up
-to K data stripes (or up to 3 for a small component, unless K is 1), so
-its data stripes are kept in different domains within any run of
-consecutive stripes that long.  With fewer failure domains than the
-largest raid set needs, raid sets of fewer data stripes are used, down to
-K - K/4 (or the largest raid set less a quarter, if that is smaller than
-K), and otherwise the create fails with ENOSPC.
+to K data stripes (or up to 3 when K is 2 or for a small component,
+unless K is 1), so its data stripes are kept in different domains within
+any run of consecutive stripes that long.  With fewer failure domains than
+the largest raid set needs, raid sets of as many data stripes as fit are
+used, down to K - K/4 (or 3/4 of the stripe count, if that is smaller than
+K), as many as there are data stripes for at that size, leaving out the
+other data stripes, and otherwise the create fails with ENOSPC.
 
 Normal allocation (-c) and overstriping (-C) differ only in OST reuse.
 With -c the data stripes are on different OSTs, so a file can use the full
@@ -159,9 +160,13 @@ parity stripes then share OSTs with the data of other raid sets.  With -C
 the data stripes may also reuse OSTs when there are fewer OSTs than stripes.
 
 On short allocation, plain (non-EC) components may accept fewer stripes
-than requested. EC layouts keep the full requested stripe count so the
-raid-set geometry stays consistent until EC-specific fallback (reuse of
-OSTs across raid sets for overstriping, or shrinking the geometry) runs.
+than requested.  Before allocation, an EC layout is fitted to the active
+OSTs or domains: a -c stripe count is clipped to the active OSTs, the
+raid sets are made smaller to fit the OSTs or domains, leaving out data
+stripes to keep them as large as fits, see lfs-setstripe(1).  The
+fitted stripe count is then allocated in full, so the raid-set geometry
+stays consistent until EC-specific fallback (reuse of OSTs across raid
+sets, or shrinking the geometry) runs.
 
 
 3.2 FLR mirroring

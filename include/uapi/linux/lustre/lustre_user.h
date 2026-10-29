@@ -3412,6 +3412,13 @@ struct ec_split_comp {
  * we request to split this into buckets for 7,m EC encoding.
  * For best fit this would then find a configuration of 3 buckets
  * of size 5 and thus the chunk size is 2 less than the requested hint.
+ *
+ * A raid set never has a single data stripe unless suggested == 1 or
+ * total == 1, so for suggested == 2 one raid set may have 3 data stripes.
+ *
+ * The split is computed from the layout, not stored in it, so changing
+ * it changes how the parity of existing files is laid out.  This is the
+ * split of LCME_EC_VERSION_1, and a different one needs a new version.
  */
 static inline void
 ec_split_stripes(int total, int suggested, struct ec_split_comp *sc)
@@ -3447,6 +3454,16 @@ ec_split_stripes(int total, int suggested, struct ec_split_comp *sc)
 
 	/* We need one extra bucket because there was a residual */
 	num_buckets = total / suggested + 1;
+
+	/*
+	 * Never make a raid set with one data stripe: its parity would be
+	 * a copy of that stripe, at the parity cost of a full raid set.
+	 * This only happens for suggested == 2 and an odd total, e.g.
+	 * {2, 2, 1} for 5 stripes.  Use one raid set fewer, so the residual
+	 * stripe joins the first set instead, {3, 2}.
+	 */
+	if (total / num_buckets == 1)
+		num_buckets--;
 
 	/*
 	 * If we can split the total evenly in the new number of buckets.

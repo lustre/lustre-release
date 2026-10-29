@@ -1,4 +1,4 @@
-.TH LFS-SETSTRIPE 1 2026-10-07 "Lustre" "Lustre Utilities"
+.TH LFS-SETSTRIPE 1 2026-10-29 "Lustre" "Lustre Utilities"
 .SH NAME
 lfs-setstripe \- set striping pattern of a file or directory default
 .SH SYNOPSIS
@@ -405,16 +405,52 @@ greater than
 the data component's stripes are divided into one or more independent RAID
 sets, each containing at most
 .I DATA_STRIPES
-data stripes, each with
+data stripes (or 3 data stripes for
+.BR "--ec 2+" ,
+see below), each with
 .I PARITY_STRIPES
 parity stripes. Each RAID Set is an independent protection domain. For example,
 a 16-stripe RAID0 data component with \fB--ec 8+2\fR is divided into 2 RAID
 Sets of 8+2 (requiring 4 total parity stripes in two independent domains).
 A 15-stripe data component with \fB--ec 8+2\fR is divided into one 8+2 RAID
 set and one 7+2 RAID Set.
+Unless
+.I DATA_STRIPES
+or the stripe count is 1, a RAID Set never has a single data stripe, so with
+.BI "--ec 2+" PARITY_STRIPES
+an odd stripe count puts 3 data stripes into the first RAID Set, e.g. a
+5-stripe data component with
+.B --ec 2+1
+is divided into one 3+1 RAID Set and one 2+1 RAID Set.
 When OST failure domains are configured, the data and parity stripes of each
 RAID Set are allocated in different failure domains, see
 .BR obdfilter.failure_domain (4).
+Without overstriping, a stripe count larger than the number of OSTs is first
+reduced to the number of OSTs, as for a file without EC, and only that stripe
+count is used below.
+If the largest RAID Set does not fit into the OSTs or failure domains with its
+parity stripes, or the data stripes use all OSTs in RAID Sets smaller than
+.IR DATA_STRIPES ,
+the RAID Sets get as many data stripes as fit with the parity stripes, at most
+.I DATA_STRIPES
+and at least 3/4 of it (or of the stripe count if that is smaller).
+There are as many RAID Sets as the data stripes allow with at least 3/4 of
+.I DATA_STRIPES
+each, and the other data stripes are left out.
+If the RAID Sets cannot be that large, the smaller RAID Sets are kept if they
+fit, otherwise the file creation fails with
+.BR ENOSPC .
+For example,
+.B -c 16 --ec 8+2
+is created as 7+2 with 9 OSTs and as two 6+2 RAID Sets with 12 OSTs, and fails
+with 7 OSTs.
+With
+.B --ec 2+
+an odd stripe count may also lose one data stripe.
+The OSTs used by overlapping components of other mirrors are not counted
+for the data stripes, and if fewer than 3/4 of the data stripes can be placed
+when the file is created, it fails with
+.BR ENOSPC .
 .PP
 The
 .I DATA_STRIPES
