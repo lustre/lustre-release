@@ -1779,6 +1779,14 @@ out_fatal:
 			((struct sockaddr_in *)
 			 &conn->ksnc_peeraddr)->sin_addr.s_addr;
 	} else {
+		/* a kernel LNet peer always uses LNET_PID_LUSTRE */
+		if (hello->kshm_src_pid != LNET_PID_LUSTRE) {
+			rc = -EPROTO;
+			CERROR("Expecting a HELLO hdr with PID %u, but got %u from %pISc: rc = %d\n",
+			       LNET_PID_LUSTRE, hello->kshm_src_pid,
+			       &conn->ksnc_peeraddr, rc);
+			return rc;
+		}
 		recv_id.nid = hello->kshm_src_nid;
 		recv_id.pid = hello->kshm_src_pid;
 	}
