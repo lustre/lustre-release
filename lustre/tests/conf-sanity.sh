@@ -1760,11 +1760,20 @@ test_32newtarball() {
 }
 # run_test 32newtarball "Create new test_32 disk image tarball for this version"
 
+T32_INDEX_FILE=$TMP/t32_index
+rm -f $T32_INDEX_FILE
+
 #
 # The list of applicable tarballs is returned via the caller's
-# variable "tarballs".
+# variable "tarballs".  A caller passing its $SLOW as $1 gets only one
+# tarball when that is "no" or T32INDEX is set: each such call takes the
+# next image, starting at T32INDEX or the build version.
 #
 t32_check() {
+	local slow=$1
+	local imgs
+	local idx
+
 	[ "$CLIENTONLY" ] && skip "Client-only testing"
 
 	check_versions || skip "do not upgrade with mismatched client/server"
@@ -1781,6 +1790,19 @@ t32_check() {
 			   -name \'disk*-$IMGTYPE.tar.bz2\')
 
 	[ -z "$tarballs" ] && skip "No applicable tarballs found"
+
+	if [[ -n "$slow" && -z "$T32IMAGE" &&
+	      ( "$slow" == "no" || -n "$T32INDEX" ) ]]; then
+		# subtests run in subshells, so the counter is kept in a file
+		[[ -s $T32_INDEX_FILE ]] ||
+			echo ${T32INDEX:-$MDS1_VERSION} > $T32_INDEX_FILE
+		idx=$(< $T32_INDEX_FILE)
+		echo $((idx + 1)) > $T32_INDEX_FILE
+		imgs=($(echo "$tarballs" | tr ' ' '\n' | sort -V))
+		tarballs=${imgs[idx % ${#imgs[@]}]}
+		echo "MDS1_VERSION=$MDS1_VERSION T32INDEX=$idx:" \
+		     "image $((idx % ${#imgs[@]} + 1))/${#imgs[@]}"
+	fi
 }
 
 t32_test_cleanup() {
@@ -1812,6 +1834,7 @@ t32_test_cleanup() {
 		local poolname_list="t32fs-mdt1 t32fs-ost1"
 
 		! $mdt2_is_available || poolname_list+=" t32fs-mdt2"
+		! $ost2_is_available || poolname_list+=" t32fs-ost2"
 
 		for poolname in $poolname_list; do
 			destroy_zpool $facet $poolname
@@ -3255,7 +3278,7 @@ test_32a() {
 	local tarball
 	local rc=0
 
-	t32_check
+	t32_check $SLOW
 	for tarball in $tarballs; do
 		banner "testing $tarball upgrade"
 		t32_test $tarball || let "rc += $?"
@@ -3269,7 +3292,7 @@ test_32b() {
 	local tarball
 	local rc=0
 
-	t32_check
+	t32_check $SLOW
 	for tarball in $tarballs; do
 		banner "testing $tarball upgrade with writeconf"
 		t32_test $tarball writeconf || let "rc += $?"
@@ -3283,7 +3306,7 @@ test_32c() {
 	local tarball
 	local rc=0
 
-	t32_check
+	t32_check $SLOW
 	for tarball in $tarballs; do
 		banner "testing $tarball upgrade with DNE"
 		load_modules
@@ -3298,7 +3321,7 @@ test_32d() {
 	local tarball
 	local rc=0
 
-	t32_check
+	t32_check $SLOW
 	for tarball in $tarballs; do
 		banner "testing $tarball with filter_fid upgrade"
 		ff_convert=yes t32_test $tarball || rc=$?
