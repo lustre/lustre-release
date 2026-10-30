@@ -28,6 +28,7 @@
 #include <linux/list.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+#include <linux/pid_namespace.h>
 
 #include <obd.h>
 #include <obd_class.h>
@@ -1041,7 +1042,9 @@ struct ptlrpc_cli_ctx *gss_sec_lookup_ctx_kr(struct ptlrpc_sec *sec,
 	int coinfo_size;
 	const char *sec_part_flags = "";
 	char svc_flag = '-';
-	pid_t caller_pid;
+	struct pid *refpid = NULL;
+	pid_t caller_pid = 0;
+	unsigned int caller_pidns = 0;
 	struct lnet_nid primary;
 
 	ENTRY;
@@ -1150,41 +1153,59 @@ struct ptlrpc_cli_ctx *gss_sec_lookup_ctx_kr(struct ptlrpc_sec *sec,
 		      sizeof_u64        /* self_nid */ +
 		      sizeof_u32        /* pid */ +
 		      UUID_MAX + 1      /* client_uuid */ +
+		      sizeof_u32        /* pid namespace */ +
 		      1;
 
 	OBD_ALLOC(coinfo, coinfo_size);
 	if (coinfo == NULL)
 		goto out;
 
-	/* Last callout parameter is pid of process whose namespace will be used
-	 * for credentials' retrieval.
+	/* Callout info carries the pid of the process whose namespace will be
+	 * used for credentials' retrieval, and the inode number of its pid
+	 * namespace. Without a reference process (pid 0), the upcall
+	 * does not switch namespaces.
 	 */
 	if (gss_check_upcall_ns) {
 		/* For user's credentials (in which case sec_part_flags is
 		 * empty), use current PID instead of import's reference
 		 * PID to get reference namespace.
 		 */
-		if (sec_part_flags[0] == '\0')
-			caller_pid = current->pid;
-		else
-			caller_pid = imp->imp_sec_refpid;
-	} else {
-		/* Do not switch namespace in gss keyring upcall. */
-		caller_pid = 0;
+		if (sec_part_flags[0] == '\0') {
+			if (current->nsproxy)
+				refpid = task_pid(current);
+		} else {
+			refpid = imp->imp_sec_refpid;
+		}
+	}
+
+	if (refpid) {
+		bool alive;
+
+		rcu_read_lock();
+		alive = pid_task(refpid, PIDTYPE_PID) != NULL;
+		rcu_read_unlock();
+		if (!alive) {
+			CERROR("%s: namespace reference process %d exited: rc = %d\n",
+			       imp->imp_obd->obd_name, pid_nr(refpid), -ESRCH);
+			GOTO(out_coinfo, ctx = ERR_PTR(-ESRCH));
+		}
+		caller_pid = pid_nr(refpid);
+		caller_pidns = ns_of_pid(refpid)->ns.inum;
 	}
 
 	LNetLocalPrimaryNID(&primary);
 
 	/* FIXME !! Needs to support larger NIDs */
 	snprintf(coinfo, coinfo_size,
-		 "%d:%s:%u:%u:%s:%c:%d:%#llx:%s:%#llx:%d:%s",
+		 "%d:%s:%u:%u:%s:%c:%d:%#llx:%s:%#llx:%d:%s:%u",
 		 sec->ps_id, sec2gsec(sec)->gs_mech->gm_name,
 		 vcred->vc_uid, vcred->vc_gid,
 		 sec_part_flags, svc_flag, import_to_gss_svc(imp),
 		 lnet_nid_to_nid4(&imp->imp_connection->c_peer.nid),
 		 imp->imp_obd->obd_name,
 		 lnet_nid_to_nid4(&primary),
-		 caller_pid, obd_uuid2str(&imp->imp_obd->obd_uuid));
+		 caller_pid, obd_uuid2str(&imp->imp_obd->obd_uuid),
+		 caller_pidns);
 
 	CDEBUG(D_SEC, "requesting key for %s\n", desc);
 

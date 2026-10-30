@@ -200,7 +200,7 @@ struct obd_import {
 	struct ptlrpc_sec	 *imp_sec;
 	rwlock_t		  imp_sec_lock;
 	time64_t		  imp_sec_expire;
-	pid_t			  imp_sec_refpid;
+	struct pid		 *imp_sec_refpid;
 
 	/* Wait queue for those who need to wait for recovery completion */
 	wait_queue_head_t	  imp_recovery_waitq;

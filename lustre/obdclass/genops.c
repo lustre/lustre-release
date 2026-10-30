@@ -1355,6 +1355,7 @@ static void obd_zombie_import_free(struct obd_import *imp)
 	LASSERTF(atomic_read(&imp->imp_reqs) == 0, "%s: imp_reqs = %d\n",
 		 imp->imp_obd->obd_name, atomic_read(&imp->imp_reqs));
 	class_decref(imp->imp_obd, "import", imp);
+	put_pid(imp->imp_sec_refpid);
 	OBD_FREE_PTR(imp);
 	EXIT;
 }
@@ -1438,10 +1439,15 @@ struct obd_import *class_new_import(struct obd_device *obd)
 	init_waitqueue_head(&imp->imp_recovery_waitq);
 	INIT_WORK(&imp->imp_zombie_work, obd_zombie_imp_cull);
 
-	if (curr_pid_ns && curr_pid_ns->child_reaper)
-		imp->imp_sec_refpid = curr_pid_ns->child_reaper->pid;
-	else
-		imp->imp_sec_refpid = 1;
+	/* Do not use curr_pid_ns->child_reaper: pid_ns_for_children is not
+	 * necessarily the active namespace of the caller, and child_reaper is
+	 * not cleared when the namespace init exits. Look pid 1 up instead.
+	 */
+	if (curr_pid_ns) {
+		rcu_read_lock();
+		imp->imp_sec_refpid = get_pid(find_pid_ns(1, curr_pid_ns));
+		rcu_read_unlock();
+	}
 
 	refcount_set(&imp->imp_refcount, 2);
 	atomic_set(&imp->imp_unregistering, 0);

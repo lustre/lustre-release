@@ -98,6 +98,7 @@ struct keyring_upcall_param {
 			kup_is_ost:1;
 	uint32_t        kup_pid;
 	char		kup_cluuid[UUID_MAX];
+	uint32_t	kup_pidns;
 };
 
 /****************************************
@@ -842,11 +843,12 @@ static int lgssc_kr_negotiate(key_serial_t keyid, struct lgss_cred *cred,
  *  [9]: self_nid        (uint64)
  *  [10]: pid            (uint)
  *  [11]: client uuid    (string)
+ *  [12]: pid ns inode   (uint)
  */
 static int parse_callout_info(const char *coinfo,
                               struct keyring_upcall_param *uparam)
 {
-	const int nargs = 12;
+	const int nargs = 13;
 	const int nargs_min = 11; /* for compatibility with older kernel code */
 	char buf[1024];
 	char *string = buf;
@@ -881,10 +883,10 @@ static int parse_callout_info(const char *coinfo,
 	for (; i < nargs; i++)
 		data[i] = NULL;
 
-	logmsg(LL_TRACE, "components: %s,%s,%s,%s,%s,%c,%s,%s,%s,%s,%s,%s\n",
+	logmsg(LL_TRACE, "components: %s,%s,%s,%s,%s,%c,%s,%s,%s,%s,%s,%s,%s\n",
 	       data[0], data[1], data[2], data[3], data[4], data[5][0],
 	       data[6], data[7], data[8], data[9], data[10],
-	       data[11] ?: "<unset>");
+	       data[11] ?: "<unset>", data[12] ?: "<unset>");
 
 	uparam->kup_secid = strtol(data[0], NULL, 0);
 	snprintf(uparam->kup_mech, sizeof(uparam->kup_mech), "%s", data[1]);
@@ -907,17 +909,19 @@ static int parse_callout_info(const char *coinfo,
 			 data[11]);
 	else
 		uparam->kup_cluuid[0] = '\0';
+	uparam->kup_pidns = data[12] ? strtoul(data[12], NULL, 0) : 0;
 
 	logmsg(LL_DEBUG, "parse call out info: secid %d, mech %s, ugid %u:%u, "
 	       "is_root %d, is_mdt %d, is_ost %d, svc type %c, svc %d, "
 	       "nid 0x%"PRIx64", tgt %s, self nid 0x%"PRIx64", pid %d, "
-	       "uuid %s\n",
+	       "uuid %s, pidns %u\n",
 	       uparam->kup_secid, uparam->kup_mech,
 	       uparam->kup_uid, uparam->kup_gid,
 	       uparam->kup_is_root, uparam->kup_is_mdt, uparam->kup_is_ost,
 	       uparam->kup_svc_type, uparam->kup_svc, uparam->kup_nid,
 	       uparam->kup_tgt, uparam->kup_selfnid, uparam->kup_pid,
-	       uparam->kup_cluuid[0] != '\0' ? uparam->kup_cluuid : "<unset>");
+	       uparam->kup_cluuid[0] != '\0' ? uparam->kup_cluuid : "<unset>",
+	       uparam->kup_pidns);
 	return 0;
 }
 
@@ -948,16 +952,64 @@ out:
 	fclose(file);
 }
 
-static int associate_with_ns(char *path)
+/*
+ * Check whether the process designated in the callout info is in another
+ * mount namespace, and if so open this namespace.
+ * Return 1 and set \a ns_fd if the namespace is different, 0 if it is the
+ * same, -1 on error.
+ */
+static int open_caller_mnt_ns(struct keyring_upcall_param *kup, int *ns_fd)
 {
-	int fd, rc = -1;
+	struct stat self_ns, caller_ns, st;
+	char path[PATH_MAX];
+	int dir_fd, rc = -1;
 
-	fd = open(path, O_RDONLY);
-	if (fd != -1) {
-		rc = setns(fd, 0);
-		close(fd);
+	snprintf(path, sizeof(path), "/proc/%u", kup->kup_pid);
+	dir_fd = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (dir_fd == -1) {
+		logmsg(LL_DEBUG, "cannot open %s: %s\n", path, strerror(errno));
+		return -1;
 	}
 
+	if (kup->kup_pidns) {
+		if (fstatat(dir_fd, "ns/pid", &st, 0)) {
+			logmsg(LL_DEBUG, "cannot stat %s/ns/pid: %s\n",
+			       path, strerror(errno));
+			goto out;
+		}
+		if (st.st_ino != kup->kup_pidns) {
+			logmsg(LL_ERR,
+			       "pid %u: pid namespace %llu, expected %u\n",
+			       kup->kup_pid, (unsigned long long)st.st_ino,
+			       kup->kup_pidns);
+			goto out;
+		}
+	}
+
+	if (stat("/proc/self/ns/mnt", &self_ns)) {
+		logmsg(LL_DEBUG, "cannot stat /proc/self/ns/mnt: %s\n",
+		       strerror(errno));
+		goto out;
+	}
+	if (fstatat(dir_fd, "ns/mnt", &caller_ns, 0)) {
+		logmsg(LL_DEBUG, "cannot stat %s/ns/mnt: %s\n",
+		       path, strerror(errno));
+		goto out;
+	}
+	if (caller_ns.st_ino == self_ns.st_ino) {
+		rc = 0;
+		goto out;
+	}
+
+	*ns_fd = openat(dir_fd, "ns/mnt", O_RDONLY | O_CLOEXEC);
+	if (*ns_fd == -1) {
+		logmsg(LL_DEBUG, "cannot open %s/ns/mnt: %s\n",
+		       path, strerror(errno));
+		goto out;
+	}
+	rc = 1;
+out:
+	close(dir_fd);
 	return rc;
 }
 
@@ -1033,11 +1085,9 @@ int main(int argc, char *argv[])
 	int reply_fd[2] = { -1, -1 };
 	struct lgss_mech_type *mech;
 	struct lgss_cred *cred;
-	char path[PATH_MAX] = "";
+	int ns_fd = -1;
 	int other_ns = 0;
 	int rc = 0, opt;
-	struct stat parent_ns = { .st_ino = 0 };
-	struct stat caller_ns = { .st_ino = 0 };
 
 	static struct option long_opts[] = {
 		{ .name = "realm", .has_arg = required_argument, .val = 'R'},
@@ -1168,19 +1218,16 @@ int main(int argc, char *argv[])
 	 * with current namespace.
 	 */
 	if (uparam.kup_pid) {
-		snprintf(path, sizeof(path), "/proc/%d/ns/mnt", getpid());
-		if (stat(path, &parent_ns)) {
-			logmsg(LL_DEBUG, "cannot stat %s: %s\n",
-			       path, strerror(errno));
-		} else {
-			snprintf(path, sizeof(path), "/proc/%d/ns/mnt",
-				 uparam.kup_pid);
-			if (stat(path, &caller_ns))
-				logmsg(LL_DEBUG, "cannot stat %s: %s\n",
-				       path, strerror(errno));
-			else if (caller_ns.st_ino != parent_ns.st_ino)
-				other_ns = 1;
+		rc = open_caller_mnt_ns(&uparam, &ns_fd);
+		if (rc == 1) {
+			other_ns = 1;
+		} else if (rc < 0 && uparam.kup_pidns) {
+			logmsg(LL_ERR,
+			       "key %08x: cannot get namespace of pid %d\n",
+			       keyid, uparam.kup_pid);
+			return 1;
 		}
+		rc = 0;
 	}
 
 	if (!cred->lc_root_flags) {
@@ -1225,7 +1272,7 @@ int main(int argc, char *argv[])
 			close(reply_fd[1]); /* close unsed write end */
 			reply_fd[1] = -1;
 
-			if (associate_with_ns(path) != 0) {
+			if (setns(ns_fd, CLONE_NEWNS) != 0) {
 				logmsg(LL_ERR,
 				       "failed to attach to pid %d namespace: "
 				       "%s\n", uparam.kup_pid, strerror(errno));
@@ -1340,6 +1387,7 @@ out_pipe:
 		close(req_fd[1]);
 		close(reply_fd[0]);
 		close(reply_fd[1]);
+		close(ns_fd);
 		lgss_fini(cred);
 		return rc;
 	} else {
