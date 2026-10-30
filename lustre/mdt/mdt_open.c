@@ -1510,7 +1510,12 @@ int mdt_reint_open(struct mdt_thread_info *info, struct mdt_lock_handle *lhc)
 	ma->ma_need = MA_INODE;
 	ma->ma_valid = 0;
 
-	LASSERT(info->mti_pill->rc_fmt == &RQF_LDLM_INTENT_OPEN);
+	/* mdt_reint_open() only handles the open intent, whose request format
+	 * carries RMF_DLM_REP fetched just below.  Reject a request that
+	 * reaches it with any other format before fetching that field.
+	 */
+	if (unlikely(info->mti_pill->rc_fmt != &RQF_LDLM_INTENT_OPEN))
+		RETURN(err_serious(-EPROTO));
 	ldlm_rep = req_capsule_server_get(info->mti_pill, &RMF_DLM_REP);
 
 	msg_flags = lustre_msg_get_flags(req->rq_reqmsg);

@@ -43,8 +43,37 @@ static int mdt_getxattr_pack_reply(struct mdt_thread_info *info)
 
 	valid = info->mti_body->mbo_valid & (OBD_MD_FLXATTR | OBD_MD_FLXATTRLS);
 
+	/* This handler serves both the plain getxattr reply (a single xattr or
+	 * the name list, using RMF_EADATA) and the intent "get all xattrs"
+	 * reply (using RMF_EAVALS).  Only OBD_MD_FLXATTRALL fills RMF_EAVALS,
+	 * and that field is present only in the intent reply format, so the
+	 * requested operation and the reply format must agree.  Reject a
+	 * request whose mbo_valid does not match the reply format, which
+	 * would otherwise size a field absent from the format or leave a
+	 * server field unsized in req_capsule_server_pack().
+	 */
+	if ((valid == OBD_MD_FLXATTRALL) !=
+	    !!req_capsule_has_field(pill, &RMF_EAVALS, RCL_SERVER)) {
+		DEBUG_REQ(D_ERROR, req,
+			  "%s: getxattr valid %#llx does not match reply format",
+			  mdt_obd_name(info->mti_mdt),
+			  info->mti_body->mbo_valid);
+		RETURN(-EPROTO);
+	}
+
 	/* Determine how many bytes we need */
 	if (valid == OBD_MD_FLXATTR) {
+		/* A getxattr by name needs the name field in the request.  The
+		 * intent getxattr format (RQF_LDLM_INTENT_GETXATTR) has no
+		 * RMF_NAME, so a request asking for a single named xattr over
+		 * that format would fetch an absent field; reject it first.
+		 */
+		if (!req_capsule_has_field(pill, &RMF_NAME, RCL_CLIENT)) {
+			DEBUG_REQ(D_ERROR, req,
+				  "%s: getxattr by name without a name field",
+				  mdt_obd_name(info->mti_mdt));
+			RETURN(-EPROTO);
+		}
 		xattr_name = req_capsule_client_get(pill, &RMF_NAME);
 		if (!xattr_name)
 			RETURN(-EFAULT);

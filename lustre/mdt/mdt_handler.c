@@ -5299,6 +5299,12 @@ int mdt_intent_lock_replace(struct mdt_thread_info *info,
 			result = -ESTALE;
 		}
 		lh->mlh_reg_lh.cookie = 0;
+		/* A remote-object intent holds its lock in mlh_rreg_lh; this
+		 * path resolves only the local reg lock, so release the remote
+		 * lock here as well before returning.
+		 */
+		if (lustre_handle_is_used(&lh->mlh_rreg_lh))
+			mdt_object_unlock(info, NULL, lh, 1);
 		RETURN(result);
 	}
 
@@ -5516,6 +5522,12 @@ static int mdt_intent_getattr(enum ldlm_intent_flags it_opc,
 	if (!mdt_get_disposition(ldlm_rep, DISP_LOOKUP_POS) ||
 	    ldlm_rep->lock_policy_res2) {
 		lhc->mlh_reg_lh.cookie = 0ull;
+		/* A getattr on a remote object can hold a remote lock in
+		 * mlh_rreg_lh; release it on this abort path as well, alongside
+		 * the local reg lock cleared above.
+		 */
+		if (lustre_handle_is_used(&lhc->mlh_rreg_lh))
+			mdt_object_unlock(info, NULL, lhc, 1);
 		/* Return error code immediately to stop batched statahead. */
 		GOTO(out_ucred, rc = info->mti_batch_env ? rc :
 				     ELDLM_LOCK_ABORTED);

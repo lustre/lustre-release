@@ -1543,6 +1543,22 @@ static int mdt_create_unpack(struct mdt_thread_info *info)
 	rr->rr_fid2 = &rec->cr_fid2;
 	rr->rr_layout_ver = rec->cr_layout_ver;
 	attr->la_mode = rec->cr_mode;
+	/* The create mode must name a file type that object creation can map
+	 * (dt_mode_to_dft()); reject a mode whose S_IFMT is missing or names
+	 * an unsupported type before it reaches the create.
+	 */
+	switch (attr->la_mode & S_IFMT) {
+	case S_IFREG:
+	case S_IFDIR:
+	case S_IFLNK:
+	case S_IFCHR:
+	case S_IFBLK:
+	case S_IFIFO:
+	case S_IFSOCK:
+		break;
+	default:
+		RETURN(-EINVAL);
+	}
 	attr->la_rdev  = rec->cr_rdev;
 	attr->la_uid   = rec->cr_fsuid;
 	attr->la_gid   = rec->cr_fsgid;
@@ -1931,7 +1947,11 @@ static int mdt_open_unpack(struct mdt_thread_info *info)
 	rr->rr_fid2   = &rec->cr_fid2;
 	rr->rr_layout_ver = rec->cr_layout_ver;
 	rr->rr_open_handle = &rec->cr_open_handle_old;
-	attr->la_mode = rec->cr_mode;
+	/* An open with O_CREAT only ever creates a regular file, so force the
+	 * file type in the mode (dt_mode_to_dft() maps it during the create)
+	 * and keep only the permission bits from the request.
+	 */
+	attr->la_mode = (rec->cr_mode & ~S_IFMT) | S_IFREG;
 	attr->la_rdev  = rec->cr_rdev;
 	attr->la_uid   = rec->cr_fsuid;
 	attr->la_gid   = rec->cr_fsgid;
