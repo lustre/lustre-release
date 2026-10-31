@@ -541,9 +541,12 @@ struct client_obd {
 
 	atomic_t		cl_resends; /* resend count */
 
-	/* ptlrpc work for writeback in ptlrpcd context */
+	/* writeback and LRU work, run on the submitter's CPT */
 	struct work_struct	cl_writeback_work;
 	struct work_struct	cl_lru_work;
+	/* requests to run the work above, see osc_cache_work_queue() */
+	atomic_t		cl_writeback_queued;
+	atomic_t		cl_lru_queued;
 	struct mutex		cl_quota_mutex;
 	/* quota IDs/types that have exceeded quota */
 	struct xarray		cl_quota_exceeded_ids;

@@ -470,19 +470,19 @@ static int osc_cache_too_much(struct client_obd *cli)
 
 void lru_queue_work(struct work_struct *work)
 {
-	struct client_obd *cli;
+	struct client_obd *cli = container_of(work, struct client_obd,
+					      cl_lru_work);
 	int count;
 	struct lu_env *env;
 	__u16 refcheck;
 	bool queue = false;
 
+	osc_cache_work_start(&cli->cl_lru_queued);
 	env = cl_env_get(&refcheck);
 	if (IS_ERR(env)) {
 		queue = true;
 		goto exit;
 	}
-
-	cli = container_of(work, struct client_obd, cl_lru_work);
 
 	CDEBUG(D_CACHE, "%s: run LRU work for client obd\n", cli_name(cli));
 	count = osc_cache_too_much(cli);
@@ -497,7 +497,8 @@ void lru_queue_work(struct work_struct *work)
 	cl_env_put(env, &refcheck);
 exit:
 	if (queue)
-		schedule_work(work);
+		atomic_inc(&cli->cl_lru_queued);
+	osc_cache_work_done(work, &cli->cl_lru_queued);
 }
 
 void osc_lru_add_batch(struct client_obd *cli, struct list_head *plist)
@@ -537,7 +538,8 @@ void osc_lru_add_batch(struct client_obd *cli, struct list_head *plist)
 
 		/* the batched wake-up below only ever covers @cli */
 		if (waitqueue_active(&osc_lru_waitq))
-			schedule_work(&pcli->cl_lru_work);
+			osc_cache_work_queue(&pcli->cl_lru_work,
+					     &pcli->cl_lru_queued);
 	}
 
 	if (npages > 0) {
@@ -549,7 +551,8 @@ void osc_lru_add_batch(struct client_obd *cli, struct list_head *plist)
 		spin_unlock(&cli->cl_lru_list_lock);
 
 		if (waitqueue_active(&osc_lru_waitq)) {
-			schedule_work(&cli->cl_lru_work);
+			osc_cache_work_queue(&cli->cl_lru_work,
+					     &cli->cl_lru_queued);
 			CDEBUG(D_CACHE,
 			       "%s: cli %pK add LRU: i%ld/b%ld/u%ld/l%ld/m%ld %ld\n",
 			       cli_name(cli), cli,
@@ -590,7 +593,7 @@ static void osc_lru_add(struct client_obd *cli, struct osc_page *opg)
 
 	/* a reader may wait in osc_lru_alloc() for this page's slot */
 	if (waitqueue_active(&osc_lru_waitq))
-		schedule_work(&cli->cl_lru_work);
+		osc_cache_work_queue(&cli->cl_lru_work, &cli->cl_lru_queued);
 }
 
 static void __osc_lru_del(struct client_obd *cli, struct osc_page *opg)
@@ -635,7 +638,8 @@ static void osc_lru_del(struct osc_page *opg)
 		if (!mlocked) {
 			osc_lru_unreserve(cli, npgs);
 			if (osc_cache_too_much(cli))
-				schedule_work(&cli->cl_lru_work);
+				osc_cache_work_queue(&cli->cl_lru_work,
+						     &cli->cl_lru_queued);
 		}
 	} else {
 		LASSERT(list_empty(&opg->ops_lru));
@@ -1111,7 +1115,8 @@ static long osc_lru_reclaim(struct client_obd *cli, unsigned long npages)
 		CDEBUG(D_CACHE, "%s: reclaimed %ld/%ld pages from LRU\n",
 		       cli_name(cli), rc, npages);
 		if (osc_cache_too_much(cli) > 0)
-			schedule_work(&cli->cl_lru_work);
+			osc_cache_work_queue(&cli->cl_lru_work,
+					     &cli->cl_lru_queued);
 		shrank = rc;
 		GOTO(out, rc);
 	} else if (rc > 0) {
@@ -1283,7 +1288,8 @@ again:
 		 * Trigger writeback in the hope some LRU slot could
 		 * be freed.
 		 */
-		schedule_work(&cli->cl_writeback_work);
+		osc_cache_work_queue(&cli->cl_writeback_work,
+				     &cli->cl_writeback_queued);
 	}
 
 	while (c >= npages) {
@@ -1316,7 +1322,7 @@ again:
 		CDEBUG(D_CACHE, "%s: queue LRU, left: %lu/%ld.\n",
 		       cli_name(cli), atomic_long_read(cli->cl_lru_left),
 		       max_pages);
-		schedule_work(&cli->cl_lru_work);
+		osc_cache_work_queue(&cli->cl_lru_work, &cli->cl_lru_queued);
 	}
 
 	return reserved;
@@ -1479,7 +1485,7 @@ void osc_dec_unstable_pages(struct ptlrpc_request *req)
 	LASSERT(unstable_count >= 0);
 
 	if (waitqueue_active(&osc_lru_waitq))
-		schedule_work(&cli->cl_lru_work);
+		osc_cache_work_queue(&cli->cl_lru_work, &cli->cl_lru_queued);
 }
 
 /**

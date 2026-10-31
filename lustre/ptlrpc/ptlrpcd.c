@@ -165,6 +165,25 @@ ptlrpcd_select_pc(struct ptlrpc_request *req)
 	return &pd->pd_threads[idx];
 }
 
+/**
+ * ptlrpcd_cpt_current() - CPT of the ptlrpcd threads serving this CPU
+ *
+ * This is the CPT whose threads ptlrpcd_add_req() picks from here: the
+ * current CPT, unless ptlrpcd_cpts keeps ptlrpcd off it.
+ *
+ * Return: CPT number
+ */
+int ptlrpcd_cpt_current(void)
+{
+	int cpt = cfs_cpt_current(cfs_cpt_tab, 1);
+
+	if (!ptlrpcds_cpt_idx)
+		return cpt;
+
+	return ptlrpcds[ptlrpcds_cpt_idx[cpt]]->pd_cpt;
+}
+EXPORT_SYMBOL(ptlrpcd_cpt_current);
+
 /*
  * Return transferred RPCs count.
  */

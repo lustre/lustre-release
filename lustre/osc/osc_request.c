@@ -37,6 +37,7 @@
 atomic_t osc_pool_req_count;
 unsigned int osc_reqpool_maxreqcount;
 struct ptlrpc_request_pool *osc_rq_pool;
+struct workqueue_struct **osc_cache_wq;
 
 /* max memory used for request pool, unit is MB */
 static unsigned int osc_reqpool_mem_max = 5;
@@ -4990,21 +4991,24 @@ out:
 
 static void brw_queue_work(struct work_struct *work)
 {
-	struct client_obd *cli;
+	struct client_obd *cli = container_of(work, struct client_obd,
+					      cl_writeback_work);
 	__u16 refcheck;
 	struct lu_env *env;
 
+	osc_cache_work_start(&cli->cl_writeback_queued);
 	env = cl_env_get(&refcheck);
 	if (IS_ERR(env)) {
-		schedule_work(work);
-		return;
+		atomic_inc(&cli->cl_writeback_queued);
+		goto out;
 	}
 
-	cli = container_of(work, struct client_obd, cl_writeback_work);
 	CDEBUG(D_CACHE, "Run writeback work for client obd %p.\n", cli);
 
 	osc_io_unplug(env, cli, NULL);
 	cl_env_put(env, &refcheck);
+out:
+	osc_cache_work_done(work, &cli->cl_writeback_queued);
 }
 
 int osc_setup_common(struct obd_device *obd, struct lustre_cfg *lcfg)
@@ -5025,6 +5029,8 @@ int osc_setup_common(struct obd_device *obd, struct lustre_cfg *lcfg)
 
 	INIT_WORK(&cli->cl_writeback_work, brw_queue_work);
 	INIT_WORK(&cli->cl_lru_work, lru_queue_work);
+	atomic_set(&cli->cl_writeback_queued, 0);
+	atomic_set(&cli->cl_lru_queued, 0);
 
 	rc = osc_quota_setup(obd);
 	if (rc)
@@ -5179,6 +5185,50 @@ bool osc_page_cache_shrink_enabled = true;
 
 static struct shrinker *osc_cache_shrinker;
 
+static void osc_cache_wq_fini(void)
+{
+	int ncpt = cfs_cpt_number(cfs_cpt_tab);
+	int i;
+
+	if (!osc_cache_wq)
+		return;
+
+	for (i = 0; i < ncpt; i++)
+		if (osc_cache_wq[i])
+			destroy_workqueue(osc_cache_wq[i]);
+	OBD_FREE_PTR_ARRAY(osc_cache_wq, ncpt);
+	osc_cache_wq = NULL;
+}
+
+/* one workqueue per CPT keeps the work on the submitter's CPT, as ptlrpcd
+ * did; it may be needed to reclaim memory, hence WQ_MEM_RECLAIM
+ */
+static int osc_cache_wq_init(void)
+{
+	int ncpt = cfs_cpt_number(cfs_cpt_tab);
+	char name[16];
+	int i;
+
+	OBD_ALLOC_PTR_ARRAY(osc_cache_wq, ncpt);
+	if (!osc_cache_wq)
+		return -ENOMEM;
+
+	for (i = 0; i < ncpt; i++) {
+		struct workqueue_struct *wq;
+
+		snprintf(name, sizeof(name), "osc_cache_%d", i);
+		wq = cfs_cpt_bind_workqueue(name, cfs_cpt_tab,
+					    WQ_MEM_RECLAIM, i, 0);
+		if (IS_ERR(wq)) {
+			osc_cache_wq_fini();
+			return PTR_ERR(wq);
+		}
+		osc_cache_wq[i] = wq;
+	}
+
+	return 0;
+}
+
 static int __init osc_init(void)
 {
 	unsigned int reqpool_size;
@@ -5202,9 +5252,13 @@ static int __init osc_init(void)
 	if (rc)
 		RETURN(rc);
 
+	rc = osc_cache_wq_init();
+	if (rc)
+		GOTO(out_kmem, rc);
+
 	osc_cache_shrinker = ll_shrinker_alloc(0, "osc_cache");
 	if (IS_ERR(osc_cache_shrinker))
-		GOTO(out_kmem, rc = PTR_ERR(osc_cache_shrinker));
+		GOTO(out_cache_wq, rc = PTR_ERR(osc_cache_shrinker));
 
 	osc_cache_shrinker->count_objects = osc_cache_shrink_count;
 	osc_cache_shrinker->scan_objects = osc_cache_shrink_scan;
@@ -5254,6 +5308,8 @@ out_req_pool:
 	ptlrpc_free_rq_pool(osc_rq_pool);
 out_shrinker:
 	ll_shrinker_free(osc_cache_shrinker);
+out_cache_wq:
+	osc_cache_wq_fini();
 out_kmem:
 	lu_kmem_fini(osc_caches);
 
@@ -5265,6 +5321,7 @@ static void __exit osc_exit(void)
 	class_unregister_type(LUSTRE_OSC_NAME);
 	ptlrpc_free_rq_pool(osc_rq_pool);
 	ll_shrinker_free(osc_cache_shrinker);
+	osc_cache_wq_fini();
 	lu_kmem_fini(osc_caches);
 }
 
