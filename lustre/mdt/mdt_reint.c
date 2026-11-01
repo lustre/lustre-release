@@ -2909,13 +2909,19 @@ lock_parent:
 	 * turn into an inode migration later on.  A directory has no other
 	 * names, and UPDATE on it would block every create and unlink
 	 * inside it for the whole migration.
+	 *
+	 * A namespace-only migration (the default when restriping) keeps the
+	 * inode but rewrites its linkEA, and mdt_migrate_links_lock() doesn't
+	 * lock the other link parents for it, so take UPDATE then too.
 	 */
+	if (!S_ISDIR(lu_object_attr(&sobj->mot_obj)))
+		ibits |= MDS_INODELOCK_UPDATE;
 	if (!info->mti_spec.sp_migrate_nsonly &&
 	    !S_ISDIR(lu_object_attr(&sobj->mot_obj))) {
 		/* HSM restore holds EX LAYOUT until the restore completes */
 		if (mdt_hsm_restore_is_running(info, mdt_object_fid(sobj)))
 			GOTO(unlock_links, rc = -EBUSY);
-		ibits |= MDS_INODELOCK_UPDATE | MDS_INODELOCK_LAYOUT;
+		ibits |= MDS_INODELOCK_LAYOUT;
 	}
 	rc = mdt_rename_source_lock(info, spobj, sobj, lhs, lhl, ibits);
 	if (rc)
