@@ -1567,6 +1567,7 @@ static int lov_conf_set(const struct lu_env *env, struct cl_object *obj,
 {
 	struct lov_stripe_md *lsm = NULL;
 	struct lov_object *lov = cl2lov(obj);
+	bool unlocked;
 	int result = 0;
 
 	ENTRY;
@@ -1603,6 +1604,15 @@ static int lov_conf_set(const struct lu_env *env, struct cl_object *obj,
 	LASSERT(conf->coc_opc == OBJECT_CONF_SET);
 
 	/*
+	 * A layout from a reply that no layout lock covers can't be revoked
+	 * by the MDT, e.g. when the file is migrated to a new FID that keeps
+	 * the same stripes. Apply it, but keep it invalid until a layout lock
+	 * covers it, so the object of the new FID can take its stripes over
+	 * in lov_init_sub().
+	 */
+	unlocked = lsm && !conf->coc_lock;
+
+	/*
 	 * don't apply old layouts which can be brought
 	 * if returned w/o ldlm lock.
 	 * XXX: can we rollback in case of recovery?
@@ -1631,7 +1641,8 @@ static int lov_conf_set(const struct lu_env *env, struct cl_object *obj,
 	     (lov->lo_lsm->lsm_entries[0]->lsme_pattern ==
 	      lsm->lsm_entries[0]->lsme_pattern))) {
 		/* same version of layout */
-		clear_bit(LO_LAYOUT_INVALID, &lov->lo_obj_flags);
+		if (!unlocked)
+			clear_bit(LO_LAYOUT_INVALID, &lov->lo_obj_flags);
 		GOTO(out, result = 0);
 	}
 
@@ -1647,7 +1658,7 @@ static int lov_conf_set(const struct lu_env *env, struct cl_object *obj,
 	}
 
 	result = lov_layout_change(env, lov, lsm, conf);
-	if (result)
+	if (result || unlocked)
 		set_bit(LO_LAYOUT_INVALID, &lov->lo_obj_flags);
 	else
 		clear_bit(LO_LAYOUT_INVALID, &lov->lo_obj_flags);
