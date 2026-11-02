@@ -98,6 +98,8 @@ struct lnet_rsp_tracker {
 	struct list_head rspt_on_list;
 	/* cpt to lock */
 	int rspt_cpt;
+	/* protects rspt_next_hop_nid; senders hold only their own net lock */
+	spinlock_t rspt_lock;
 	/* nid of next hop */
 	struct lnet_nid rspt_next_hop_nid;
 	/* deadline of the REPLY/ACK */
@@ -2288,6 +2290,16 @@ struct lnet {
 	 * based on the mdh cookie.
 	 */
 	struct list_head		**ln_mt_rstq;
+	/*
+	 * Deadline of the head of each ln_mt_rstq as the monitor thread last
+	 * saw it, or 0 for "unknown, scan it". Private to that thread: it
+	 * lets it skip a queue with nothing to expire without taking the
+	 * resource lock, and costs the sending path nothing. Entries are
+	 * queued in deadline order, so a head that changed behind the
+	 * monitor's back only ever has a later deadline than the value kept
+	 * here, which is why a timeout cannot be missed.
+	 */
+	ktime_t				**ln_mt_rstq_deadline;
 	/*
 	 * A response tracker becomes a zombie when the associated MD is queued
 	 * for unlink before the response tracker is detached from the MD. An

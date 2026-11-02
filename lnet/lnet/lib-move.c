@@ -1854,10 +1854,11 @@ lnet_handle_send(struct lnet_send_data *sd)
 	if (msg->msg_md) {
 		rspt = msg->msg_md->md_rspt_ptr;
 		if (rspt) {
-			rspt->rspt_next_hop_nid =
-				msg->msg_txpeer->lpni_nid;
+			spin_lock(&rspt->rspt_lock);
+			rspt->rspt_next_hop_nid = msg->msg_txpeer->lpni_nid;
+			spin_unlock(&rspt->rspt_lock);
 			CDEBUG(D_NET, "rspt_next_hop_nid = %s\n",
-			       libcfs_nidstr(&rspt->rspt_next_hop_nid));
+			       libcfs_nidstr(&msg->msg_txpeer->lpni_nid));
 		}
 	}
 
@@ -3114,19 +3115,34 @@ struct lnet_mt_event_info {
 	struct lnet_nid mt_nid;
 };
 
-/* called with res_lock held */
-void
+/* Remember the head's deadline for the next pass. Monitor thread only,
+ * under the resource lock of @cpt.
+ */
+static void
+lnet_rstq_deadline_save(int cpt)
+{
+	struct lnet_rsp_tracker *head;
+
+	head = list_first_entry_or_null(the_lnet.ln_mt_rstq[cpt],
+					struct lnet_rsp_tracker, rspt_on_list);
+	*the_lnet.ln_mt_rstq_deadline[cpt] = head ? head->rspt_deadline : 0;
+}
+
+/* Called with res_lock held. Unlinks the response tracker and returns it;
+ * the caller frees it after dropping the lock.
+ */
+struct lnet_rsp_tracker *
 lnet_detach_rsp_tracker(struct lnet_libmd *md, int cpt)
 {
 	struct lnet_rsp_tracker *rspt;
 
 	/*
 	 * msg has a refcount on the MD so the MD is not going away.
-	 * The rspt queue for the cpt is protected by
-	 * the lnet_net_lock(cpt). cpt is the cpt of the MD cookie.
+	 * The rspt queue for the cpt is protected by the lnet_res_lock(cpt),
+	 * held by the caller. cpt is the cpt of the MD cookie.
 	 */
 	if (!md->md_rspt_ptr)
-		return;
+		return NULL;
 
 	rspt = md->md_rspt_ptr;
 
@@ -3135,24 +3151,13 @@ lnet_detach_rsp_tracker(struct lnet_libmd *md, int cpt)
 
 	md->md_rspt_ptr = NULL;
 
-	if (LNetMDHandleIsInvalid(rspt->rspt_mdh)) {
-		/*
-		 * The monitor thread has invalidated this handle because the
-		 * response timed out, but it failed to lookup the MD. That
-		 * means this response tracker is on the zombie list. We can
-		 * safely remove it under the resource lock (held by caller) and
-		 * free the response tracker block.
-		 */
-		list_del(&rspt->rspt_on_list);
-		lnet_rspt_free(rspt, cpt);
-	} else {
-		/*
-		 * invalidate the handle to indicate that a response has been
-		 * received, which will then lead the monitor thread to clean up
-		 * the rspt block.
-		 */
-		LNetInvalidateMDHandle(&rspt->rspt_mdh);
-	}
+	/* Unlink now: left queued, it would make the monitor thread walk
+	 * every completed request. An invalid handle means it sits on the
+	 * zombie queue instead; both are unlinked the same way.
+	 */
+	list_del(&rspt->rspt_on_list);
+
+	return rspt;
 }
 
 void
@@ -3173,137 +3178,180 @@ lnet_clean_zombie_rstqs(void)
 	cfs_percpt_free(the_lnet.ln_mt_zombie_rstqs);
 }
 
+/* Time out a response whose MD is still held by a message, and copy its
+ * next hop to @nid. Called with lnet_res_lock() held.
+ */
 static void
+lnet_rsp_timeout_busy_locked(struct lnet_libmd *md,
+			     struct lnet_rsp_tracker *rspt,
+			     struct lnet_nid *nid)
+{
+	/* as LNetMDUnlink() does for a busy MD */
+	md->md_flags |= LNET_MD_FLAG_ABORTED;
+	lnet_md_unlink(md);
+	LNetInvalidateMDHandle(&rspt->rspt_mdh);
+	list_del_init(&rspt->rspt_on_list);
+
+	/* a sender may still be setting the next hop */
+	spin_lock(&rspt->rspt_lock);
+	*nid = rspt->rspt_next_hop_nid;
+	spin_unlock(&rspt->rspt_lock);
+
+	if (the_lnet.ln_mt_state != LNET_MT_STATE_SHUTDOWN)
+		CDEBUG(D_NET, "Response timeout: md = %p: nid = %s\n",
+		       md, libcfs_nidstr(nid));
+}
+
+/* Count a response timeout and lower the health of its next hop. Called
+ * without the resource lock.
+ */
+static void
+lnet_rsp_timeout_health(struct lnet_nid *nid, int cpt)
+{
+	struct lnet_peer_ni *lpni;
+
+	if (the_lnet.ln_mt_state == LNET_MT_STATE_SHUTDOWN)
+		return;
+
+	lnet_net_lock(cpt);
+	the_lnet.ln_counters[cpt]->lct_health.lch_response_timeout_count++;
+	lnet_net_unlock(cpt);
+
+	lnet_net_lock(0);
+	lpni = lnet_peer_ni_find_locked(nid);
+	if (lpni) {
+		lnet_handle_remote_failure_locked(lpni);
+		lnet_peer_ni_decref_locked(lpni);
+	}
+	lnet_net_unlock(0);
+}
+
+/* Returns true if it stopped early to yield the CPU and expired entries may
+ * remain queued.
+ */
+static bool
 lnet_finalize_expired_responses(void)
 {
 	struct lnet_libmd *md;
-	struct lnet_rsp_tracker *rspt, *tmp;
+	struct lnet_rsp_tracker *rspt;
+	struct lnet_handle_md mdh;
+	struct lnet_nid nid;
+	bool more = false;
 	ktime_t now;
 	int i;
 
-	if (the_lnet.ln_mt_rstq == NULL)
-		return;
+	if (the_lnet.ln_mt_rstq == NULL || the_lnet.ln_mt_rstq_deadline == NULL)
+		return false;
 
 	cfs_cpt_for_each(i, lnet_cpt_table()) {
-		LIST_HEAD(local_queue);
+		LIST_HEAD(expired);
+		int handled = 0;
 
-		lnet_net_lock(i);
-		if (!the_lnet.ln_mt_rstq[i]) {
-			lnet_net_unlock(i);
+		if (!the_lnet.ln_mt_rstq[i])
 			continue;
-		}
-		list_splice_init(the_lnet.ln_mt_rstq[i], &local_queue);
-		lnet_net_unlock(i);
 
 		now = ktime_get();
 
-		list_for_each_entry_safe(rspt, tmp, &local_queue, rspt_on_list) {
-			/*
-			 * The rspt mdh will be invalidated when a response
-			 * is received or whenever we want to discard the
-			 * block the monitor thread will walk the queue
-			 * and clean up any rsts with an invalid mdh.
-			 * The monitor thread will walk the queue until
-			 * the first unexpired rspt block. This means that
-			 * some rspt blocks which received their
-			 * corresponding responses will linger in the
-			 * queue until they are cleaned up eventually.
+		/* Skip a CPT with nothing due without taking its lock. The head
+		 * is never freed, so the unlocked test is safe, and a head
+		 * replaced behind our back carries a later deadline: the hint
+		 * can only be early, never late.
+		 */
+		if (the_lnet.ln_mt_state != LNET_MT_STATE_SHUTDOWN) {
+			ktime_t deadline = *the_lnet.ln_mt_rstq_deadline[i];
+
+			if (list_empty(the_lnet.ln_mt_rstq[i]))
+				continue;
+			if (deadline && ktime_compare(now, deadline) < 0)
+				continue;
+		}
+
+		lnet_res_lock(i);
+
+		/* Only requests still waiting are queued, in deadline order, so
+		 * the walk stops at the first unexpired entry. Only the detach
+		 * is done under the lock; the MD unlink and the health update
+		 * run on the private list below, or with the lock dropped for
+		 * a busy MD.
+		 */
+		while (!list_empty(the_lnet.ln_mt_rstq[i])) {
+			rspt = list_first_entry(the_lnet.ln_mt_rstq[i],
+						struct lnet_rsp_tracker,
+						rspt_on_list);
+
+			if (ktime_compare(now, rspt->rspt_deadline) < 0 &&
+			    the_lnet.ln_mt_state != LNET_MT_STATE_SHUTDOWN)
+				break;
+
+			/* Yield, counting zombie and busy MDs too. The caller
+			 * comes back in 1s for the rest.
 			 */
-			lnet_res_lock(i);
-			if (LNetMDHandleIsInvalid(rspt->rspt_mdh)) {
-				lnet_res_unlock(i);
-				list_del(&rspt->rspt_on_list);
-				lnet_rspt_free(rspt, i);
+			if (handled && need_resched()) {
+				more = true;
+				break;
+			}
+			handled++;
+
+			md = lnet_handle2md(&rspt->rspt_mdh);
+			if (!md) {
+				/* MD has been queued for unlink, but rspt
+				 * hasn't been detached. Since we cannot look
+				 * the MD up we're unable to detach the rspt
+				 * ourselves, so move it to the zombie list
+				 * where it waits for either:
+				 *   1. The remaining operations on the MD to
+				 *   complete, the last of which reaches
+				 *   lnet_msg_detach_md()->
+				 *   lnet_detach_rsp_tracker() and frees it.
+				 *   2. LNet shutdown, after which all LND nets
+				 *   are down and the zombie list is freed.
+				 */
+				LNetInvalidateMDHandle(&rspt->rspt_mdh);
+				list_move(&rspt->rspt_on_list,
+					  the_lnet.ln_mt_zombie_rstqs[i]);
 				continue;
 			}
 
-			if (ktime_compare(now, rspt->rspt_deadline) >= 0 ||
-			    the_lnet.ln_mt_state == LNET_MT_STATE_SHUTDOWN) {
-				struct lnet_peer_ni *lpni;
-				struct lnet_nid nid;
+			LASSERT(md->md_rspt_ptr == rspt);
 
-				md = lnet_handle2md(&rspt->rspt_mdh);
-				if (!md) {
-					/* MD has been queued for unlink, but
-					 * rspt hasn't been detached (Note we've
-					 * checked above that the rspt_mdh is
-					 * valid). Since we cannot lookup the MD
-					 * we're unable to detach the rspt
-					 * ourselves. Thus, move the rspt to the
-					 * zombie list where we'll wait for
-					 * either:
-					 *   1. The remaining operations on the
-					 *   MD to complete. In this case the
-					 *   final operation will result in
-					 *   lnet_msg_detach_md()->
-					 *   lnet_detach_rsp_tracker() where
-					 *   we will clean up this response
-					 *   tracker.
-					 *   2. LNet to shutdown. In this case
-					 *   we'll wait until after all LND Nets
-					 *   have shutdown and then we can
-					 *   safely free any remaining response
-					 *   tracker blocks on the zombie list.
-					 * Note: We need to hold the resource
-					 * lock when adding to the zombie list
-					 * because we may have concurrent access
-					 * with lnet_detach_rsp_tracker().
-					 */
-					LNetInvalidateMDHandle(&rspt->rspt_mdh);
-					list_move(&rspt->rspt_on_list,
-						  the_lnet.ln_mt_zombie_rstqs[i]);
-					lnet_res_unlock(i);
-					continue;
-				}
-				LASSERT(md->md_rspt_ptr == rspt);
-				md->md_rspt_ptr = NULL;
-				lnet_res_unlock(i);
-
-				LNetMDUnlink(rspt->rspt_mdh);
-
-				nid = rspt->rspt_next_hop_nid;
-
-				list_del(&rspt->rspt_on_list);
-				lnet_rspt_free(rspt, i);
-
-				/* If we're shutting down we just want to clean
-				 * up the rspt blocks
+			if (md->md_refcount > 0) {
+				/* A sender may still use the tracker: leave it
+				 * for the last lnet_msg_detach_md() to free.
 				 */
-				if (the_lnet.ln_mt_state == LNET_MT_STATE_SHUTDOWN)
-					continue;
+				lnet_rsp_timeout_busy_locked(md, rspt, &nid);
+				lnet_res_unlock(i);
+				lnet_rsp_timeout_health(&nid, i);
+				lnet_res_lock(i);
+				continue;
+			}
+			md->md_rspt_ptr = NULL;
 
-				lnet_net_lock(i);
-				the_lnet.ln_counters[i]->lct_health.lch_response_timeout_count++;
-				lnet_net_unlock(i);
-
+			if (the_lnet.ln_mt_state != LNET_MT_STATE_SHUTDOWN)
 				CDEBUG(D_NET,
 				       "Response timeout: md = %p: nid = %s\n",
-				       md, libcfs_nidstr(&nid));
+				       md, libcfs_nidstr(&rspt->rspt_next_hop_nid));
 
-				/*
-				 * If there is a timeout on the response
-				 * from the next hop decrement its health
-				 * value so that we don't use it
-				 */
-				lnet_net_lock(0);
-				lpni = lnet_peer_ni_find_locked(&nid);
-				if (lpni) {
-					lnet_handle_remote_failure_locked(lpni);
-					lnet_peer_ni_decref_locked(lpni);
-				}
-				lnet_net_unlock(0);
-			} else {
-				lnet_res_unlock(i);
-				break;
-			}
+			/* off the queue and off the MD: unreachable now */
+			list_move_tail(&rspt->rspt_on_list, &expired);
 		}
+		lnet_rstq_deadline_save(i);
+		lnet_res_unlock(i);
 
-		if (!list_empty(&local_queue)) {
-			lnet_net_lock(i);
-			list_splice(&local_queue, the_lnet.ln_mt_rstq[i]);
-			lnet_net_unlock(i);
+		while ((rspt = list_first_entry_or_null(&expired,
+							struct lnet_rsp_tracker,
+							rspt_on_list)) != NULL) {
+			list_del(&rspt->rspt_on_list);
+			mdh = rspt->rspt_mdh;
+			nid = rspt->rspt_next_hop_nid;
+			lnet_rspt_free(rspt, i);
+
+			LNetMDUnlink(mdh);
+
+			lnet_rsp_timeout_health(&nid, i);
 		}
 	}
+
+	return more;
 }
 
 static void
@@ -3938,6 +3986,7 @@ lnet_monitor_thread(void *arg)
 	unsigned int nlpnis;
 	struct lnet_nid local_nids[LNET_MAX_NNIDS];
 	struct lnet_nid peer_nids[LNET_MAX_NNIDS];
+	bool more;
 
 	wait_for_completion(&the_lnet.ln_started);
 
@@ -3961,11 +4010,11 @@ lnet_monitor_thread(void *arg)
 
 		lnet_resend_pending_msgs();
 
-		/* Once per pass: the walk stops at the first response that
-		 * has not expired, so the batch it faces stays the size of
-		 * lnet_monitor_interval seconds of traffic.
+		/* Once per wakeup: a pass costs nothing when no response has
+		 * expired. A pass that yields the CPU leaves the rest for a
+		 * wakeup in 1s.
 		 */
-		lnet_finalize_expired_responses();
+		more = lnet_finalize_expired_responses();
 
 		nnis = lnet_recover_local_nis(local_nids, LNET_MAX_NNIDS);
 		nlpnis = lnet_recover_peer_nis(peer_nids, LNET_MAX_NNIDS);
@@ -3985,7 +4034,8 @@ lnet_monitor_thread(void *arg)
 		 */
 		wait_for_completion_interruptible_timeout(
 			&the_lnet.ln_mt_wait_complete,
-			cfs_time_seconds(READ_ONCE(lnet_monitor_interval)));
+			cfs_time_seconds(more ? 1 :
+					 READ_ONCE(lnet_monitor_interval)));
 		/* Must re-init the completion before testing anything,
 		 * including ln_mt_state.
 		 */
@@ -4174,13 +4224,26 @@ static int
 lnet_rsp_tracker_create(void)
 {
 	struct list_head **rstqs;
+	ktime_t **deadlines;
+	ktime_t *deadline;
+	int i;
 
 	rstqs = lnet_create_array_of_queues();
 
 	if (!rstqs)
 		return -ENOMEM;
 
+	deadlines = cfs_percpt_alloc(lnet_cpt_table(), sizeof(ktime_t));
+	if (!deadlines) {
+		cfs_percpt_free(rstqs);
+		return -ENOMEM;
+	}
+
+	cfs_percpt_for_each(deadline, i, deadlines)
+		*deadline = 0;
+
 	the_lnet.ln_mt_rstq = rstqs;
+	the_lnet.ln_mt_rstq_deadline = deadlines;
 
 	return 0;
 }
@@ -4188,10 +4251,13 @@ lnet_rsp_tracker_create(void)
 static void
 lnet_rsp_tracker_clean(void)
 {
-	lnet_finalize_expired_responses();
+	while (lnet_finalize_expired_responses())
+		schedule_timeout_uninterruptible(cfs_time_seconds(1));
 
 	cfs_percpt_free(the_lnet.ln_mt_rstq);
 	the_lnet.ln_mt_rstq = NULL;
+	cfs_percpt_free(the_lnet.ln_mt_rstq_deadline);
+	the_lnet.ln_mt_rstq_deadline = NULL;
 }
 
 int lnet_monitor_thr_start(void)
@@ -5087,10 +5153,9 @@ lnet_attach_rsp_tracker(struct lnet_rsp_tracker *rspt, int cpt,
 	/*
 	 * add to the list of tracked responses. It's added to tail of the
 	 * list in order to expire all the older entries first.
+	 * The queue is protected by the resource lock, already held here.
 	 */
-	lnet_net_lock(cpt);
 	list_move_tail(&local_rspt->rspt_on_list, the_lnet.ln_mt_rstq[cpt]);
-	lnet_net_unlock(cpt);
 	lnet_res_unlock(cpt);
 }
 

@@ -1340,6 +1340,9 @@ cfs_percpt_free(void *vars)
 	struct cfs_var_array *arr;
 	int i;
 
+	if (!vars)
+		return;
+
 	arr = container_of(vars, struct cfs_var_array, va_ptrs[0]);
 
 	for (i = 0; i < arr->va_count; i++) {

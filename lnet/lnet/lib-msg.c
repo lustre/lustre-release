@@ -1063,6 +1063,7 @@ static void
 lnet_msg_detach_md(struct lnet_msg *msg, int status)
 {
 	struct lnet_libmd *md = msg->msg_md;
+	struct lnet_rsp_tracker *rspt = NULL;
 	lnet_handler_t handler = NULL;
 	int cpt = lnet_cpt_of_cookie(md->md_lh.lh_cookie);
 	int unlink;
@@ -1095,7 +1096,7 @@ lnet_msg_detach_md(struct lnet_msg *msg, int status)
 	if (unlink || (md->md_refcount == 0 &&
 		       md->md_threshold == LNET_MD_THRESH_INF)) {
 		lnet_record_response_latency(msg, md);
-		lnet_detach_rsp_tracker(md, cpt);
+		rspt = lnet_detach_rsp_tracker(md, cpt);
 	}
 
 	msg->msg_md = NULL;
@@ -1103,6 +1104,9 @@ lnet_msg_detach_md(struct lnet_msg *msg, int status)
 		lnet_md_unlink(md);
 
 	lnet_res_unlock(cpt);
+
+	if (rspt)
+		lnet_rspt_free(rspt, cpt);
 
 	if (handler) {
 		handler(&msg->msg_ev);

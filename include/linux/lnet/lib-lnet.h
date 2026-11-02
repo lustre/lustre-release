@@ -458,6 +458,7 @@ lnet_rspt_alloc(int cpt)
 
 	rspt = kmem_cache_zalloc(lnet_rspt_cachep, GFP_NOFS);
 	if (rspt) {
+		spin_lock_init(&rspt->rspt_lock);
 		lnet_net_lock(cpt);
 		the_lnet.ln_counters[cpt]->lct_health.lch_rst_alloc++;
 		lnet_net_unlock(cpt);
@@ -774,7 +775,8 @@ struct lnet_msg *lnet_create_reply_msg(struct lnet_ni *ni,
 				       struct lnet_msg *get_msg);
 void lnet_set_reply_msg_len(struct lnet_ni *ni, struct lnet_msg *msg,
 			    unsigned int len);
-void lnet_detach_rsp_tracker(struct lnet_libmd *md, int cpt);
+struct lnet_rsp_tracker *lnet_detach_rsp_tracker(struct lnet_libmd *md,
+						 int cpt);
 void lnet_clean_zombie_rstqs(void);
 
 void lnet_finalize(struct lnet_msg *msg, int rc);

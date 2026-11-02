@@ -472,6 +472,7 @@ LNetMDUnlink(struct lnet_handle_md mdh)
 {
 	struct lnet_event ev;
 	struct lnet_libmd *md = NULL;
+	struct lnet_rsp_tracker *rspt = NULL;
 	lnet_handler_t handler = NULL;
 	int cpt;
 
@@ -502,12 +503,18 @@ LNetMDUnlink(struct lnet_handle_md mdh)
 		handler = md->md_handler;
 	}
 
-	if (md->md_rspt_ptr != NULL)
-		lnet_detach_rsp_tracker(md, cpt);
+	/* A sender of a busy MD may still use the tracker; the last
+	 * lnet_msg_detach_md() frees it instead.
+	 */
+	if (md->md_rspt_ptr && md->md_refcount == 0)
+		rspt = lnet_detach_rsp_tracker(md, cpt);
 
 	lnet_md_unlink(md);
 
 	lnet_res_unlock(cpt);
+
+	if (rspt)
+		lnet_rspt_free(rspt, cpt);
 
 	if (handler)
 		handler(&ev);
