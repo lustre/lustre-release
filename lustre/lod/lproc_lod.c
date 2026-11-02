@@ -566,6 +566,18 @@ static ssize_t activeobd_show(struct kobject *kobj, struct attribute *attr,
 LUSTRE_RO_ATTR(mdt_activeobd);
 LUSTRE_RO_ATTR(activeobd);
 
+/* Show number of disconnected, deactivated or read-only OSTs */
+static ssize_t ost_offline_count_show(struct kobject *kobj,
+				      struct attribute *attr, char *buf)
+{
+	struct dt_device *dt = container_of(kobj, struct dt_device, dd_kobj);
+	struct lod_device *lod = dt2lod_dev(dt);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 atomic_read(&lod->lod_ost_offline_count));
+}
+LUSTRE_RO_ATTR(ost_offline_count);
+
 /* Show UUID of LOD device. */
 static ssize_t desc_uuid_show(struct kobject *kobj, struct attribute *attr,
 			      char *buf)
@@ -1414,6 +1426,7 @@ static struct attribute *lod_attrs[] = {
 	&lustre_attr_desc_uuid.attr,
 	&lustre_attr_lmv_failout.attr,
 	&lustre_attr_numobd.attr,
+	&lustre_attr_ost_offline_count.attr,
 	&lustre_attr_qos_maxage.attr,
 	&lustre_attr_statfs_refresh.attr,
 	&lustre_attr_qos_prio_free.attr,

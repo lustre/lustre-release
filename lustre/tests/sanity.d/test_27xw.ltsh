@@ -1,0 +1,118 @@
+# ---
+# summary: lod.ost_offline_count counts unusable OSTs
+# jira: LU-20211
+# description: >
+#   The count rises while an OST is deactivated on the MDS, stopped or
+#   read-only, and returns to zero afterward.  truncate(0) moves a file
+#   off a read-only OST.  A no-create OST is not counted.
+# keywords: [lod, osp, truncate]
+# duration: 55
+# requires:
+#   mds1_version: 2.17.62
+#   reason: lod.*.ost_offline_count
+# modifies: [tunables, mount]
+# observes: []
+# ...
+
+# create files in $1 until "activeobd $2 numobd" holds on lod $3, since
+# creates refresh the OST statfs that LOD marks OSTs inactive from
+wait_27xw_active() {
+	local dir=$1
+	local op=$2
+	local lod=$3
+	local get="$LCTL get_param -n"
+	local active
+	local total
+	local i
+
+	for ((i = 0; i < 60; i++)); do
+		touch $dir/f$i.$RANDOM || error "touch in $dir failed"
+		active=$(do_facet $SINGLEMDS "$get $lod.activeobd")
+		total=$(do_facet $SINGLEMDS "$get $lod.numobd")
+		if [[ $op == "<" ]]; then
+			(( active < total )) && return 0
+		else
+			(( active == total )) && return 0
+		fi
+		sleep 1
+	done
+	error "$lod.activeobd $active is not $op numobd $total"
+}
+
+test_27xw() {
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	remote_ost_nodsh && skip "remote OST with nodsh"
+	local lod=lod.$FSNAME-MDT0000-mdtlov
+	local param=$lod.ost_offline_count
+	local ost
+	local osp
+	local max_param=max_create_count
+	local file=$DIR/$tdir/$tfile
+	local count
+	local max
+
+	[[ $PARALLEL != "yes" ]] || skip "skip parallel run"
+
+	ost=$(ostname_from_index 0)
+	osp=osp.$ost-osc-MDT0000
+
+	test_mkdir -p -c 1 -i 0 $DIR/$tdir
+	wait_update_facet $SINGLEMDS "$LCTL get_param -n $param" 0 60 ||
+		error "$param is not 0 at start"
+
+	# deactivate: the OSP counts itself at once
+	stack_trap "mds_osp_reactivate ost1"
+	do_facet $SINGLEMDS "$LCTL set_param -n $osp.active=0" ||
+		error "deactivate $ost failed"
+	wait_update_facet $SINGLEMDS "$LCTL get_param -n $param" 1 60 ||
+		error "$param is not 1 after deactivate"
+	mds_osp_reactivate ost1
+	wait_update_facet $SINGLEMDS "$LCTL get_param -n $param" 0 60 ||
+		error "$param is not 0 after reactivate"
+
+	# stop: counted while the OSP import is disconnected
+	stack_trap "facet_up ost1 || start ost1 $(ostdevname 1) $OST_MOUNT_OPTS"
+	stop ost1 || error "stop ost1 failed"
+	# the import state changes before IMP_EVENT_DISCON updates the count
+	wait_update_facet $SINGLEMDS "$LCTL get_param -n $param" 1 60 ||
+		error "$param is not 1 with $ost stopped"
+	start ost1 $(ostdevname 1) $OST_MOUNT_OPTS || error "start ost1 failed"
+	wait_recovery_complete ost1
+	wait_osp_import $SINGLEMDS ost1 FULL
+	wait_update_facet $SINGLEMDS "$LCTL get_param -n $param" 0 60 ||
+		error "$param is not 0 after restart"
+
+	(( OSTCOUNT >= 2 )) || return 0
+	# new files go to OST0001, which stays usable
+	$LFS setstripe -c 1 -i 1 $DIR/$tdir || error "setstripe $DIR/$tdir"
+	$LFS setstripe -c 1 -i 0 $file || error "setstripe $file failed"
+	dd if=/dev/zero of=$file bs=1M count=1 || error "write $file failed"
+	sync
+
+	# read-only: cannot truncate objects, so counted, and trunc(0)
+	# moves the file to another OST
+	stack_trap "do_facet ost1 $LCTL set_param obdfilter.$ost.readonly=0"
+	do_facet ost1 $LCTL set_param obdfilter.$ost.readonly=1 ||
+		error "set $ost read-only failed"
+	wait_update_facet --verbose $SINGLEMDS \
+		"$LCTL get_param -n $param" 1 60 ||
+		error "$param is not 1 with $ost read-only"
+	wait_27xw_active $DIR/$tdir "<" $lod
+	$TRUNCATE $file 0 || error "truncate $file with $ost read-only failed"
+	(( $($LFS getstripe -i $file) != 0 )) ||
+		error "$file is still on read-only $ost"
+	do_facet ost1 $LCTL set_param obdfilter.$ost.readonly=0
+	wait_update_facet $SINGLEMDS "$LCTL get_param -n $param" 0 60 ||
+		error "$param is not 0 after read-only"
+	wait_27xw_active $DIR/$tdir "==" $lod
+
+	# no-create: inactive for new objects, but can truncate, not counted
+	max=$(do_facet $SINGLEMDS "$LCTL get_param -n $osp.$max_param")
+	stack_trap "do_facet $SINGLEMDS $LCTL set_param $osp.$max_param=$max"
+	do_facet $SINGLEMDS "$LCTL set_param $osp.$max_param=0"
+	wait_27xw_active $DIR/$tdir "<" $lod
+	count=$(do_facet $SINGLEMDS "$LCTL get_param -n $param")
+	(( count == 0 )) || error "$param is $count with $ost no-create"
+	do_facet $SINGLEMDS "$LCTL set_param $osp.$max_param=$max"
+	wait_27xw_active $DIR/$tdir "==" $lod
+}

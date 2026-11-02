@@ -1225,6 +1225,10 @@ update:
 	/* copy only new statfs state to make it visible to MDS threads */
 	if (&d->opd_statfs != msfs)
 		d->opd_statfs = *msfs;
+
+	/* a read-only OST cannot truncate objects (LU-20211) */
+	if ((old_state ^ d->opd_statfs.os_state) & OS_STATFS_READONLY)
+		osp_offline_count_refresh(d);
 }
 
 /**

@@ -1125,6 +1125,7 @@ static int osp_init0(const struct lu_env *env, struct osp_device *osp,
 	ENTRY;
 
 	mutex_init(&osp->opd_async_requests_mutex);
+	spin_lock_init(&osp->opd_offline_lock);
 	INIT_LIST_HEAD(&osp->opd_async_updates);
 	init_rwsem(&osp->opd_async_updates_rwsem);
 	atomic_set(&osp->opd_async_updates_count, 0);
@@ -1621,6 +1622,60 @@ out:
 }
 
 /**
+ * osp_offline_count_refresh() - Count this OSP in its LOD while unavailable
+ * @d: OSP device
+ *
+ * Keep the LOD offline count raised by one while the import is not
+ * connected, or while the OST reports itself read-only, so LOD only looks
+ * for OSTs that cannot modify objects while it is non-zero.  Every change
+ * of the import to or from FULL, or of IMPF_INVALID, is followed by an
+ * import event, and every statfs update by osp_pre_update_msfs(), which
+ * call this, so check the import itself rather than opd_imp_connected,
+ * which a late IMP_EVENT_ACTIVE may set after a newer disconnect.
+ * @d->opd_offline_counted records whether this OSP is in the count, so
+ * repeated or reordered updates add it only once.
+ */
+void osp_offline_count_refresh(struct osp_device *d)
+{
+	struct obd_import *imp = d->opd_obd->u.cli.cl_import;
+	bool offline;
+
+	spin_lock(&d->opd_offline_lock);
+	offline = d->opd_offline_count &&
+		  (!imp || test_bit(IMPF_INVALID, imp->imp_flags) ||
+		   READ_ONCE(imp->imp_state) != LUSTRE_IMP_FULL ||
+		   READ_ONCE(d->opd_statfs.os_state) & OS_STATFS_READONLY);
+	if (offline != d->opd_offline_counted) {
+		if (offline)
+			atomic_inc(d->opd_offline_count);
+		else
+			atomic_dec(d->opd_offline_count);
+		d->opd_offline_counted = offline;
+	}
+	spin_unlock(&d->opd_offline_lock);
+}
+
+/**
+ * osp_offline_count_bind() - Bind this OSP to the offline count of its LOD
+ * @d: OSP device
+ * @count: LOD counter of offline OSTs, or %NULL to unbind
+ *
+ * Leave the old count, if this OSP was in it, and count it in @count at
+ * once if it is unavailable now.
+ */
+static void osp_offline_count_bind(struct osp_device *d, atomic_t *count)
+{
+	spin_lock(&d->opd_offline_lock);
+	if (d->opd_offline_counted) {
+		atomic_dec(d->opd_offline_count);
+		d->opd_offline_counted = false;
+	}
+	d->opd_offline_count = count;
+	spin_unlock(&d->opd_offline_lock);
+	osp_offline_count_refresh(d);
+}
+
+/**
  * osp_import_event() - Implementation of obd_ops::o_import_event
  * @obd: OSP OBD device
  * @imp: import attached from OSP to remote (OST/MDT) service
@@ -1644,6 +1699,7 @@ static int osp_import_event(struct obd_device *obd, struct obd_import *imp,
 	case IMP_EVENT_DISCON:
 		d->opd_got_disconnected = 1;
 		WRITE_ONCE(d->opd_imp_connected, false);
+		osp_offline_count_refresh(d);
 		if (d->opd_connect_mdt)
 			break;
 
@@ -1657,6 +1713,7 @@ static int osp_import_event(struct obd_device *obd, struct obd_import *imp,
 	case IMP_EVENT_INACTIVE:
 		d->opd_imp_active = 0;
 		WRITE_ONCE(d->opd_imp_connected, false);
+		osp_offline_count_refresh(d);
 		set_bit(OBDF_INACTIVE, d->opd_obd->obd_flags);
 		if (d->opd_connect_mdt)
 			break;
@@ -1675,6 +1732,7 @@ static int osp_import_event(struct obd_device *obd, struct obd_import *imp,
 
 		d->opd_new_connection = 1;
 		WRITE_ONCE(d->opd_imp_connected, true);
+		osp_offline_count_refresh(d);
 		d->opd_imp_seen_connected = 1;
 		clear_bit(OBDF_INACTIVE, d->opd_obd->obd_flags);
 		wake_up(&d->opd_pre_waitq);
@@ -1826,6 +1884,14 @@ static int osp_obd_set_info_async(const struct lu_env *env,
 
 	if (KEY_IS(KEY_SPTLRPC_CONF)) {
 		sptlrpc_conf_client_adapt(exp->exp_obd);
+		RETURN(0);
+	}
+
+	if (KEY_IS(KEY_OFFLINE_COUNT)) {
+		if (vallen != sizeof(atomic_t *))
+			RETURN(-EINVAL);
+		osp_offline_count_bind(lu2osp_dev(obd->obd_lu_dev),
+				       *(atomic_t **)val);
 		RETURN(0);
 	}
 

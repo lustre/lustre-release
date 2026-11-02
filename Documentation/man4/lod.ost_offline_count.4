@@ -1,0 +1,55 @@
+.TH LOD.OST_OFFLINE_COUNT 4 2026-11-02 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+lod.ost_offline_count \- number of OSTs the MDT cannot modify objects on
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param lod." FSNAME "*.ost_offline_count"
+.YS
+.SS PROPERTIES
+.TP
+.B Perms
+.br
+.BR 444 " | " -r--r--r--
+.TP
+.B Scope
+.br
+Per-MDT
+.TP
+.B Config
+.br
+Always present on MDS nodes
+.SH DESCRIPTION
+.B ost_offline_count
+reports how many OSTs the MDT cannot currently use to modify existing
+objects.  It counts each OST whose connection from the MDT is not
+established, including an OST that was deactivated with
+.BR "lctl set_param osp." OST ".active=0" ,
+and each OST that reports itself read-only, for example after
+.BR "lctl set_param obdfilter." OST ".readonly=1"
+or a filesystem error.  An OST that is full or not precreating objects
+can still modify its objects and is not counted.
+.PP
+While the count is zero, the MDT skips the per-stripe checks for
+objects on unusable OSTs when a file is truncated or migrated between
+MDTs.  Otherwise, truncating a file to zero length can move its objects
+off such an OST, and migrating it skips updating them.
+.PP
+The count drops when an OST is connected again, or after its next statfs
+reply if it was read-only, normally within a few seconds.
+.SH EXAMPLES
+Check whether any OST of the
+.B testfs
+filesystem is unavailable to MDT0000:
+.EX
+.RB "mds# " "lctl get_param lod.testfs-MDT0000-mdtlov.ost_offline_count"
+lod.testfs-MDT0000-mdtlov.ost_offline_count=0
+.EE
+.SH AVAILABILITY
+.B ost_offline_count
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_60
+.SH SEE ALSO
+.BR lfs-migrate (1),
+.BR lctl-get_param (8)

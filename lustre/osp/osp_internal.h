@@ -187,6 +187,14 @@ struct osp_device {
 					 opd_disconnecting:1;
 	/* not in the bitfield, osp_import_event() writes it without a lock */
 	bool				 opd_imp_connected;
+	/* points to lod_ost_offline_count of the LOD using this OSP, set
+	 * with KEY_OFFLINE_COUNT.  The OSP adds 1 to it while the OST cannot
+	 * modify objects (disconnected, deactivated or read-only), and
+	 * opd_offline_counted records whether it has done so
+	 */
+	atomic_t			*opd_offline_count;
+	bool				 opd_offline_counted;
+	spinlock_t			 opd_offline_lock;
 
 	/* whether local recovery is completed:
 	 * reported via ->ldo_recovery_complete() */
@@ -815,6 +823,7 @@ int osp_precreate_get_fid(const struct lu_env *env, struct osp_device *d,
 void osp_precreate_fini(struct osp_device *d);
 int osp_object_truncate(const struct lu_env *env, struct dt_object *dt, __u64);
 void osp_pre_update_status(struct osp_device *d, int rc);
+void osp_offline_count_refresh(struct osp_device *d);
 void osp_statfs_need_now(struct osp_device *d);
 int osp_statfs_refresh(struct osp_device *d);
 int osp_reset_last_used(const struct lu_env *env, struct osp_device *osp);

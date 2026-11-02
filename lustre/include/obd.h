@@ -979,6 +979,7 @@ static inline bool obd_mdt_recovery_abort(struct obd_device *obd)
 
 #define KEY_CACHE_LRU_SHRINK	"cache_lru_shrink"
 #define KEY_OSP_CONNECTED	"osp_connected"
+#define KEY_OFFLINE_COUNT	"offline_count"
 #define KEY_FID2IDX		"fid2idx"
 
 #define KEY_MAX_PAGES_PER_RPC_READ      "max_pages_per_rpc_read"

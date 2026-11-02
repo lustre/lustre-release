@@ -40,6 +40,37 @@ void lod_getref(struct lod_tgt_descs *ltd)
 }
 
 /**
+ * lod_ost_offline_count_bind() - Count an OST in lod_ost_offline_count
+ * @env: execution environment for this thread, may be %NULL
+ * @lod: LOD device
+ * @tgt: OST target in the target table
+ * @bind: start counting @tgt, or stop before it is removed
+ *
+ * The OSP of each OST adds itself to lod_ost_offline_count while its
+ * import is not connected or is deactivated, or the OST reports itself
+ * read-only, so lod_ost_any_offline() is false only if every OST can
+ * modify its objects.  A full or no-create OST is not counted.  The caller
+ * holds ltd_mutex, so the OST is not removed or added again meanwhile.
+ *
+ * Return: %0 on success, %negative errno if the OSP was not told
+ */
+static int lod_ost_offline_count_bind(const struct lu_env *env,
+				      struct lod_device *lod,
+				      struct lu_tgt_desc *tgt, bool bind)
+{
+	atomic_t *count = bind ? &lod->lod_ost_offline_count : NULL;
+	int rc;
+
+	rc = obd_set_info_async(env, tgt->ltd_exp, sizeof(KEY_OFFLINE_COUNT),
+				KEY_OFFLINE_COUNT, sizeof(count), &count, NULL);
+	if (rc)
+		CERROR("%s: cannot set OST%04x offline count: rc = %d\n",
+		       lod2obd(lod)->obd_name, tgt->ltd_index, rc);
+
+	return rc;
+}
+
+/**
  * lod_putref() - Decrease reference count on the target table.
  * @lod: LOD device from which we release a reference
  * @ltd: target table (lod_ost_descs or lod_mdt_descs)
@@ -66,6 +97,9 @@ void lod_putref(struct lod_device *lod, struct lod_tgt_descs *ltd)
 			list_add(&tgt_desc->ltd_kill, &kill);
 			lu_tgt_pool_remove(&ltd->ltd_tgt_pool,
 					   tgt_desc->ltd_index);
+			if (!ltd->ltd_is_mdt)
+				lod_ost_offline_count_bind(NULL, lod, tgt_desc,
+							   false);
 			ltd_del_tgt(ltd, tgt_desc);
 			ltd->ltd_death_row--;
 		}
@@ -239,6 +273,13 @@ int lod_add_device(const struct lu_env *env, struct lod_device *lod,
 		       obd->obd_name, rc);
 		GOTO(out_del_tgt, rc);
 	}
+	if (for_ost) {
+		rc = lod_ost_offline_count_bind(env, lod, tgt_desc, true);
+		if (rc) {
+			lu_tgt_pool_remove(&ltd->ltd_tgt_pool, index);
+			GOTO(out_del_tgt, rc);
+		}
+	}
 
 	mutex_unlock(&ltd->ltd_mutex);
 	up_write(&ltd->ltd_rw_sem);
@@ -268,6 +309,8 @@ out_fini_llog:
 out_ltd:
 	down_write(&ltd->ltd_rw_sem);
 	mutex_lock(&ltd->ltd_mutex);
+	if (for_ost)
+		lod_ost_offline_count_bind(env, lod, tgt_desc, false);
 	lu_tgt_pool_remove(&ltd->ltd_tgt_pool, index);
 out_del_tgt:
 	ltd_del_tgt(ltd, tgt_desc);
@@ -1264,6 +1307,7 @@ int lod_initialize_objects(const struct lu_env *env, struct lod_object *lo,
 	struct lu_device *nd;
 	struct dt_object **stripe = NULL;
 	__u32 *ost_indices = NULL;
+	bool lost_stripe = false;
 	int stripe_len;
 	int i, rc = 0;
 	__u32 idx;
@@ -1288,8 +1332,10 @@ int lod_initialize_objects(const struct lu_env *env, struct lod_object *lo,
 		GOTO(out, rc = -ENOMEM);
 
 	for (i = 0; i < lod_comp->llc_stripe_count; i++) {
-		if (unlikely(lovea_slot_is_dummy(&objs[i])))
+		if (unlikely(lovea_slot_is_dummy(&objs[i]))) {
+			lost_stripe = true;
 			continue;
+		}
 
 		ostid_le_to_cpu(&objs[i].l_ost_oi, &info->lti_ostid);
 		idx = le32_to_cpu(objs[i].l_ost_idx);
@@ -1336,6 +1382,7 @@ out:
 		lod_comp->llc_stripe = stripe;
 		lod_comp->llc_ost_indices = ost_indices;
 		lod_comp->llc_stripes_allocated = stripe_len;
+		lod_comp->llc_lost_stripe = lost_stripe;
 	}
 
 	RETURN(rc);

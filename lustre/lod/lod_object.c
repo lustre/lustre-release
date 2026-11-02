@@ -2593,32 +2593,46 @@ static int lod_dir_declare_xattr_set(const struct lu_env *env,
 }
 
 /**
- * lod_ost_offline() - Check whether an OST is unreachable
+ * lod_ost_offline() - Check whether an OST cannot modify its objects
+ * @env: execution environment
  * @lod: LOD device
  * @idx: OST index
  *
- * An OST is offline if it was deactivated or disconnected (ltd_discon), or
- * if its OSP import is not connected.  LOD only updates ltd_discon on its
- * next statfs of the OST, so check the import itself too.  A full,
- * read-only or no-create OST is not offline.
+ * An OST is offline if its OSP import is not connected or is invalid
+ * (deactivated), or if it reported itself read-only, so a truncate or
+ * parent FID update would fail there.  Check the import and the OSP's
+ * cached statfs, as osp_offline_count_refresh() does, not ltd_discon or
+ * ltd_statfs, which LOD only updates on its next statfs of the OST and
+ * which would keep a reconnected OST offline until then.  A full or
+ * no-create OST can still modify its objects and is not offline.
  *
  * Return: %true if the OST is offline
  */
-static bool lod_ost_offline(struct lod_device *lod, __u32 idx)
+static bool lod_ost_offline(const struct lu_env *env, struct lod_device *lod,
+			    __u32 idx)
 {
+	struct obd_statfs *sfs = &lod_env_info(env)->lti_osfs;
 	struct lod_tgt_desc *ost;
 	struct obd_import *imp;
+	int rc;
 
 	if (validate_lod_and_idx(lod, idx) != 0)
 		return true;
 
 	ost = OST_TGT(lod, idx);
-	if (ost->ltd_discon)
+	imp = ost->ltd_exp ? class_exp2cliimp(ost->ltd_exp) : NULL;
+	if (!imp || test_bit(IMPF_INVALID, imp->imp_flags) ||
+	    READ_ONCE(imp->imp_state) != LUSTRE_IMP_FULL)
 		return true;
 
-	imp = ost->ltd_exp ? class_exp2cliimp(ost->ltd_exp) : NULL;
+	/* the OSP returns its cached statfs without an RPC, also with an
+	 * error such as -EAGAIN while it reconnects, except when inactive
+	 */
+	rc = dt_statfs(env, ost->ltd_tgt, sfs);
+	if (rc == -ENOTCONN || rc == -ESHUTDOWN)
+		return true;
 
-	return !imp || READ_ONCE(imp->imp_state) != LUSTRE_IMP_FULL;
+	return sfs->os_state & OS_STATFS_READONLY;
 }
 
 /**
@@ -2738,15 +2752,12 @@ lod_obj_stripe_replace_parent_fid_offline_cb(const struct lu_env *env,
 		struct lod_obj_stripe_cb_data *data)
 {
 	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
-	int type = LU_SEQ_RANGE_OST;
-	__u32 idx;
-	int rc;
+	struct lod_layout_component *lod_comp = &lo->ldo_comp_entries[comp_idx];
 
-	rc = lod_fld_lookup(env, lod, lu_object_fid(&dt->do_lu), &idx, &type);
-	if (rc < 0)
-		return rc;
-	if (lod_ost_offline(lod, idx) ||
-	    (!data->locd_declare && !lod_sub_th_declared(th, dt)))
+	if (!data->locd_declare && !lod_sub_th_declared(th, dt))
+		return 0;
+	if (lod_ost_any_offline(lod) &&
+	    lod_ost_offline(env, lod, lod_comp->llc_ost_indices[stripe_idx]))
 		return 0;
 
 	return lod_obj_stripe_replace_parent_fid_cb(env, lo, dt, th, comp_idx,
@@ -5322,6 +5333,7 @@ static int lod_layout_repeat_comp(const struct lu_env *env,
 	new_comp->llc_stripe = NULL;
 	new_comp->llc_stripes_allocated = 0;
 	new_comp->llc_ost_indices = NULL;
+	new_comp->llc_lost_stripe = false;
 	new_comp->llc_stripe_offset = LOV_OFFSET_DEFAULT;
 	/* for uninstantiated components, layout gen stores default stripe
 	 * offset */
@@ -5480,6 +5492,7 @@ static int lod_layout_del_prep_layout(const struct lu_env *env,
 				   lod_comp->llc_stripes_allocated);
 		lod_comp->llc_ost_indices = NULL;
 		lod_comp->llc_stripes_allocated = 0;
+		lod_comp->llc_lost_stripe = false;
 	}
 
 	/* info->lti_count has the amount of left components */
@@ -8426,46 +8439,30 @@ restart:
 }
 
 /**
- * lod_check_ost_avail() - check an OST's availability
- * @env: execution environment
+ * lod_ost_avail() - check an OST's availability for a write
  * @lo: lod object
- * @dt: dt object
+ * @idx: OST index of a stripe of @lo
  * @index: mirror index
  *
- * Return:
- * * %negative if failed
- * * %1 if @dt is available
- * * %0 if @dt is not available
+ * An OST is unavailable while LOD has it inactive, so this also avoids
+ * an OST that is full, read-only or not precreating objects.
+ *
+ * Return: %true if OST @idx is available
  */
-static inline int lod_check_ost_avail(const struct lu_env *env,
-				      struct lod_object *lo,
-				      struct dt_object *dt, int index)
+static bool lod_ost_avail(struct lod_object *lo, __u32 idx, int index)
 {
 	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
-	struct lod_tgt_desc *ost;
-	__u32 idx;
-	int type = LU_SEQ_RANGE_OST;
-	int rc;
-
-	rc = lod_fld_lookup(env, lod, lu_object_fid(&dt->do_lu), &idx, &type);
-	if (rc < 0) {
-		CERROR("%s: can't locate "DFID":rc = %d\n",
-		       lod2obd(lod)->obd_name, PFID(lu_object_fid(&dt->do_lu)),
-		       rc);
-		return rc;
-	}
 
 	if (validate_lod_and_idx(lod, idx) != 0)
-		return 0;
+		return false;
 
-	ost = OST_TGT(lod, idx);
-	if (ost->ltd_active == 0) {
+	if (OST_TGT(lod, idx)->ltd_active == 0) {
 		CDEBUG(D_LAYOUT, DFID ": mirror %d OST%d unavail\n",
 		       PFID(lod_object_fid(lo)), index, idx);
-		return 0;
+		return false;
 	}
 
-	return 1;
+	return true;
 }
 
 /**
@@ -8504,6 +8501,7 @@ static int lod_primary_pick(const struct lu_env *env, struct lod_object *lo,
 	struct lod_layout_component *lod_comp;
 	int i, j, rc;
 	int picked = -1, second_pick = -1, third_pick = -1;
+	bool any_inactive;
 	ENTRY;
 
 	if (CFS_FAIL_CHECK(OBD_FAIL_FLR_RANDOM_PICK_MIRROR)) {
@@ -8518,6 +8516,8 @@ static int lod_primary_pick(const struct lu_env *env, struct lod_object *lo,
 	 * cluster.
 	 */
 	lod_qos_statfs_update(env, lod, &lod->lod_ost_descs);
+	/* skip per-stripe checks while no OST is inactive (LU-20211) */
+	any_inactive = lod_ost_any_inactive(lod);
 
 	rc = lod_fill_mirrors(lo);
 	if (rc)
@@ -8566,15 +8566,18 @@ static int lod_primary_pick(const struct lu_env *env, struct lod_object *lo,
 		lod_foreach_mirror_comp(lod_comp, lo, index) {
 			if (!lod_comp_inited(lod_comp) || !lod_comp->llc_stripe)
 				continue;
+			/* a lost (dummy) stripe is never available */
+			if (lod_comp->llc_lost_stripe) {
+				ost_avail = false;
+				break;
+			}
+			if (!any_inactive)
+				continue;
 
 			for (j = 0; j < lod_comp->llc_stripe_count; j++) {
-				struct dt_object *dt = lod_comp->llc_stripe[j];
+				__u32 idx = lod_comp->llc_ost_indices[j];
 
-				rc = lod_check_ost_avail(env, lo, dt, index);
-				if (rc < 0)
-					RETURN(rc);
-
-				ost_avail = !!rc;
+				ost_avail = lod_ost_avail(lo, idx, index);
 				if (!ost_avail)
 					break;
 			} /* for all dt object in one component */
@@ -8792,14 +8795,13 @@ static int lod_dir_layout_check(const struct lu_env *env,
  * @lo: LOD object with loaded striping
  * @mirror_idx: mirror to check, or -1 to check all components
  *
- * Only a deactivated or disconnected OST (lod_ost_offline()) makes a
- * stripe unavailable.  An OST that is full, read-only or not accepting creates
+ * Only a deactivated, disconnected or read-only OST (lod_ost_offline())
+ * makes a stripe unavailable.  An OST that is full or not accepting creates
  * can still be truncated and must not trigger a layout replacement.
  *
  * Return:
  * * %1 if any stripe sits on an offline OST
  * * %0 if all checked stripes are usable
- * * %negative errno if the OST lookup fails
  */
 static int lod_layout_has_unavailable_stripe(const struct lu_env *env,
 					     struct lod_object *lo,
@@ -8807,7 +8809,7 @@ static int lod_layout_has_unavailable_stripe(const struct lu_env *env,
 {
 	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
 	struct lod_layout_component *lod_comp;
-	int i, j, rc;
+	int i, j;
 
 	for (i = 0; i < lo->ldo_comp_cnt; i++) {
 		lod_comp = &lo->ldo_comp_entries[i];
@@ -8830,20 +8832,12 @@ static int lod_layout_has_unavailable_stripe(const struct lu_env *env,
 			continue;
 
 		for (j = 0; j < lod_comp->llc_stripe_count; j++) {
-			struct dt_object *stripe = lod_comp->llc_stripe[j];
-			int type = LU_SEQ_RANGE_OST;
-			__u32 idx;
+			__u32 idx = lod_comp->llc_ost_indices[j];
 
-			if (!stripe)
+			if (!lod_comp->llc_stripe[j])
 				continue;
 
-			rc = lod_fld_lookup(env, lod,
-					    lu_object_fid(&stripe->do_lu),
-					    &idx, &type);
-			if (rc < 0)
-				return rc;
-
-			if (lod_ost_offline(lod, idx)) {
+			if (lod_ost_offline(env, lod, idx)) {
 				CDEBUG(D_LAYOUT, DFID": OST%04x offline\n",
 				       PFID(lod_object_fid(lo)), idx);
 				return 1;
@@ -8922,11 +8916,13 @@ static int lod_layout_check(const struct lu_env *env,
 		if (!S_ISREG(dt->do_lu.lo_header->loh_attr))
 			return -EALREADY;
 
-		/* osp.active=0 is not reflected until the next statfs
-		 * refresh.  An unreachable OST can still be counted as
-		 * active, so the active count can't skip the walk.
+		/* an OSP counts itself as soon as its import disconnects
+		 * or is deactivated, or the OST reports itself read-only,
+		 * so no OST is offline at a zero count
 		 */
 		lod = lu2lod_dev(dt->do_lu.lo_dev);
+		if (!lod_ost_any_offline(lod))
+			return -EALREADY;
 		lod_qos_statfs_update(env, lod, &lod->lod_ost_descs);
 
 		rc = lod_layout_unavailable_check(env, dt, mlc);

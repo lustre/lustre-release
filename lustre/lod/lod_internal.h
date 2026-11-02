@@ -103,6 +103,8 @@ struct lod_device {
 
 	/* protect ld_active_tgt_count, ltd_active and lod_md_root */
 	spinlock_t	     lod_lock;
+	/* OSTs whose OSP is not connected, deactivated or read-only */
+	atomic_t	     lod_ost_offline_count;
 
 	/* Description of OST */
 	struct lod_tgt_descs  lod_ost_descs;
@@ -158,6 +160,19 @@ struct lod_device {
 #define lod_ost_active_count	lod_ost_descs.ltd_lov_desc.ld_active_tgt_count
 #define lod_remote_mdt_count	lod_mdt_descs.ltd_lmv_desc.ld_tgt_count
 
+/* only look for offline OSTs if any OST may be offline (LU-20211) */
+static inline bool lod_ost_any_offline(struct lod_device *lod)
+{
+	return atomic_read(&lod->lod_ost_offline_count) != 0;
+}
+
+/* only look for inactive (e.g. full) OSTs if any OST is inactive */
+static inline bool lod_ost_any_inactive(struct lod_device *lod)
+{
+	return READ_ONCE(lod->lod_ost_active_count) !=
+	       READ_ONCE(lod->lod_ost_count);
+}
+
 struct lod_layout_component {
 	struct lu_extent	llc_extent;
 	__u32			llc_id;
@@ -194,6 +209,8 @@ struct lod_layout_component {
 			__u8			  llc_dstripe_count;
 			__u8			  llc_cstripe_count:4;
 			__u8			  llc_ec_version:4;
+			/* a stripe slot is a dummy, its object lost */
+			bool			  llc_lost_stripe;
 		};
 		struct { /* Foreign mirror layout component */
 			__u32			  llc_length;
