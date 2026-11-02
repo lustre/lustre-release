@@ -602,6 +602,7 @@ extern unsigned int lnet_lnd_timeout;
 extern unsigned int lnet_numa_range;
 extern unsigned int lnet_health_sensitivity;
 extern unsigned int lnet_recovery_interval;
+extern unsigned int lnet_monitor_interval;
 extern unsigned int lnet_recovery_limit;
 extern unsigned int lnet_peer_discovery_disabled;
 extern unsigned int lnet_drop_asym_route;
@@ -609,12 +610,14 @@ extern unsigned int lnet_max_recovery_ping_interval;
 extern unsigned int lnet_max_recovery_ping_count;
 extern unsigned int router_sensitivity_percentage;
 extern int alive_router_check_interval;
+extern int router_ping_timeout;
 extern int live_router_check_interval;
 extern int dead_router_check_interval;
 extern int portal_rotor;
 extern int lock_prim_nid;
 extern int lnet_interfaces_max;
 
+void lnet_monitor_interval_update(bool wake);
 void lnet_mt_event_handler(struct lnet_event *event);
 
 int lnet_notify(struct lnet_ni *ni, struct lnet_nid *peer, bool alive,

@@ -3933,7 +3933,6 @@ lnet_health_update_console(struct lnet_nid *lnids, unsigned int nnis,
 static int
 lnet_monitor_thread(void *arg)
 {
-	time64_t rsp_checked = 0;
 	time64_t now;
 	unsigned int nnis;
 	unsigned int nlpnis;
@@ -3962,13 +3961,11 @@ lnet_monitor_thread(void *arg)
 
 		lnet_resend_pending_msgs();
 
-		/* Read lnet_transaction_timeout on each pass. A cached
-		 * deadline ignores a lower value until the deadline expires.
+		/* Once per pass: the walk stops at the first response that
+		 * has not expired, so the batch it faces stays the size of
+		 * lnet_monitor_interval seconds of traffic.
 		 */
-		if (now >= rsp_checked + lnet_transaction_timeout / 2) {
-			lnet_finalize_expired_responses();
-			rsp_checked = now;
-		}
+		lnet_finalize_expired_responses();
 
 		nnis = lnet_recover_local_nis(local_nids, LNET_MAX_NNIDS);
 		nlpnis = lnet_recover_peer_nis(peer_nids, LNET_MAX_NNIDS);
@@ -3988,7 +3985,7 @@ lnet_monitor_thread(void *arg)
 		 */
 		wait_for_completion_interruptible_timeout(
 			&the_lnet.ln_mt_wait_complete,
-			cfs_time_seconds(1));
+			cfs_time_seconds(READ_ONCE(lnet_monitor_interval)));
 		/* Must re-init the completion before testing anything,
 		 * including ln_mt_state.
 		 */

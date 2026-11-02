@@ -409,6 +409,7 @@ lnet_peer_ni_del_locked(struct lnet_peer_ni *lpni, bool force)
 	spin_lock(&lpni->lpni_lock);
 	lpni->lpni_state |= LNET_PEER_NI_DELETING;
 	spin_unlock(&lpni->lpni_lock);
+	complete(&the_lnet.ln_mt_wait_complete);
 
 	/* decrement the ref count on the peer table */
 	ptable = the_lnet.ln_peer_tables[lpni->lpni_cpt];

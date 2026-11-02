@@ -27,13 +27,11 @@
 
 #define D_LNI D_CONSOLE
 
-/*
- * initialize ln_api_mutex statically, since it needs to be used in
- * discovery_set callback. That module parameter callback can be called
- * before module init completes. The mutex needs to be ready for use then.
- */
+/* Module parameter callbacks use these before module initialization. */
 struct lnet the_lnet = {
 	.ln_api_mutex = __MUTEX_INITIALIZER(the_lnet.ln_api_mutex),
+	.ln_mt_wait_complete =
+		COMPLETION_INITIALIZER(the_lnet.ln_mt_wait_complete),
 	.ln_ni_total = ATOMIC_INIT(0),
 	.ln_cpt_restricted_count = ATOMIC_INIT(0),
 };		/* THE state of the network */
@@ -104,6 +102,28 @@ unsigned int lnet_recovery_limit;
 module_param(lnet_recovery_limit, uint, 0644);
 MODULE_PARM_DESC(lnet_recovery_limit,
 		 "How long to attempt recovery of unhealthy peer interfaces in seconds. Set to 0 to allow indefinite recovery");
+
+/* How long the monitor thread sleeps between two passes: the granularity
+ * of message resend, response reaping and recovery, and the work each
+ * pass finds waiting.
+ */
+#define LNET_MONITOR_INTERVAL_DEFAULT 1
+#define LNET_MONITOR_INTERVAL_MAX 60
+unsigned int lnet_monitor_interval = LNET_MONITOR_INTERVAL_DEFAULT;
+static unsigned int lnet_monitor_interval_requested =
+	LNET_MONITOR_INTERVAL_DEFAULT;
+static bool lnet_module_params_ready;
+static int monitor_interval_set(const char *val, const struct kernel_param *kp);
+static int monitor_interval_get(char *buffer, const struct kernel_param *kp);
+static struct kernel_param_ops param_ops_monitor_interval = {
+	.set = monitor_interval_set,
+	.get = monitor_interval_get,
+};
+#define param_check_monitor_interval(name, p) \
+		__param_check(name, p, unsigned int)
+module_param(lnet_monitor_interval, monitor_interval, 0644);
+MODULE_PARM_DESC(lnet_monitor_interval,
+		 "Monitor sleep interval in seconds, limited by networks and timeouts");
 
 unsigned int lnet_max_recovery_ping_interval = 900;
 unsigned int lnet_max_recovery_ping_count = 9;
@@ -311,6 +331,106 @@ recovery_interval_set(const char *val, const struct kernel_param *kp)
 	return 0;
 }
 
+/**
+ * lnet_monitor_interval_max_locked() - calculate the monitor interval limit
+ *
+ * Context: Caller holds ln_api_mutex.
+ * Return: maximum interval in seconds.
+ */
+static unsigned int
+lnet_monitor_interval_max_locked(void)
+__must_hold(&the_lnet.ln_api_mutex)
+{
+	struct lnet_net *net;
+	unsigned int limit;
+	unsigned int nets = 0;
+	unsigned int router_limit;
+	s64 budget;
+
+	limit = min_t(unsigned int, LNET_MONITOR_INTERVAL_MAX,
+		      max(lnet_transaction_timeout / 2, 1U));
+	if (the_lnet.ln_state != LNET_STATE_RUNNING)
+		return limit;
+
+	lnet_net_lock(LNET_LOCK_EX);
+	list_for_each_entry(net, &the_lnet.ln_nets, net_list) {
+		if (net->net_lnd->lnd_type != LOLND)
+			nets++;
+	}
+	lnet_net_unlock(LNET_LOCK_EX);
+
+	if (!nets)
+		return limit;
+
+	/* Assume matching router timers and reserve half for delays. */
+	budget = (s64)router_ping_timeout + alive_router_check_interval;
+	if (budget <= 2)
+		return 1;
+
+	router_limit = ((unsigned int)budget / 2 - 1) / nets;
+	return min(limit, max(router_limit, 1U));
+}
+
+/**
+ * lnet_monitor_interval_update() - apply the current monitor interval limit
+ * @wake: wake the monitor even if the interval did not decrease
+ *
+ * Context: Caller holds ln_api_mutex.
+ */
+void lnet_monitor_interval_update(bool wake)
+__must_hold(&the_lnet.ln_api_mutex)
+{
+	unsigned int old = READ_ONCE(lnet_monitor_interval);
+	unsigned int interval;
+
+	interval = min(lnet_monitor_interval_requested,
+		       lnet_monitor_interval_max_locked());
+	WRITE_ONCE(lnet_monitor_interval, interval);
+
+	if (wake || interval < old)
+		complete(&the_lnet.ln_mt_wait_complete);
+}
+
+static int
+monitor_interval_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%u\n",
+			 READ_ONCE(*(unsigned int *)kp->arg));
+}
+
+static int
+monitor_interval_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long value;
+	unsigned int limit;
+	int rc;
+
+	rc = kstrtoul(val, 0, &value);
+	if (rc) {
+		CERROR("%s: invalid monitor interval: rc = %d\n", "lnet", rc);
+		return rc;
+	}
+
+	mutex_lock(&the_lnet.ln_api_mutex);
+	/* Module options can be parsed in any order. */
+	if (lnet_module_params_ready)
+		limit = lnet_monitor_interval_max_locked();
+	else
+		limit = LNET_MONITOR_INTERVAL_MAX;
+	if (value < 1 || value > limit) {
+		mutex_unlock(&the_lnet.ln_api_mutex);
+		CERROR("%s: monitor interval %lu outside 1-%u: rc = %d\n",
+		       "lnet", value, limit, -EINVAL);
+		return -EINVAL;
+	}
+
+	lnet_monitor_interval_requested = value;
+	lnet_monitor_interval_update(false);
+	mutex_unlock(&the_lnet.ln_api_mutex);
+
+	return 0;
+}
+
 static int
 max_recovery_ping_interval_set(const char *val, const struct kernel_param *kp)
 {
@@ -470,6 +590,7 @@ transaction_to_set(const char *val, const struct kernel_param *kp)
 	 * transaction timeout
 	 */
 	lnet_set_lnd_timeout();
+	lnet_monitor_interval_update(false);
 
 	mutex_unlock(&the_lnet.ln_api_mutex);
 
@@ -602,7 +723,6 @@ lnet_init_locks(void)
 {
 	spin_lock_init(&the_lnet.ln_eq_wait_lock);
 	spin_lock_init(&the_lnet.ln_msg_resend_lock);
-	init_completion(&the_lnet.ln_mt_wait_complete);
 	mutex_init(&the_lnet.ln_lnd_mutex);
 }
 
@@ -2506,6 +2626,7 @@ lnet_ni_unlink_locked(struct lnet_ni *ni)
 	list_move(&ni->ni_netlist, &ni->ni_net->net_ni_zombie);
 	atomic_dec(&the_lnet.ln_ni_total);
 	lnet_ni_decref_locked(ni, 0);
+	complete(&the_lnet.ln_mt_wait_complete);
 }
 
 static void lnet_clear_zombies_nis_locked(struct lnet_net *net)
@@ -2633,6 +2754,7 @@ __must_hold(&the_lnet.ln_api_mutex)
 	}
 
 	lnet_net_unlock(LNET_LOCK_EX);
+	lnet_monitor_interval_update(false);
 
 	/*
 	 * A failed net add keeps the peers and routes that existed before
@@ -2720,6 +2842,7 @@ __must_hold(&the_lnet.ln_api_mutex)
 		the_lnet.ln_loni = NULL;
 	}
 	lnet_net_unlock(LNET_LOCK_EX);
+	lnet_monitor_interval_update(false);
 
 	/*
 	 * split the shutdown into two parts so that we can parallelize the
@@ -3058,6 +3181,7 @@ __must_hold(&the_lnet.ln_api_mutex)
 		list_add_tail(&net->net_list, &the_lnet.ln_nets);
 		lnet_peer_net_added(net);
 		lnet_net_unlock(LNET_LOCK_EX);
+		lnet_monitor_interval_update(false);
 
 		/* stall before the rest of the net add setup */
 		CFS_FAIL_TIMEOUT(CFS_FAIL_DELAY_NET_ADD, cfs_fail_val);
@@ -3346,6 +3470,9 @@ int __init lnet_lib_init(void)
 	 * register themselves when their module loads, and unregister
 	 * themselves when their module is unloaded. */
 	lnet_register_lnd(&the_lolnd);
+	mutex_lock(&the_lnet.ln_api_mutex);
+	lnet_module_params_ready = true;
+	mutex_unlock(&the_lnet.ln_api_mutex);
 	return 0;
 }
 

@@ -74,13 +74,65 @@ int live_router_check_interval = INT_MIN;
 module_param(live_router_check_interval, int, 0444);
 MODULE_PARM_DESC(live_router_check_interval, "(DEPRECATED - Use alive_router_check_interval)");
 
+static int router_timing_set(const char *val, const struct kernel_param *kp);
+static struct kernel_param_ops param_ops_router_timing = {
+	.set = router_timing_set,
+	.get = param_get_int,
+};
+#define param_check_router_timing(name, p) \
+		__param_check(name, p, int)
+
 int alive_router_check_interval = 60;
-module_param(alive_router_check_interval, int, 0644);
+module_param(alive_router_check_interval, router_timing, 0644);
 MODULE_PARM_DESC(alive_router_check_interval, "Seconds between live router health checks (<= 0 to disable)");
 
-static int router_ping_timeout = 50;
-module_param(router_ping_timeout, int, 0644);
+int router_ping_timeout = 50;
+module_param(router_ping_timeout, router_timing, 0644);
 MODULE_PARM_DESC(router_ping_timeout, "Seconds to wait for the reply to a router health query");
+
+static int router_timing_set(const char *val, const struct kernel_param *kp)
+{
+	struct lnet_peer_net *lpn;
+	struct lnet_peer *rtr;
+	int *setting = kp->arg;
+	time64_t now;
+	bool rearm;
+	int value;
+	int old;
+	int rc;
+
+	rc = kstrtoint(val, 0, &value);
+	if (rc) {
+		CERROR("%s: invalid router timer %s: rc = %d\n",
+		       "lnet", kp->name, rc);
+		return rc;
+	}
+
+	mutex_lock(&the_lnet.ln_api_mutex);
+	old = *setting;
+	*setting = value;
+	rearm = setting == &alive_router_check_interval &&
+		(value < old || (old <= 0 && value > 0));
+
+	if (rearm && the_lnet.ln_state == LNET_STATE_RUNNING) {
+		now = ktime_get_real_seconds();
+		lnet_net_lock(LNET_LOCK_EX);
+		list_for_each_entry(rtr, &the_lnet.ln_routers, lp_rtr_list) {
+			list_for_each_entry(lpn, &rtr->lp_peer_nets,
+					    lpn_peer_nets) {
+				if (lpn->lpn_next_ping > now)
+					lpn->lpn_next_ping = now;
+			}
+		}
+		lnet_net_unlock(LNET_LOCK_EX);
+	}
+
+	if (value != old)
+		lnet_monitor_interval_update(rearm);
+	mutex_unlock(&the_lnet.ln_api_mutex);
+
+	return 0;
+}
 
 /*
  * Deprecated. This value has no effect. Route aliveness depends
