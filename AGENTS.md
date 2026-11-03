@@ -163,6 +163,13 @@ covers writing and verifying tests.
    restarting a build that failed for infrastructure reasons,
    investigating test failures, and retesting failures unrelated to the
    patch.
+9. **Start from the current patchset.**  A change can get a new
+   patchset you did not upload: Patch Watcher (the Patrickbot account)
+   rebases one that checkpatch says cannot be cherry-picked, and a
+   reviewer can rebase it or upload fixes from Gerrit.  Before amending
+   a pushed patch, fetch the change's current patchset and make your
+   edit on it; an amend of an older one, pushed, undoes what the newer
+   patchsets changed.
 
 The lustre-patch-workflow skill has the full sequence, including pushing,
 following CI, and when to refresh or retest a patch.

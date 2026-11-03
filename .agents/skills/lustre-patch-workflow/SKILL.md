@@ -117,7 +117,9 @@ https://github.com/lustre/lustre-test-vms.
   posted since you last looked, including comments on older patchsets
   (review bots may post on the previous patchset after a new upload),
   and address them in the same round.  Mark a thread resolved only when
-  the new patchset or your reply actually addresses it.
+  the new patchset or your reply actually addresses it.  Post all your
+  replies on a change as one review, not one per comment: each review
+  sends every reviewer an email.
 - Push to `refs/for/<branch>`:
   `git push ssh://<user>@review.whamcloud.com:29418/fs/lustre-release
   HEAD:refs/for/master`, or `gc upload` (see the gerrit-patch-workflow
@@ -127,9 +129,25 @@ https://github.com/lustre/lustre-test-vms.
   change, not a delta.
 - Don't rebase or re-push another developer's unlanded change that yours
   depends on; base yours on it as it is.
+- If your patch no longer applies on its parent or with changes close to
+  landing, fix it in your patch (e.g. move new subtests to unused
+  numbers) and keep the parent as it is.  Refresh a parent that is ready
+  to land (Maloo +1 and Code-Review +1) only for a real defect, or when
+  it no longer applies to master.
+- Jenkins builds a change with an unmerged parent on that parent's own
+  base, not merged onto master.  Don't stack on an unmerged change whose
+  base is far behind master, or CI tests your patch on that old tree.
 - Never modify, rebase or refresh a change with the `master-next`
   hashtag in Gerrit without your human's explicit confirmation: it is
   being prepared for landing, and a new patchset disrupts that.
+- Before every push to master, also check the change against
+  `master-next`, the branch of changes being prepared for landing:
+  `git merge-tree --write-tree --merge-base=<commit>^
+  <gerrit-remote>/master-next <commit>`.  Any conflict means one of the
+  two cannot land, so fix it in your patch to apply to both.  Never base
+  a patch on `master-next`: its commits are other changes' current
+  patchsets, and a push on top of them uploads new patchsets of all of
+  them.
 - Suggested reviewers: `contrib/scripts/get_maintainer.pl -f <file>` and
   the `R:` entries in `MAINTAINERS`, usually two or three.  Add them only
   when your human asks.
@@ -163,7 +181,20 @@ lustre-ci-triage skill covers reading the results.
   modified, rebase it onto the tip of master.  Don't rebase when it
   depends on unlanded patches that shouldn't be refreshed (patches that
   are reviewed, tested and ready to land), or when it must keep a
-  specific parent (bisection or test patches, branch fixes).
+  specific parent (bisection or test patches, branch fixes).  When no CI
+  results would be lost (none have run yet, or the build failed), rebase
+  onto the master tip even if the patch still applies.  When only the
+  commit message needs changing and the patch still applies, push a
+  message-only patchset to keep the CI results, and hold code nits for
+  the next real refresh.
+- Before amending a pushed patch, check whether the change has a newer
+  patchset than your local commit (Patch Watcher, the Patrickbot account,
+  and reviewers can upload them).  If so, fetch it and make your edit on
+  it, e.g. for patchset 3 of change 70376 (the middle path component is
+  the last two digits of the change number):
+  `git fetch <gerrit-remote> refs/changes/76/70376/3 && git checkout -B
+  <branch> FETCH_HEAD`.  Pushing an amend of an older patchset undoes
+  what the newer ones changed.
 - Try to reproduce a CI failure on a test VM first (e.g. 30 or more runs
   of the subtest).  If a patch with extra debugging must go through CI to
   catch it, limit it with `fortestonly` to the failing test script, e.g.
