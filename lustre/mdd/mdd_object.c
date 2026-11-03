@@ -4590,6 +4590,8 @@ mdd_layout_change(const struct lu_env *env, struct md_object *o,
 		RETURN(-ENOTSUPP);
 	}
 
+	/* kept over retries: a retry finds the objects already swapped */
+	mlc->mlc_pfid_replace = false;
 retry:
 	handle = mdd_trans_create(env, mdd);
 	if (IS_ERR(handle))
@@ -4639,6 +4641,10 @@ out:
 	 */
 	if (rc == -EAGAIN && retried++ < MAX_TRANS_RETRIED)
 		GOTO(retry, retried);
+
+	/* in a transaction of its own, which tracks the OST updates */
+	if (!rc && mlc->mlc_pfid_replace)
+		(void) mdd_object_pfid_replace(env, obj);
 
 	return rc;
 }

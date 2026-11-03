@@ -474,6 +474,8 @@ struct lod_thread_info {
 	int lti_obj_count;
 	struct lod_object *lti_obj[LOD_OBJS_INTRANS];
 	__u32 lti_gen[LOD_OBJS_INTRANS];
+	/* SOM of a file to swap EC data, see lod_ec_swap_unavail_data() */
+	struct lustre_som_attrs lti_som;
 };
 
 #define lti_ea_store		lti_ea_buf.lb_buf

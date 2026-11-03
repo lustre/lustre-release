@@ -2239,6 +2239,7 @@ static const struct dt_object_operations osp_obj_ops = {
 	.do_declare_destroy	= osp_declare_destroy,
 	.do_destroy		= osp_destroy,
 	.do_index_try		= osp_index_try,
+	.do_invalidate		= osp_invalidate,
 };
 
 /**

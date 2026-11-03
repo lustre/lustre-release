@@ -15089,6 +15089,219 @@ test_312() {
 }
 run_test 312 "buffered designated parity read is refused"
 
+# Usage: ec_comp_ids <file> <mirror id>
+ec_comp_ids() {
+	$LFS getstripe $1 | awk -v want=$2 '
+		/lcme_id:/ { id = $2 }
+		/lcme_mirror_id:/ && $2 == want { print id }'
+}
+
+# Usage: ec_comp_stripe_ost <file> <comp id> <stripe>
+ec_comp_stripe_ost() {
+	$LFS getstripe -I$2 $1 | awk -v want=$3 '
+		/l_ost_idx:/ { sub(":", "", $2); sub(",", "", $5);
+			       if ($2 == want) print $5 }'
+}
+
+# Usage: ec_ost_active <OST index> <0|1>
+# Make the MDS and the client both see an OST as unavailable, or available
+# again.  lod_qos_statfs_update() marks the OST inactive after 2 * qos_maxage.
+ec_ost_active() {
+	local ostname=$(ostname_from_index $1)
+	local mdts=$(mdts_nodes)
+	local wait
+
+	wait=$(do_facet mds1 "$LCTL get_param -n lod.*MDT0000-*.qos_maxage")
+	wait=${wait%%[^0-9]*}
+	do_nodes $mdts "$LCTL set_param -n osp.$ostname-osc-MDT*.active=$2"
+	$LCTL set_param -n osc.$ostname-osc-[^M]*.active=$2
+	(( $2 )) || stack_trap "ec_ost_active $1 1"
+	sleep $((wait * 2 + 2))
+}
+
+# Usage: ec_swap_write <file> <ref> <data comp id> <stripe> <4KiB block>
+# Fail the OST of a stripe of a component of 1-data raid sets, write one
+# block into it and check that a parity copy was swapped in, then resync
+# and compare.
+ec_swap_write() {
+	local tf=$1
+	local ref=$2
+	local id=$3
+	local stripe=$4
+	local blk=$5
+	local old_ost
+	local new_ost
+
+	old_ost=$(ec_comp_stripe_ost $tf $id $stripe)
+	ec_ost_active $old_ost 0
+
+	dd if=/dev/urandom of=$ref bs=4k count=1 seek=$blk conv=notrunc \
+		2>/dev/null || error "update $ref failed"
+	dd if=$ref of=$tf bs=4k count=1 skip=$blk seek=$blk \
+		conv=notrunc,fsync ||
+		error "write with OST $old_ost down failed"
+	$LFS getstripe $tf
+
+	new_ost=$(ec_comp_stripe_ost $tf $id $stripe)
+	(( new_ost != old_ost )) ||
+		error "comp $id still on unavailable OST $old_ost"
+	ec_classify_osts $tf
+	[[ " ${parity_osts[*]} " == *" $old_ost "* ]] ||
+		error "OST $old_ost not moved to the parity mirror"
+	[[ -n "$($LFS getstripe --component-flags=stale,parity -I $tf)" ]] ||
+		error "no stale parity component after write"
+
+	cancel_lru_locks osc
+	(( $(stat -c %s $tf) == $(stat -c %s $ref) )) ||
+		error "size $(stat -c %s $tf) != $(stat -c %s $ref)"
+	cmp $ref $tf || error "data differs with OST $old_ost down"
+
+	ec_ost_active $old_ost 1
+	$LFS mirror resync $tf || error "resync after swap failed"
+	[[ -z "$($LFS getstripe --component-flags=stale -I $tf)" ]] ||
+		error "stale component after resync"
+	$LFS mirror verify $tf || error "verify after swap and resync failed"
+	cancel_lru_locks osc
+	echo 3 > /proc/sys/vm/drop_caches
+	cmp $ref $tf || error "data differs after resync"
+}
+
+test_313() {
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for 1-stripe EC write swap"
+	(( CLIENT_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need client >= 2.17.62 to trim 1-stripe EC parity"
+
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local ref=$TMP/$tfile.ref
+
+	stack_trap "rm -f $tf $ref"
+
+	echo "file size not page aligned"
+	$LFS setstripe -c 1 --ec 1+2 $tf || error "setstripe --ec 1+2 failed"
+	dd if=/dev/urandom of=$ref bs=1000 count=1001 2>/dev/null ||
+		error "create $ref failed"
+	cp $ref $tf || error "copy to $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	ec_swap_write $tf $ref $(ec_comp_ids $tf 1 | head -1) 0 7
+	rm -f $tf
+
+	echo "sparse tail"
+	$LFS setstripe -c 1 --ec 1+2 $tf || error "setstripe --ec 1+2 failed"
+	dd if=/dev/urandom of=$ref bs=4k count=1 2>/dev/null ||
+		error "create $ref failed"
+	$TRUNCATE $ref 2097152 || error "truncate $ref failed"
+	cp --sparse=always $ref $tf || error "copy to $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	ec_swap_write $tf $ref $(ec_comp_ids $tf 1 | head -1) 0 2
+	rm -f $tf
+
+	# the parity origin of a later component is 0 too
+	echo "second PFL component"
+	$LFS setstripe -E 1M -S 1M -c 1 -E eof -S 1M -c 1 --ec 1+2 $tf ||
+		error "setstripe PFL --ec 1+2 failed"
+	dd if=/dev/urandom of=$ref bs=1000 count=3000 2>/dev/null ||
+		error "create $ref failed"
+	cp $ref $tf || error "copy to $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	ec_swap_write $tf $ref $(ec_comp_ids $tf 1 | tail -1) 0 512
+	rm -f $tf
+
+	(( OSTCOUNT >= 6 )) || return 0
+	echo "second stripe of a 2-stripe 1+2 component"
+	$LFS setstripe -E 1M -S 1M -c 1 -E eof -S 1M -c 2 --ec 1+2 $tf ||
+		error "setstripe -c 2 --ec 1+2 failed"
+	dd if=/dev/urandom of=$ref bs=1000 count=5000 2>/dev/null ||
+		error "create $ref failed"
+	cp $ref $tf || error "copy to $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	# RAID0 counts stripes from offset 0, so [3M, 4M) is on stripe 1
+	ec_swap_write $tf $ref $(ec_comp_ids $tf 1 | tail -1) 1 832
+}
+run_test 313 "write a 1-stripe EC file with its data OST unavailable"
+
+test_314() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for 1-stripe EC write swap"
+
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local ref=$TMP/$tfile.ref
+	local id
+	local ost
+
+	stack_trap "rm -f $tf $ref"
+	$LFS setstripe -E 4M -S 1M -c 4 --ec 4+2 -E eof -S 1M -c 1 --ec 1+2 \
+		$tf || error "setstripe failed"
+	dd if=/dev/urandom of=$ref bs=1M count=6 2>/dev/null ||
+		error "create $ref failed"
+	cp $ref $tf || error "copy to $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+
+	# EOF is in the 4+2 component, so the resync does not trim the 1+2
+	# parity past EOF, whose copies keep [4M, 6M) of the old data
+	$TRUNCATE $ref 512000 || error "truncate $ref failed"
+	$TRUNCATE $tf 512000 || error "truncate $tf failed"
+	$LFS mirror resync $tf || error "resync after truncate failed"
+
+	id=$(ec_comp_ids $tf 1 | tail -1)
+	ost=$(ec_comp_stripe_ost $tf $id 0)
+	ec_ost_active $ost 0
+
+	# the parity copy is larger than the empty data object, so it must not
+	# be swapped in, and the write waits for the OST as before
+	dd if=/dev/urandom of=$tf bs=4k count=1 seek=1024 conv=notrunc,fsync \
+		2>/dev/null && error "write with OST $ost down succeeded"
+	$LFS getstripe $tf
+	(( $(ec_comp_stripe_ost $tf $id 0) == ost )) ||
+		error "stale parity copy of comp $id swapped in"
+
+	ec_ost_active $ost 1
+	cancel_lru_locks osc
+	(( $(stat -c %s $tf) == 512000 )) ||
+		error "size $(stat -c %s $tf) != 512000"
+	cmp $ref $tf || error "data differs after failed write"
+}
+run_test 314 "a 1-stripe EC parity copy of the wrong size is not swapped in"
+
+test_315() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for 1-stripe EC write swap"
+	(( CLIENT_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need client >= 2.17.62 to trim 1-stripe EC parity"
+
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local ref=$TMP/$tfile.ref
+	local id
+
+	stack_trap "rm -f $tf $ref"
+	# data stripe 1 has its parity copies at parity stripes 2 and 3
+	$LFS setstripe -c 2 -S 1M --ec 1+2 $tf ||
+		error "setstripe -c 2 --ec 1+2 failed"
+	dd if=/dev/urandom of=$ref bs=1000 count=5000 2>/dev/null ||
+		error "create $ref failed"
+	cp $ref $tf || error "copy to $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	id=$(ec_comp_ids $tf 1 | head -1)
+
+	# The resync after the first swap writes the old data object as a
+	# parity copy, and the second swap moves an object of the parity
+	# mirror to data stripe 1 again.
+	echo "first swap"
+	ec_swap_write $tf $ref $id 1 1024
+	echo "second swap"
+	ec_swap_write $tf $ref $id 1 1100
+}
+run_test 315 "swap a 1-stripe EC data object twice"
+
 complete_test $SECONDS
 check_and_cleanup_lustre
 exit_status

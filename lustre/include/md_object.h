@@ -189,6 +189,10 @@ struct md_layout_change {
 	enum md_layout_opc			 mlc_opc;
 	/* INSTANTIATE: do not inherit target's existing default striping */
 	bool					 mlc_no_inherit;
+	/* WRITE: OST objects moved to other stripes, so rewrite their
+	 * parent FIDs after the layout change
+	 */
+	bool					 mlc_pfid_replace;
 	union {
 		struct lu_buf			 mlc_buf;
 		__u32				 mlc_layout_ver;

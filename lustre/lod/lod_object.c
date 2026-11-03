@@ -8762,6 +8762,217 @@ static int lod_primary_pick(const struct lu_env *env, struct lod_object *lo,
 	RETURN(picked);
 }
 
+/*
+ * Size of the object of stripe @j of @comp for a file of @size: RAID0 maps
+ * file offsets from 0, and an object holds nothing before its component.
+ */
+static u64 lod_ec_stripe_obj_size(struct lod_layout_component *comp, int j,
+				  u64 size)
+{
+	u64 ssize = comp->llc_stripe_size;
+	u64 swidth = ssize * comp->llc_stripe_count;
+	u64 rows;
+	u64 rem;
+
+	if (size <= comp->llc_extent.e_start)
+		return 0;
+	if (size > comp->llc_extent.e_end)
+		size = comp->llc_extent.e_end;
+
+	rows = div64_u64_rem(size, swidth, &rem);
+	rem = rem > j * ssize ? min(rem - j * ssize, ssize) : 0;
+
+	return rows * ssize + rem;
+}
+
+/* file size stored as strict SOM by the last resync, or -ENODATA */
+static int lod_ec_swap_som(const struct lu_env *env, struct lod_object *lo,
+			   u64 *size)
+{
+	struct lod_thread_info *info = lod_env_info(env);
+	struct lustre_som_attrs *som = &info->lti_som;
+	struct lu_buf *buf = &info->lti_buf;
+	int rc;
+
+	buf->lb_buf = som;
+	buf->lb_len = sizeof(*som);
+	rc = dt_xattr_get(env, dt_object_child(&lo->ldo_obj), buf,
+			  XATTR_NAME_SOM);
+	if (rc < (int)sizeof(*som) ||
+	    !(le16_to_cpu(som->lsa_valid) & SOM_FL_STRICT)) {
+		CDEBUG(D_LAYOUT, DFID": no strict SOM to swap EC data: rc = %d\n",
+		       PFID(lod_object_fid(lo)), rc);
+		return -ENODATA;
+	}
+	*size = le64_to_cpu(som->lsa_size);
+
+	return 0;
+}
+
+/**
+ * lod_ec_swap_stripe() - Swap an unavailable data object with a parity copy
+ * @env: execution environment
+ * @lo: object
+ * @primary: index of the primary (data) mirror
+ * @comp: data component whose raid sets each have one data stripe
+ * @j: data stripe of @comp, which is raid set @j
+ * @parity: parity component linked to @comp
+ * @p: parity objects per raid set
+ * @size: file size at the last resync, loaded on first use if U64_MAX
+ *
+ * Only a parity copy of the size of the data object is swapped in, since
+ * the swapped-in object counts for the file size: the resync of an older
+ * lfs left the copy at EOF page aligned or short of a trailing hole, and a
+ * copy past EOF is not trimmed.  The MDD rewrites the filter_fid of the
+ * swapped-in object after the layout change (md_layout_change::
+ * mlc_pfid_replace).
+ *
+ * Return: %true if the data object was swapped
+ */
+static bool lod_ec_swap_stripe(const struct lu_env *env, struct lod_object *lo,
+			       int primary, struct lod_layout_component *comp,
+			       int j, struct lod_layout_component *parity,
+			       __u16 p, u64 *size)
+{
+	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
+	struct lu_attr attr = { 0 };
+	struct dt_object *dt;
+	u64 want;
+	__u32 idx;
+	int i, rc;
+
+	if (!comp->llc_stripe[j])
+		return false;
+
+	if (lod_ost_avail(lo, comp->llc_ost_indices[j], primary))
+		return false;
+	/* an OST that is only full or takes no new objects can be written */
+	if (!lod_ost_offline(env, lod, comp->llc_ost_indices[j]))
+		return false;
+
+	if (*size == U64_MAX && lod_ec_swap_som(env, lo, size) < 0)
+		return false;
+
+	/* data stripe j has its copies in parity objects [j * p, j * p + p) */
+	want = lod_ec_stripe_obj_size(comp, j, *size);
+	for (i = j * p; i < (j + 1) * p; i++) {
+		if (!parity->llc_stripe[i])
+			continue;
+		/* an OST that LOD keeps active while it reconnects would
+		 * hold the getattr below, and the layout lock, until then
+		 */
+		if (!lod_ost_avail(lo, parity->llc_ost_indices[i], primary) ||
+		    lod_ost_offline(env, lod, parity->llc_ost_indices[i]))
+			continue;
+
+		/* the size cached by OSP may predate the last resync */
+		dt_invalidate(env, parity->llc_stripe[i]);
+		rc = dt_attr_get(env, parity->llc_stripe[i], &attr);
+		if (rc == 0 && !(attr.la_valid & LA_SIZE))
+			rc = -ENODATA;
+		if (rc == 0 && attr.la_size == want)
+			break;
+		CDEBUG(D_LAYOUT,
+		       DFID": parity comp %u stripe %d size %llu != %llu: rc = %d\n",
+		       PFID(lod_object_fid(lo)), parity->llc_id, i,
+		       rc == 0 ? attr.la_size : 0, want, rc);
+	}
+	if (i == (j + 1) * p)
+		return false;
+
+	CDEBUG(D_LAYOUT,
+	       DFID": swap data comp %u stripe %d OST%04x with parity comp %u stripe %d OST%04x\n",
+	       PFID(lod_object_fid(lo)), comp->llc_id, j,
+	       comp->llc_ost_indices[j], parity->llc_id, i,
+	       parity->llc_ost_indices[i]);
+
+	/* lod_obj_for_each_stripe() may walk the stripes meanwhile */
+	mutex_lock(&lo->ldo_layout_mutex);
+	dt = comp->llc_stripe[j];
+	comp->llc_stripe[j] = parity->llc_stripe[i];
+	parity->llc_stripe[i] = dt;
+	idx = comp->llc_ost_indices[j];
+	comp->llc_ost_indices[j] = parity->llc_ost_indices[i];
+	parity->llc_ost_indices[i] = idx;
+	mutex_unlock(&lo->ldo_layout_mutex);
+
+	return true;
+}
+
+/**
+ * lod_ec_swap_unavail_data() - Swap unavailable 1-data EC stripes with
+ *				in-sync parity copies
+ * @env: execution environment
+ * @lo: object
+ * @primary: index of the primary (data) mirror
+ * @extent: extent that the write will stale in the other mirrors
+ *
+ * The parity of a raid set with one data stripe is a copy of the data, and
+ * when every raid set of a component has one data stripe (1+N, or a single
+ * stripe) its parity origin is 0 (ec_parity_geom_init()), so each parity
+ * object holds the copy at the same object offsets as the data object.  If
+ * a data object of such a component is on an unavailable OST when a write
+ * era starts, the parity is still in sync, so swap the data object with a
+ * parity object of the same raid set on an available OST.  The data mirror
+ * stays the primary and can be written, while the parity component, which
+ * the write stales anyway, takes the unavailable object until the next
+ * resync rebuilds it.
+ *
+ * The size of a parity copy is checked against the file size that the last
+ * resync stored as strict SOM, so nothing is swapped without it.
+ *
+ * Return: number of data objects swapped
+ */
+static int lod_ec_swap_unavail_data(const struct lu_env *env,
+				    struct lod_object *lo, int primary,
+				    struct lu_extent *extent)
+{
+	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
+	struct lod_layout_component *lod_comp;
+	struct lod_layout_component *parity;
+	u64 size = U64_MAX;
+	int swapped = 0;
+	int j;
+
+	/* a swapped data object is on an offline OST */
+	if (!lod_ost_any_offline(lod))
+		return 0;
+
+	lod_foreach_mirror_comp(lod_comp, lo, primary) {
+		__u16 p;
+
+		if (!lu_extent_is_overlapped(extent, &lod_comp->llc_extent))
+			continue;
+		if (!lod_comp_inited(lod_comp) || !lod_comp->llc_stripe ||
+		    lod_comp->llc_flags & LCME_FL_PARITY)
+			continue;
+
+		parity = lod_comp_find_linked(lo, lod_comp);
+		if (!parity || !(parity->llc_flags & LCME_FL_PARITY) ||
+		    parity->llc_flags & LCME_FL_STALE ||
+		    !lod_comp_inited(parity) || !parity->llc_stripe ||
+		    parity->llc_stripe_size != lod_comp->llc_stripe_size ||
+		    parity->llc_ec_version > LCME_EC_VERSION_MAX)
+			continue;
+
+		/* every raid set must have one data stripe */
+		if (lod_comp->llc_stripe_count != 1 &&
+		    parity->llc_dstripe_count != 1)
+			continue;
+		p = parity->llc_cstripe_count;
+		if (!p || parity->llc_stripe_count !=
+			  lod_comp->llc_stripe_count * p)
+			continue;
+
+		for (j = 0; j < lod_comp->llc_stripe_count; j++)
+			swapped += lod_ec_swap_stripe(env, lo, primary,
+						      lod_comp, j, parity, p,
+						      &size);
+	}
+
+	return swapped;
+}
+
 static int lod_prepare_resync_mirror(const struct lu_env *env,
 				     struct lod_object *lo,
 				     __u16 mirror_id)
@@ -9768,6 +9979,7 @@ static int lod_declare_update_rdonly(const struct lu_env *env,
 	struct lu_attr *layout_attr = &info->lti_layout_attr;
 	struct lod_layout_component *lod_comp;
 	struct lu_extent extent = { 0 };
+	int swapped;
 	int rc;
 	ENTRY;
 
@@ -9807,6 +10019,14 @@ static int lod_declare_update_rdonly(const struct lu_env *env,
 			extent.e_start = extent.e_end;
 			extent.e_end = OBD_OBJECT_EOF;
 		}
+
+		/* use an in-sync parity copy of an unavailable data object;
+		 * without one the write waits for the OST as before
+		 */
+		swapped = lod_ec_swap_unavail_data(env, lo, picked, &extent);
+		/* the swapped-in objects still name their parity stripes */
+		if (swapped > 0)
+			mlc->mlc_pfid_replace = true;
 
 		/* stale overlapping components from other mirrors */
 		rc = lod_stale_components(env, lo, picked, &extent,

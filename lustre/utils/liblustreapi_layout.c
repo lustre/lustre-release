@@ -6113,6 +6113,27 @@ stripeset_with_data:
 	goto one_more_stripeset;
 
  out_free:
+	/*
+	 * The parity of a raid set with one data stripe is a copy of it,
+	 * which the MDS may swap in as the data object
+	 * (lod_ec_swap_unavail_data()) if its size is that of the data
+	 * object: trim the page-aligned O_DIRECT write at EOF, and extend a
+	 * copy that ends before a trailing hole, as FLR resync does for a
+	 * mirror.  The truncate covers [size, EOF) of the parity mirror, so
+	 * only this component and the parity components past EOF.  With EOF
+	 * at the end of this component the copy already ends there, and the
+	 * truncate would need the next parity component, which resync does
+	 * not instantiate.
+	 */
+	if (rc == 0 && !is_verify && g.epg_split.esc_k0 == 1 &&
+	    !g.epg_split.esc_n1 && end_pos == stbuf.st_size &&
+	    end_pos < data_comp->llc_extent.e_end) {
+		/* llapi_mirror_truncate() warns of an error, and the MDS
+		 * does not swap in a copy of the wrong size
+		 */
+		llapi_mirror_truncate(fd, ec_mirror_id, end_pos);
+	}
+
 	free(g_tbls);
 	free(encode_matrix);
 	free(buf);
