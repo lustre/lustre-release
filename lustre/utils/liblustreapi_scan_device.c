@@ -26,7 +26,9 @@
 
 #include <lustre/lustreapi.h>
 
+#include "lstddef.h"
 #include "lustreapi_internal.h"
+#include "lustreapi_lfu.h"
 #include "lustreapi_scan_backend.h"
 
 #ifdef PLUGIN_DIR
@@ -818,14 +820,13 @@ static void scan_rec_obj(const struct scan_dev *dev,
 		rec->lfsr_stx.stx_rdev_minor = obj->so_rdev & 0xff;
 	}
 	rec->lfsr_stx.stx_blksize = getpagesize();	/* as ll_dir_ioctl() */
-	/*
-	 * The backend ABI carries whole seconds, so the nanoseconds are zero
-	 * rather than unknown -- statx has no bit for a timestamp's fraction
-	 * on its own, and a target's inode is not read at that resolution.
-	 */
+	/* the nanoseconds are 0 where the target keeps whole seconds */
 	rec->lfsr_stx.stx_atime.tv_sec = obj->so_atime;
+	rec->lfsr_stx.stx_atime.tv_nsec = obj->so_atime_nsec;
 	rec->lfsr_stx.stx_mtime.tv_sec = obj->so_mtime;
+	rec->lfsr_stx.stx_mtime.tv_nsec = obj->so_mtime_nsec;
 	rec->lfsr_stx.stx_ctime.tv_sec = obj->so_ctime;
+	rec->lfsr_stx.stx_ctime.tv_nsec = obj->so_ctime_nsec;
 	rec->lfsr_stx.stx_mask = STATX_MODE | STATX_TYPE | STATX_NLINK |
 			       STATX_UID | STATX_GID | STATX_ATIME |
 			       STATX_MTIME | STATX_CTIME;
@@ -846,6 +847,7 @@ static void scan_rec_obj(const struct scan_dev *dev,
 
 	if (obj->so_valid & LLAPI_SCAN_SO_BTIME) {
 		rec->lfsr_stx.stx_btime.tv_sec = obj->so_btime;
+		rec->lfsr_stx.stx_btime.tv_nsec = obj->so_btime_nsec;
 		rec->lfsr_stx.stx_mask |= STATX_BTIME;
 	}
 	if (obj->so_valid & LLAPI_SCAN_SO_PROJID) {
@@ -900,6 +902,43 @@ static void scan_idif_set_index(const struct scan_dev *dev, struct lu_fid *fid)
 
 	fid->f_seq = fid_idif_seq(fid_idif_id(fid->f_seq, fid->f_oid,
 					      fid->f_ver), idx);
+}
+
+/*
+ * The object's FID: its LMA's, or with no LMA the IGIF of MDT0000.  True
+ * when @fid names the object; @fid may be set even when it does not.
+ */
+static bool scan_obj_fid(const struct scan_dev *dev,
+			 const struct llapi_scan_obj *obj,
+			 const struct lustre_mdt_attrs *lma, bool have_lma,
+			 struct lu_fid *fid)
+{
+	if (have_lma) {
+		*fid = lma->lma_self_fid;
+		scan_idif_set_index(dev, fid);
+		return fid_is_sane(fid);
+	}
+	if (!(obj->so_valid & LLAPI_SCAN_SO_GEN) || !scan_tgt_has_igif(dev))
+		return false;
+
+	/*
+	 * No LMA, so no FID of its own recorded: on MDT0000 the inode number
+	 * and its generation are an IGIF, which is the FID such an object
+	 * has.  osd_scrub.c answers one the same way rather than leaving a
+	 * caller to assemble it.  The build takes a 32-bit inode, which is
+	 * what a backend with a generation carries -- a ZFS object id is
+	 * wider and has no IGIF form, and leaves LLAPI_SCAN_SO_GEN clear.
+	 */
+	lu_igif_build(fid, (__u32)obj->so_id, obj->so_gen);
+	/*
+	 * fid_is_igif() and not fid_is_sane(): an inode numbered 1 to 11
+	 * builds a sequence fid_seq_is_rsvd() calls sane, and lustre_idl.h
+	 * reserves those precisely because they are not inode numbers:
+	 * lost+found would be [0xb:0x0:0x0], which is FID_SEQ_RSVD and names
+	 * something else entirely.  Below the IGIF range there is no IGIF,
+	 * and the object is left with the target's own id for it.
+	 */
+	return fid_is_igif(fid);
 }
 
 /* The cheap stage: what the object carries, before any xattr is read. */
@@ -974,34 +1013,9 @@ static int scan_sink_object(void *ctx, const struct llapi_scan_obj *obj)
 		if (lma.lma_incompat & LMAI_ENCRYPT)
 			rec.lfsr_stx.stx_attributes |= STATX_ATTR_ENCRYPTED;
 		rec.lfsr_valid |= LLAPI_SCAN_ATTRS;
-		rec.lfsr_fid = lma.lma_self_fid;
-		scan_idif_set_index(dev, &rec.lfsr_fid);
-		if (fid_is_sane(&rec.lfsr_fid))
-			rec.lfsr_valid |= LLAPI_SCAN_FID;
-	} else if ((obj->so_valid & LLAPI_SCAN_SO_GEN) &&
-		   scan_tgt_has_igif(dev)) {
-		/*
-		 * No LMA, so no FID of its own recorded: on MDT0000 the inode
-		 * number and its generation are an IGIF, which is the FID such
-		 * an object has.  osd_scrub.c answers one the same way rather
-		 * than leaving a caller to assemble it.  The build takes a
-		 * 32-bit inode, which is what a backend with a generation
-		 * carries -- a ZFS object id is wider and has no IGIF form,
-		 * and leaves LLAPI_SCAN_SO_GEN clear.
-		 */
-		lu_igif_build(&rec.lfsr_fid, (__u32)obj->so_id, obj->so_gen);
-		/*
-		 * fid_is_igif() and not fid_is_sane(): an inode numbered 1 to
-		 * 11 builds a sequence fid_seq_is_rsvd() calls sane, and
-		 * lustre_idl.h reserves those precisely because they are not
-		 * inode numbers: lost+found would be [0xb:0x0:0x0], which is
-		 * FID_SEQ_RSVD and names something else entirely.  Below the
-		 * IGIF range there is no IGIF, and the object is left with
-		 * the target's own id for it.
-		 */
-		if (fid_is_igif(&rec.lfsr_fid))
-			rec.lfsr_valid |= LLAPI_SCAN_FID;
 	}
+	if (scan_obj_fid(dev, obj, &lma, have_lma, &rec.lfsr_fid))
+		rec.lfsr_valid |= LLAPI_SCAN_FID;
 
 	/* Raw, as on disk: llapi_layout_get_by_xattr() swabs it. */
 	val = scan_xattr(obj, LLAPI_SCAN_XA_LOV, &len);
@@ -1104,7 +1118,7 @@ static void *scan_worker_run(void *arg)
 			break;
 
 		rc = dev->sd_be->sb_scan_chunk(dev->sd_tgt, w->sw_bectx, idx,
-					       &sink, &done);
+					       0, &sink, &done);
 		if (rc < 0) {
 			int zero = 0;
 
@@ -1184,6 +1198,7 @@ static void scan_backend_load(void)
 	struct llapi_scan_backend *be;
 	char filename[PATH_MAX];
 	const char *dirname;
+	const __u32 *abi;
 	void *handle;
 
 	snprintf(filename, sizeof(filename), PLUGIN_DIR"/scan_osd_ldiskfs.so");
@@ -1202,6 +1217,15 @@ static void scan_backend_load(void)
 		/* worth saying out loud: the caller asked for a scan */
 		llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -ENOTSUP,
 			    "no device scan backend: %s", dlerror());
+		return;
+	}
+
+	abi = dlsym(handle, "scan_ldiskfs_abi");
+	if (abi == NULL || *abi != LLAPI_SCAN_BACKEND_ABI) {
+		llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -ENOTSUP,
+			    "%s was built for another liblustreapi; install the matching lustre-osd-ldiskfs-mount",
+			    filename);
+		dlclose(handle);
 		return;
 	}
 
@@ -1370,6 +1394,40 @@ static int scan_device_sweep(struct scan_dev *dev, struct scan_worker *workers,
 }
 
 /*
+ * The fsname is everything before the label's last eight characters,
+ * which are the target and the separator mkfs.lustre writes to say how it
+ * was last registered: "testfs-MDT0000" once registered, "testfs:MDT0000"
+ * never mounted, "testfs=MDT0000" after writeconf, "testfs+MDT0000" after
+ * --nolocallogs.  scan_ldiskfs_label() cuts the same eight, and the
+ * caller has checked that the label parsed.
+ *
+ * A mount of another filesystem cannot be caught any later: FID sequences
+ * are not unique across filesystems -- FID_SEQ_ROOT is a constant and
+ * every controller starts from FID_SEQ_NORMAL -- so fld_client_lookup()
+ * would find a range and answer with a pathname from the wrong filesystem.
+ *
+ * Return: 0 if @fsname is NULL or the target's, -EXDEV otherwise.
+ */
+static int scan_check_fsname(const char *device,
+			     const struct llapi_scan_tgt *tgt,
+			     const char *fsname)
+{
+	size_t flen = strlen(tgt->tt_label);
+
+	if (fsname == NULL)
+		return 0;
+	if (flen > 8 && strlen(fsname) == flen - 8 &&
+	    strncmp(tgt->tt_label, fsname, flen - 8) == 0)
+		return 0;
+
+	llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -EXDEV,
+		    "%s is a target of '%.*s', not of '%s': FIDs from one filesystem resolve on another and would print its paths",
+		    device, flen > 8 ? (int)(flen - 8) : 0, tgt->tt_label,
+		    fsname);
+	return -EXDEV;
+}
+
+/*
  * The scan proper, plus the one thing a caller cannot check for itself.
  *
  * lfsp_fsname, when not NULL, is the filesystem the caller is resolving
@@ -1446,36 +1504,9 @@ int scan_device_run_checked(const char *device,
 		goto out_close;
 	}
 
-	/*
-	 * The fsname is everything before the label's last eight characters,
-	 * which are the target and the separator mkfs.lustre writes to say
-	 * how it was last registered: "testfs-MDT0000" once registered,
-	 * "testfs:MDT0000" never mounted, "testfs=MDT0000" after writeconf,
-	 * "testfs+MDT0000" after --nolocallogs.  scan_ldiskfs_label() cuts
-	 * the same eight, and the flag tested above says the label parsed.
-	 *
-	 * A mount of another filesystem cannot be caught any later: FID
-	 * sequences are not unique across filesystems -- FID_SEQ_ROOT is a
-	 * constant and every controller starts from FID_SEQ_NORMAL -- so
-	 * fld_client_lookup() would find a range and answer with a pathname
-	 * from the wrong filesystem.
-	 */
-	if (spl.lfsp_fsname != NULL) {
-		const char *want_fsname = spl.lfsp_fsname;
-		size_t flen = strlen(dev.sd_tgt_info.tt_label);
-
-		if (flen <= 8 || strlen(want_fsname) != flen - 8 ||
-		    strncmp(dev.sd_tgt_info.tt_label, want_fsname, flen - 8)) {
-			llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO,
-				    -EXDEV,
-				    "%s is a target of '%.*s', not of '%s': FIDs from one filesystem resolve on another and would print its paths",
-				    device,
-				    flen > 8 ? (int)(flen - 8) : 0,
-				    dev.sd_tgt_info.tt_label, want_fsname);
-			rc = -EXDEV;
-			goto out_close;
-		}
-	}
+	rc = scan_check_fsname(device, &dev.sd_tgt_info, spl.lfsp_fsname);
+	if (rc != 0)
+		goto out_close;
 
 	/*
 	 * The target is known now, so the demand mask can be answered for
@@ -1563,5 +1594,655 @@ out_workers:
 out_close:
 	dev.sd_be->sb_close(dev.sd_tgt);
 
+	return rc;
+}
+
+/*
+ * The device as a source of an LFU Object Stream, for llapi_scan_open().
+ *
+ * A read runs in the caller's thread, with one backend worker per stream:
+ * a consumer that wants more threads opens more shards, which is how
+ * lfu.capnp parallelises a scan.  The backend's units of work are the
+ * stream's positions.  A shard is a range of them, and a cursor names a
+ * unit and the first object id in it not yet sent, so a read can stop
+ * when its buffer is full and the next one go on from the same object:
+ * within a unit a backend hands objects over in increasing id order.
+ *
+ * Records carry the object's attributes and its EAs as the target stores
+ * them, and are read back into the same struct llapi_scan_rec a callback
+ * gets.  An object without a FID is sent with a zero FID, and its inode
+ * number on the target, li_ino, names it.
+ *
+ * A read that fails after it placed records returns them, with the cursor
+ * of the position after the last object it accounted for, and the error
+ * comes from the next read, which starts there.  So a filter that stops
+ * the scan, or an inode table that cannot be read at all, loses no object
+ * read before it, as llapi_scan_device() delivers those too.
+ */
+#define LFU_DEV_CURSOR_MAGIC	0x6455464cU	/* "LFUd" */
+#define LFU_DEV_CURSOR_VERSION	1
+
+/* Little-endian on the wire, like the chunk it travels in. */
+struct lfu_dev_cursor {
+	__u32	dc_magic;
+	__u8	dc_version;
+	__u8	dc_source;		/* LFU_SOURCE_DEVICE */
+	__u16	dc_padding;
+	__u32	dc_shard_index;
+	__u32	dc_shard_count;
+	__u32	dc_target;		/* lfu_dev_target_id() */
+	__u32	dc_padding2;
+	__u64	dc_unit;		/* the backend's unit of work */
+	__u64	dc_next;		/* first object id not sent, or 0 */
+};
+
+static_assert(sizeof(struct lfu_dev_cursor) == LLAPI_SCAN_CURSOR_MAX,
+	      "a device cursor fills the room a chunk keeps for it");
+/* LfuInode.flags are LUSTRE_*_FL, so_flags the STATX_ATTR_* of the same */
+static_assert(STATX_ATTR_IMMUTABLE == LUSTRE_IMMUTABLE_FL &&
+	      STATX_ATTR_APPEND == LUSTRE_APPEND_FL,
+	      "a backend's inode flags are Lustre's");
+
+struct lfu_dev {
+	struct scan_dev		 ld_dev;
+	void			*ld_bectx;
+	struct llapi_scan_stats	 ld_stats;
+	__u64			 ld_begin;	/* the shard's units */
+	__u64			 ld_end;
+	__u32			 ld_shard_index;
+	__u32			 ld_shard_count;
+	__u32			 ld_target;
+	__u32			 ld_ea;		/* LFU_EA_* bits to send */
+	bool			 ld_partial;
+	/* the read in progress */
+	struct lfu_fill		 ld_fill;
+	__u64			 ld_unit;
+	__u64			 ld_resume;	/* ids below it were sent */
+	bool			 ld_quiet;	/* skips are of those */
+	int			 ld_full;	/* -ENOSPC or -EOVERFLOW */
+	__u64			 ld_full_id;
+	__u64			 ld_passed;	/* and if lfsp_filter passed it */
+	/*
+	 * The position after the last object this read accounted for, and
+	 * the counters as they were then: where a read that fails later
+	 * stops instead, so that what it placed is not lost.
+	 */
+	bool			 ld_marked;
+	bool			 ld_mark_bare;	/* no object met since */
+	__u64			 ld_mark_unit;
+	__u64			 ld_mark_next;
+	__u32			 ld_mark_scanned;	/* the open chunk's */
+	__u32			 ld_mark_errors;
+	struct llapi_scan_summary ld_mark_sum;
+	struct llapi_scan_stats	 ld_mark_stats;
+};
+
+/* FNV-1a: not a secret, only enough to tell one target's cursor from another */
+static __u32 lfu_dev_hash(const void *buf, size_t len)
+{
+	const unsigned char *p = buf;
+	__u32 h = 2166136261U;
+
+	while (len-- > 0) {
+		h ^= *p++;
+		h *= 16777619U;
+	}
+	return h;
+}
+
+/*
+ * What tells one target from another in a cursor.  The filesystem's UUID,
+ * where the backend reads one: a label does not, as two filesystems left
+ * with the default fsname have the same labels, and a target reformatted
+ * under its old name keeps its label.  Without a UUID, the label, but
+ * with its separator made one: mkfs.lustre's ":" becomes "-" at the first
+ * mount, and "=" or "+" after a writeconf, and the target is the same.
+ */
+static __u32 lfu_dev_target_id(const struct llapi_scan_tgt *tgt)
+{
+	static const __u8 zero[sizeof(tgt->tt_uuid)];
+	char label[sizeof(tgt->tt_label)];
+	size_t len;
+
+	if (memcmp(tgt->tt_uuid, zero, sizeof(zero)) != 0)
+		return lfu_dev_hash(tgt->tt_uuid, sizeof(tgt->tt_uuid));
+
+	snprintf(label, sizeof(label), "%s", tgt->tt_label);
+	len = strlen(label);
+	if (len >= 8 && strchr(":-=+", label[len - 8]) != NULL)
+		label[len - 8] = '-';
+	return lfu_dev_hash(label, len);
+}
+
+static void lfu_dev_cursor_put(const struct lfu_dev *ld, __u64 unit,
+			       __u64 next, struct lfu_dev_cursor *c)
+{
+	memset(c, 0, sizeof(*c));
+	c->dc_magic = __cpu_to_le32(LFU_DEV_CURSOR_MAGIC);
+	c->dc_version = LFU_DEV_CURSOR_VERSION;
+	c->dc_source = LFU_SOURCE_DEVICE;
+	c->dc_shard_index = __cpu_to_le32(ld->ld_shard_index);
+	c->dc_shard_count = __cpu_to_le32(ld->ld_shard_count);
+	c->dc_target = __cpu_to_le32(ld->ld_target);
+	c->dc_unit = __cpu_to_le64(unit);
+	c->dc_next = __cpu_to_le64(next);
+}
+
+/*
+ * A cursor is the consumer's to hand back, so it is checked like anything
+ * else that crossed a hop: one this stream did not write is -ESTALE, which
+ * lfu.capnp says means "start the shard over".
+ */
+static int lfu_dev_cursor_get(const struct lfu_dev *ld, const void *buf,
+			      __u32 len, __u64 *unit, __u64 *next)
+{
+	struct lfu_dev_cursor c;
+
+	if (len == 0) {
+		*unit = ld->ld_begin;
+		*next = 0;
+		return 0;
+	}
+	if (len != sizeof(c))
+		return -ESTALE;
+
+	memcpy(&c, buf, sizeof(c));
+	if (__le32_to_cpu(c.dc_magic) != LFU_DEV_CURSOR_MAGIC ||
+	    c.dc_version != LFU_DEV_CURSOR_VERSION ||
+	    c.dc_source != LFU_SOURCE_DEVICE ||
+	    __le32_to_cpu(c.dc_shard_index) != ld->ld_shard_index ||
+	    __le32_to_cpu(c.dc_shard_count) != ld->ld_shard_count ||
+	    __le32_to_cpu(c.dc_target) != ld->ld_target)
+		return -ESTALE;
+
+	*unit = __le64_to_cpu(c.dc_unit);
+	*next = __le64_to_cpu(c.dc_next);
+	if (*unit < ld->ld_begin || *unit > ld->ld_end)
+		return -ESTALE;
+	return 0;
+}
+
+/*
+ * The EAs a demand mask needs sent: what scan_sink_object() reads from them
+ * for the fields asked for.  A size needs the layout, SOM and the directory
+ * stripe, as scan_want_xattr() says.
+ */
+static __u32 lfu_dev_ea_want(__u64 want, __u64 flags)
+{
+	__u32 ea = 0;
+
+	if (want & (LLAPI_SCAN_LMA | LLAPI_SCAN_CLASS | LLAPI_SCAN_ATTRS))
+		ea |= LFU_EA_BIT(LFU_EA_LMA);
+	if (want & (LLAPI_SCAN_LINKEA | LLAPI_SCAN_PARENT))
+		ea |= LFU_EA_BIT(LFU_EA_LINK);
+	/* an OST object's file, from trusted.fid */
+	if (want & LLAPI_SCAN_OWNER)
+		ea |= LFU_EA_BIT(LFU_EA_FID);
+	/* the class of an internal object depends on whether it has one */
+	if ((want & LLAPI_SCAN_CLASS) && (flags & LLAPI_SCAN_F_INTERNAL))
+		ea |= LFU_EA_BIT(LFU_EA_LINK);
+	if (want & LLAPI_SCAN_LAYOUT)
+		ea |= LFU_EA_BIT(LFU_EA_LOV);
+	if (want & (LLAPI_SCAN_LMV | LLAPI_SCAN_LMV_FOREIGN |
+		    LLAPI_SCAN_LMV_SHARD))
+		ea |= LFU_EA_BIT(LFU_EA_LMV);
+	if (want & LLAPI_SCAN_HSM)
+		ea |= LFU_EA_BIT(LFU_EA_HSM);
+	if (want & LLAPI_SCAN_NAMES_ENC)
+		ea |= LFU_EA_BIT(LFU_EA_ENC);
+	if (want & (LLAPI_SCAN_SIZE | LLAPI_SCAN_BLOCKS |
+		    LLAPI_SCAN_LAZY_SIZE | LLAPI_SCAN_LAZY_BLOCKS))
+		ea |= LFU_EA_BIT(LFU_EA_LOV) | LFU_EA_BIT(LFU_EA_SOM) |
+		      LFU_EA_BIT(LFU_EA_LMV);
+	return ea;
+}
+
+static void lfu_dev_inode(const struct lfu_dev *ld,
+			  const struct llapi_scan_obj *obj,
+			  const struct lustre_mdt_attrs *lma, bool have_lma,
+			  const struct lu_fid *fid, struct llapi_scan_inode *li)
+{
+	static const struct {
+		enum llapi_scan_xattr	xa;
+		enum lfu_ea		ea;
+	} map[] = {
+		{ LLAPI_SCAN_XA_LMA,	LFU_EA_LMA },
+		{ LLAPI_SCAN_XA_LOV,	LFU_EA_LOV },
+		{ LLAPI_SCAN_XA_LMV,	LFU_EA_LMV },
+		{ LLAPI_SCAN_XA_SOM,	LFU_EA_SOM },
+		{ LLAPI_SCAN_XA_LINK,	LFU_EA_LINK },
+		{ LLAPI_SCAN_XA_HSM,	LFU_EA_HSM },
+		{ LLAPI_SCAN_XA_PFID,	LFU_EA_FID },
+		{ LLAPI_SCAN_XA_ENC,	LFU_EA_ENC },
+	};
+	unsigned int i;
+
+	memset(li, 0, sizeof(*li));
+	li->li_fid = *fid;
+	li->li_size = obj->so_size;
+	li->li_blocks = obj->so_blocks;
+	li->li_atime = obj->so_atime;
+	li->li_mtime = obj->so_mtime;
+	li->li_ctime = obj->so_ctime;
+	li->li_atime_nsec = obj->so_atime_nsec;
+	li->li_mtime_nsec = obj->so_mtime_nsec;
+	li->li_ctime_nsec = obj->so_ctime_nsec;
+	li->li_ino = obj->so_id;
+	li->li_mode = obj->so_mode;
+	li->li_uid = obj->so_uid;
+	li->li_gid = obj->so_gid;
+	li->li_nlink = obj->so_nlink;
+	/* the inode's flags, and encryption, which the OSD keeps in the LMA */
+	li->li_flags = obj->so_flags & obj->so_attrs_mask;
+	if (have_lma && (lma->lma_incompat & LMAI_ENCRYPT))
+		li->li_flags |= LUSTRE_ENCRYPT_FL;
+	/* la_rdev, the client's old_encode_dev() form */
+	li->li_rdev = obj->so_rdev;
+	if (obj->so_valid & LLAPI_SCAN_SO_BTIME) {
+		li->li_btime = obj->so_btime;
+		li->li_btime_nsec = obj->so_btime_nsec;
+	}
+	if (obj->so_valid & LLAPI_SCAN_SO_PROJID)
+		li->li_projid = obj->so_projid;
+
+	if (ld->ld_partial) {
+		li->li_valid = LFU_ATTR_BIT(LFU_ATTR_SIZE) |
+			       LFU_ATTR_BIT(LFU_ATTR_BLOCKS) |
+			       LFU_ATTR_BIT(LFU_ATTR_ATIME) |
+			       LFU_ATTR_BIT(LFU_ATTR_MTIME) |
+			       LFU_ATTR_BIT(LFU_ATTR_CTIME) |
+			       LFU_ATTR_BIT(LFU_ATTR_MODE) |
+			       LFU_ATTR_BIT(LFU_ATTR_UID) |
+			       LFU_ATTR_BIT(LFU_ATTR_GID) |
+			       LFU_ATTR_BIT(LFU_ATTR_NLINK) |
+			       LFU_ATTR_BIT(LFU_ATTR_FLAGS) |
+			       LFU_ATTR_BIT(LFU_ATTR_RDEV) |
+			       LFU_ATTR_BIT(LFU_ATTR_INO);
+		if (obj->so_valid & LLAPI_SCAN_SO_BTIME)
+			li->li_valid |= LFU_ATTR_BIT(LFU_ATTR_BTIME);
+		if (obj->so_valid & LLAPI_SCAN_SO_PROJID)
+			li->li_valid |= LFU_ATTR_BIT(LFU_ATTR_PROJID);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(map); i++) {
+		const void *val;
+		size_t len = 0;
+
+		if (!(ld->ld_ea & LFU_EA_BIT(map[i].ea)))
+			continue;
+		val = scan_xattr(obj, map[i].xa, &len);
+		if (val == NULL)
+			continue;
+		li->li_ea[map[i].ea].ld_buf = val;
+		li->li_ea[map[i].ea].ld_len = len;
+	}
+}
+
+static int lfu_dev_prefilter(void *ctx, const struct llapi_scan_obj *obj)
+{
+	struct lfu_dev *ld = ctx;
+	struct scan_dev *dev = &ld->ld_dev;
+	struct llapi_scan_rec rec;
+	int rc;
+
+	/* sent by an earlier read, which stopped inside this unit */
+	if (obj->so_id < ld->ld_resume)
+		return 1;
+	ld->ld_resume = 0;
+	ld->ld_quiet = false;
+	ld->ld_mark_bare = false;
+
+	ld->ld_stats.ss_seen++;
+	ld->ld_fill.lff_scanned++;
+	if (dev->sd_filter == NULL)
+		return 0;
+	/* the object the last read had no room for passed already */
+	if (ld->ld_passed != 0 && ld->ld_passed == obj->so_id) {
+		ld->ld_passed = 0;
+		return 0;
+	}
+	ld->ld_passed = 0;
+
+	scan_rec_obj(dev, obj, &rec);
+	rc = dev->sd_filter(&rec, dev->sd_data);
+	if (rc > 0) {
+		ld->ld_stats.ss_filtered++;
+		ld->ld_fill.lff_sum->lss_filtered++;
+		return 1;
+	}
+	if (rc < 0) {
+		dev->sd_stop_rc = rc;
+		return -1;
+	}
+	return 0;
+}
+
+/* @unit and @next are where a read goes on after what it accounted for */
+static void lfu_dev_mark(struct lfu_dev *ld, __u64 unit, __u64 next)
+{
+	ld->ld_marked = true;
+	ld->ld_mark_bare = true;
+	ld->ld_mark_unit = unit;
+	ld->ld_mark_next = next;
+	ld->ld_mark_scanned = ld->ld_fill.lff_scanned;
+	ld->ld_mark_errors = ld->ld_fill.lff_errors;
+	ld->ld_mark_sum = *ld->ld_fill.lff_sum;
+	ld->ld_mark_stats = ld->ld_stats;
+}
+
+static int lfu_dev_object(void *ctx, const struct llapi_scan_obj *obj)
+{
+	struct lfu_dev *ld = ctx;
+	struct scan_dev *dev = &ld->ld_dev;
+	struct lustre_mdt_attrs lma = { 0 };
+	struct lfu_dev_cursor cur;
+	struct llapi_scan_inode li;
+	enum llapi_scan_class cls;
+	struct lu_fid fid = { 0 };
+	bool have_lma;
+	int rc;
+
+	have_lma = scan_decode_lma(obj, &lma);
+	cls = scan_classify(&lma, have_lma,
+			    dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_MDT,
+			    scan_has_link(obj));
+	ld->ld_stats.ss_class[cls]++;
+
+	if (cls != dev->sd_visible &&
+	    !(dev->sd_flags & LLAPI_SCAN_F_INTERNAL))
+		return 0;
+	/* one without a FID is sent with a zero FID, named by its li_ino */
+	if (!scan_obj_fid(dev, obj, &lma, have_lma, &fid))
+		memset(&fid, 0, sizeof(fid));
+
+	lfu_dev_inode(ld, obj, &lma, have_lma, &fid, &li);
+	lfu_dev_cursor_put(ld, ld->ld_unit, obj->so_id, &cur);
+	rc = lfu_fill_inode(&ld->ld_fill, &li, &cur, sizeof(cur));
+	if (rc >= 0) {
+		if (rc == 0)
+			ld->ld_stats.ss_emitted++;
+		/* ids grow within a unit: the next read starts past it */
+		lfu_dev_mark(ld, ld->ld_unit, obj->so_id + 1);
+		return 0;
+	}
+
+	/* the read is full: this object is the next read's first */
+	ld->ld_full = rc;
+	ld->ld_full_id = obj->so_id;
+	ld->ld_passed = obj->so_id;
+	ld->ld_stats.ss_seen--;
+	ld->ld_stats.ss_class[cls]--;
+	return -1;
+}
+
+static void lfu_dev_skip(void *ctx, enum llapi_scan_skip why)
+{
+	struct lfu_dev *ld = ctx;
+
+	/*
+	 * Before the first object past the cursor, a skip is of an object
+	 * an earlier read already counted.  The backend does not say which
+	 * object it skipped; it hands them over in order, so every skip
+	 * before that object is of one below it.
+	 */
+	if (ld->ld_quiet)
+		return;
+	/* as scan_sink_skip(): a skipped xattr read is of an object seen */
+	if (why != LLAPI_SCAN_SKIP_XATTR) {
+		ld->ld_stats.ss_seen++;
+		ld->ld_fill.lff_scanned++;
+	}
+	ld->ld_stats.ss_skipped++;
+	ld->ld_fill.lff_errors++;
+
+	/*
+	 * A read that stops goes back to the mark, and the next read starts
+	 * there quietly, so a skip between the mark and the next object
+	 * would be counted by neither: count it in the mark too.
+	 */
+	if (!ld->ld_marked || !ld->ld_mark_bare || ld->ld_mark_next == 0)
+		return;
+	if (why != LLAPI_SCAN_SKIP_XATTR) {
+		ld->ld_mark_stats.ss_seen++;
+		ld->ld_mark_scanned++;
+	}
+	ld->ld_mark_stats.ss_skipped++;
+	ld->ld_mark_errors++;
+}
+
+static int lfu_dev_read(struct llapi_scan *lfu, const void *cursor,
+			__u32 cursor_len, void *buf, __u32 max_slots,
+			struct llapi_scan_reply *reply)
+{
+	struct lfu_dev *ld = lfu->lf_priv;
+	struct scan_dev *dev = &ld->ld_dev;
+	struct llapi_scan_sink sink = {
+		.sk_ctx		= ld,
+		.sk_want_xattr	= dev->sd_want_xattr,
+		.sk_prefilter	= lfu_dev_prefilter,
+		.sk_object	= lfu_dev_object,
+		.sk_skip	= lfu_dev_skip,
+	};
+	struct llapi_scan_stats saved;
+	struct lfu_dev_cursor cur;
+	__u64 unit;
+	__u64 next;
+	int rc;
+
+	rc = lfu_dev_cursor_get(ld, cursor, cursor_len, &unit, &next);
+	if (rc != 0)
+		return rc;
+
+	/* a failed read is read again, so it counts nothing */
+	saved = ld->ld_stats;
+	/* a read from anywhere else meets that object afresh */
+	if (next != ld->ld_passed)
+		ld->ld_passed = 0;
+	lfu_fill_init(&ld->ld_fill, lfu, buf, max_slots);
+	ld->ld_full = 0;
+	ld->ld_marked = false;
+	dev->sd_stop_rc = 0;
+	if (unit < ld->ld_end)
+		lfu_fill_open(&ld->ld_fill);
+
+	while (unit < ld->ld_end) {
+		int done = 0;
+
+		ld->ld_unit = unit;
+		ld->ld_resume = next;
+		ld->ld_quiet = next != 0;
+		rc = dev->sd_be->sb_scan_chunk(dev->sd_tgt, ld->ld_bectx, unit,
+					       next, &sink, &done);
+		if (ld->ld_full != 0)
+			break;
+		if (dev->sd_stop_rc != 0)
+			rc = dev->sd_stop_rc;
+		if (rc < 0)
+			goto stopped;
+		/* no unit after this one has an object, for any shard */
+		if (done && unit + 1 < ld->ld_end)
+			ld->ld_end = unit + 1;
+		unit++;
+		next = 0;
+		lfu_dev_mark(ld, unit, 0);
+	}
+
+	if (ld->ld_full == -EOVERFLOW) {
+		reply->lsr_need_slots = ld->ld_fill.lff_need_slots;
+		rc = -EOVERFLOW;
+		goto failed;
+	}
+
+	next = ld->ld_full != 0 ? ld->ld_full_id : 0;
+	lfu_dev_cursor_put(ld, unit, next, &cur);
+	lfu_fill_close(&ld->ld_fill, &cur, sizeof(cur));
+
+	reply->lsr_slots = ld->ld_fill.lff_next_slot;
+	reply->lsr_eof = ld->ld_full == 0;
+	reply->lsr_cursor_len = sizeof(cur);
+	memcpy(reply->lsr_cursor, &cur, sizeof(cur));
+	return 0;
+
+stopped:
+	/*
+	 * Send what was placed, up to the last object accounted for; the
+	 * next read starts there and meets the error again, with nothing
+	 * before it to send.
+	 */
+	if (ld->ld_marked) {
+		ld->ld_stats = ld->ld_mark_stats;
+		*ld->ld_fill.lff_sum = ld->ld_mark_sum;
+		ld->ld_fill.lff_scanned = ld->ld_mark_scanned;
+		ld->ld_fill.lff_errors = ld->ld_mark_errors;
+		ld->ld_passed = 0;
+		lfu_dev_cursor_put(ld, ld->ld_mark_unit, ld->ld_mark_next,
+				   &cur);
+		lfu_fill_close(&ld->ld_fill, &cur, sizeof(cur));
+		reply->lsr_slots = ld->ld_fill.lff_next_slot;
+		reply->lsr_eof = 0;
+		reply->lsr_cursor_len = sizeof(cur);
+		memcpy(reply->lsr_cursor, &cur, sizeof(cur));
+		return 0;
+	}
+failed:
+	ld->ld_stats = saved;
+	return rc;
+}
+
+static void lfu_dev_close(struct llapi_scan *lfu)
+{
+	struct lfu_dev *ld = lfu->lf_priv;
+	struct scan_dev *dev = &ld->ld_dev;
+	struct llapi_scan_param *sp = lfu->lf_scan;
+
+	dev->sd_be->sb_worker_fini(dev->sd_tgt, ld->ld_bectx);
+	dev->sd_be->sb_close(dev->sd_tgt);
+
+	if (sp->lfsp_stats != NULL) {
+		__u32 size = sp->lfsp_stats->ss_size;
+
+		if (size > sizeof(ld->ld_stats))
+			size = sizeof(ld->ld_stats);
+		size = scan_stats_whole(size);
+		ld->ld_stats.ss_size = size;
+		memcpy(sp->lfsp_stats, &ld->ld_stats, size);
+	}
+	free(ld);
+}
+
+static const struct lfu_stream_ops lfu_dev_ops = {
+	.lso_read	= lfu_dev_read,
+	.lso_close	= lfu_dev_close,
+};
+
+/**
+ * scan_device_lfu_open() - open a device as an LFU Object Stream source
+ * @device:	block device, image or snapshot holding an MDT or OST
+ * @lfu:	the stream; its lf_scan is set, and its lf_info and lf_want
+ *		are filled here
+ * @lp:		the caller's parameters, already checked
+ *
+ * Return: 0, or a negative errno as llapi_scan_device() returns one.
+ * lfsp_thread_count above 1 is -EINVAL: a stream reads in the caller's
+ * thread, and is read in parallel by opening its shards.
+ */
+int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
+			 const struct llapi_scan_open_param *lp)
+{
+	const struct llapi_scan_param *sp = lfu->lf_scan;
+	struct lfu_dev *ld;
+	struct scan_dev *dev;
+	__u64 known;
+	__u64 n;
+	int rc;
+
+	if ((sp->lfsp_flags & ~LLAPI_SCAN_F_KNOWN_DEV) ||
+	    sp->lfsp_thread_count > 1)
+		return -EINVAL;
+
+	pthread_once(&scan_backend_once, scan_backend_load);
+	if (scan_backend == NULL)
+		return -ENOTSUP;
+
+	ld = calloc(1, sizeof(*ld));
+	if (ld == NULL)
+		return -ENOMEM;
+	dev = &ld->ld_dev;
+	dev->sd_be = scan_backend;
+	dev->sd_filter = sp->lfsp_filter;
+	dev->sd_data = lfu->lf_scan_data;
+	dev->sd_flags = sp->lfsp_flags;
+	dev->sd_want = scan_want_widen(sp->lfsp_want != 0 ? sp->lfsp_want :
+							    ~0ULL);
+	dev->sd_want_xattr = scan_want_xattr(dev->sd_want);
+	ld->ld_stats.ss_size = sizeof(ld->ld_stats);
+
+	rc = dev->sd_be->sb_open(device, &dev->sd_tgt, &dev->sd_tgt_info);
+	if (rc < 0) {
+		scan_open_error(device, rc);
+		goto out_free;
+	}
+	/* as llapi_scan_device(): neither an MDT nor an OST is refused */
+	if (!(dev->sd_tgt_info.tt_flags &
+	      (LLAPI_SCAN_TGT_MDT | LLAPI_SCAN_TGT_OST))) {
+		llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -EINVAL,
+			    "%s: label '%s' names no MDT or OST", device,
+			    dev->sd_tgt_info.tt_label);
+		rc = -EINVAL;
+		goto out_close;
+	}
+	rc = scan_check_fsname(device, &dev->sd_tgt_info, sp->lfsp_fsname);
+	if (rc != 0)
+		goto out_close;
+
+	/* as llapi_scan_device() answers lfsp_got, for this target */
+	known = LLAPI_SCAN_WANT_KNOWN_DEV;
+	if (dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_MDT)
+		known &= ~(__u64)LLAPI_SCAN_WANT_OST_ONLY;
+	else
+		known &= ~(__u64)LLAPI_SCAN_WANT_MDT_ONLY;
+	if (!(dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_INDEX))
+		known &= ~(__u64)LLAPI_SCAN_MDT_INDEX;
+	lfu->lf_want = dev->sd_want & known;
+
+	if (dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_OST) {
+		dev->sd_visible = LLAPI_SCAN_CLS_OST_OBJ;
+		lfu->lf_info.lsi_kind = LFU_KIND_OST_OBJECTS;
+	} else {
+		dev->sd_visible = LLAPI_SCAN_CLS_VISIBLE;
+		lfu->lf_info.lsi_kind = LFU_KIND_MDT_INODES;
+	}
+	snprintf(lfu->lf_info.lsi_target, sizeof(lfu->lf_info.lsi_target),
+		 "%s", dev->sd_tgt_info.tt_label);
+
+	/* shard i of n is the i-th n-th of the units, which are disjoint */
+	n = lp->lsop_shard_count > 1 ? lp->lsop_shard_count : 1;
+	ld->ld_shard_index = lp->lsop_shard_index;
+	ld->ld_shard_count = n;
+	ld->ld_begin = dev->sd_tgt_info.tt_chunks * ld->ld_shard_index / n;
+	ld->ld_end = dev->sd_tgt_info.tt_chunks * (ld->ld_shard_index + 1) /
+		     n;
+	ld->ld_target = lfu_dev_target_id(&dev->sd_tgt_info);
+	/* what the scan reads, of what the consumer selected */
+	ld->ld_ea = lfu_dev_ea_want(dev->sd_want, dev->sd_flags) &
+		    lfu->lf_eas;
+	ld->ld_partial = lfu->lf_info.lsi_features &
+			 LFU_FEATURE_BIT(LFU_FEATURE_PARTIAL_RECORDS);
+	/* an inode holds every scalar; li_valid says where one is not */
+	lfu->lf_info.lsi_attrs = LFU_ATTRS_ALL;
+	lfu->lf_info.lsi_eas = ld->ld_ea;
+
+	rc = dev->sd_be->sb_worker_init(dev->sd_tgt, &ld->ld_bectx);
+	if (rc < 0)
+		goto out_close;
+
+	lfu->lf_ops = &lfu_dev_ops;
+	lfu->lf_priv = ld;
+	return 0;
+
+out_close:
+	dev->sd_be->sb_close(dev->sd_tgt);
+out_free:
+	free(ld);
 	return rc;
 }

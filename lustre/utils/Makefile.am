@@ -124,6 +124,7 @@ liblustreapi_la_SOURCES = libhsm_scanner.c \
 			  liblustreapi_ladvise.c \
 			  liblustreapi_layout.c \
 			  liblustreapi_lease.c \
+			  liblustreapi_lfu_stream.c \
 			  lustreapi_lfu.h \
 			  liblustreapi_lseek.c \
 			  liblustreapi_mirror.c \

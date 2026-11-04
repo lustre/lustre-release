@@ -1098,6 +1098,107 @@ int llapi_scan_chunk_inode(const struct llapi_scan_chunk *ch, __u32 idx,
 int llapi_scan_chunk_skipped(const struct llapi_scan_chunk *ch, __u32 idx,
 			     struct lu_fid *fid, int *error);
 
+/*
+ * A stream, read as LfuOpen, LfuRead and LfuClose read it: open says what
+ * to scan, each read fills the caller's buffer with whole chunks and says
+ * where to go on from, close gives the totals.
+ */
+struct llapi_scan;
+
+/*
+ * The object a stream's filter is asked about, before any of its EAs is
+ * read: the scalars the source has by then, li_valid saying which, and for
+ * a namespace walk LFU_EA_PATH.  No EA has been read, so li_fid is zero.
+ * Return 0 to send the object, 1 to drop it, or a negative errno to stop
+ * the stream, which llapi_scan_read() returns.
+ */
+typedef int (*llapi_scan_filter_t)(const struct llapi_scan_inode *li,
+				   void *data);
+
+/* lsop_flags: LLAPI_SCAN_OPEN_F_INTERNAL sends the target's own objects */
+#define LLAPI_SCAN_OPEN_F_INTERNAL	0x00000001U
+
+/**
+ * struct llapi_scan_open_param - what llapi_scan_open() is asked to scan
+ *
+ * lsop_size must be sizeof(*lp); a larger one is taken if what this
+ * library does not know of is zero.  lsop_features are LFU_FEATURE_BIT()s
+ * the consumer can read; llapi_scan_info() says which are in effect.
+ * lsop_attrs and lsop_eas select the scalars (LFU_ATTR_BIT()) and the
+ * EAs (LFU_EA_BIT()) the records are to carry; both 0 asks for the
+ * source's default.  A source may send more scalars than were selected,
+ * and lsi_attrs says which it sends.  lsop_filter, if not NULL, is
+ * called with lsop_data for each object before it is read.  lsop_fsname,
+ * if not NULL, is the filesystem the consumer resolves the target's FIDs
+ * against: a target of another is refused.
+ */
+struct llapi_scan_open_param {
+	__u32			 lsop_size;
+	__u32			 lsop_source;	/* enum lfu_source */
+	__u64			 lsop_features;
+	__u32			 lsop_chunk_size; /* 0: the default */
+	__u32			 lsop_shard_index;
+	__u32			 lsop_shard_count; /* 0, 1: the whole */
+	__u32			 lsop_flags;	/* LLAPI_SCAN_OPEN_F_* */
+	__u32			 lsop_attrs;	/* LFU_ATTR_BIT()s */
+	__u32			 lsop_eas;	/* LFU_EA_BIT()s */
+	__u32			 lsop_thread_count; /* 0, 1: the caller's */
+	__u32			 lsop_padding;	/* must be zero */
+	llapi_scan_filter_t	 lsop_filter;	/* or NULL */
+	void			*lsop_data;	/* for lsop_filter */
+	const char		*lsop_fsname;	/* or NULL */
+};
+
+/*
+ * The structures below are filled by the library, and start with their
+ * size, which the caller sets: the library fills as much as both it and
+ * the caller know of, so either may be built against a newer header.
+ */
+
+/* struct llapi_scan_info - what a stream is, as LfuOpenReply says */
+struct llapi_scan_info {
+	__u32		lsi_size;	/* sizeof(*info) */
+	__u32		lsi_kind;	/* enum lfu_kind */
+	__u32		lsi_source;	/* enum lfu_source */
+	__u32		lsi_chunk_size;
+	__u64		lsi_features;	/* LFU_FEATURE_BIT()s in effect */
+	__u32		lsi_attrs;	/* LFU_ATTR_BIT()s the records carry */
+	__u32		lsi_eas;	/* LFU_EA_BIT()s they may carry */
+	char		lsi_target[64];	/* the target's label, or path */
+};
+
+/* struct llapi_scan_summary - a stream's totals, LfuSummary */
+struct llapi_scan_summary {
+	__u32		lss_size;	/* sizeof(*sum) */
+	__u32		lss_padding;
+	__u64		lss_scanned;	/* sum of LfuChunk.scanned */
+	__u64		lss_emitted;	/* records sent */
+	__u64		lss_errors;	/* sum of LfuChunk.errors */
+	__u64		lss_slots;	/* slots sent */
+	__u64		lss_elapsed_usec;
+	__u64		lss_filtered;	/* dropped by lsop_filter */
+};
+
+/* struct llapi_scan_reply - what one read returned, LfuReadReply */
+struct llapi_scan_reply {
+	__u32			 lsr_size;	/* sizeof(*reply) */
+	__u32			 lsr_slots;	/* valid slots in the buffer */
+	__u32			 lsr_need_slots; /* with -EOVERFLOW */
+	__u32			 lsr_eof;	/* the shard is exhausted */
+	__u32			 lsr_cursor_len;
+	__u32			 lsr_padding;
+	unsigned char		 lsr_cursor[LLAPI_SCAN_CURSOR_MAX];
+	struct llapi_scan_summary lsr_summary;	/* set with lsr_eof */
+};
+
+int llapi_scan_open(const char *target, const struct llapi_scan_open_param *lp,
+		    struct llapi_scan **lfup);
+int llapi_scan_info(const struct llapi_scan *lfu, struct llapi_scan_info *info);
+int llapi_scan_read(struct llapi_scan *lfu, const void *cursor,
+		    __u32 cursor_len, void *buf, __u32 max_slots,
+		    struct llapi_scan_reply *reply);
+int llapi_scan_close(struct llapi_scan *lfu, struct llapi_scan_summary *sum);
+
 int llapi_file_fget_mdtidx(int fd, int *mdtidx);
 int llapi_dir_set_default_lmv(const char *name,
 			      const struct llapi_stripe_param *param);

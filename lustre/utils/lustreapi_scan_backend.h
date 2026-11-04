@@ -74,6 +74,10 @@ struct llapi_scan_obj {
 	__s64	so_mtime;
 	__s64	so_ctime;
 	__s64	so_btime;
+	__u32	so_atime_nsec;		/* within the second; 0: none kept */
+	__u32	so_mtime_nsec;
+	__u32	so_ctime_nsec;
+	__u32	so_btime_nsec;
 	__u32	so_valid;		/* LLAPI_SCAN_SO_* that mean anything */
 	__u32	so_xa_valid;		/* LLAPI_SCAN_XA_BIT() actually read */
 	/*
@@ -104,12 +108,23 @@ struct llapi_scan_obj {
  *
  * tt_chunks is the unit of work, its meaning the backend's: indices below it
  * must cover the target exactly once.
+ *
+ * An LFU stream (llapi_scan_open()) resumes from a cursor that names a unit
+ * and an object id in it, possibly on a later open of the same target,
+ * and drops the objects below that id before reading them.  So a backend
+ * must also hand a unit's objects over in increasing so_id order, give no
+ * object so_id 0 (a cursor's "no position"), and keep what each unit
+ * covers the same from one open of the target to the next.  A backend
+ * that broke any of these would have a resumed stream silently lose or
+ * repeat objects.
  */
 struct llapi_scan_tgt {
 	char	tt_label[64];		/* fsname-MDT0000, as formatted */
 	__u32	tt_index;		/* target index, if TGT_INDEX */
 	__u32	tt_flags;		/* LLAPI_SCAN_TGT_* */
 	__u64	tt_chunks;		/* units of work */
+	/* the filesystem's UUID, or zero where the backend has none */
+	__u8	tt_uuid[16];
 };
 
 /**
@@ -139,6 +154,11 @@ struct llapi_scan_sink {
  * core knowing what a chunk is.  It says "no chunk after this one", not
  * "this chunk is empty": the chunk carrying the tail of the target still
  * delivers its objects, and the core keeps it inside the range.
+ *
+ * @first is the lowest object id the caller still wants from the chunk, 0
+ * for all of them: a resumed LFU stream has sent those below it already.
+ * A backend may start reading near it rather than at the chunk's start,
+ * but may still hand over objects below it; the core drops them.
  */
 struct llapi_scan_backend {
 	int	(*sb_open)(const char *device, void **tgtp,
@@ -146,17 +166,26 @@ struct llapi_scan_backend {
 	void	(*sb_close)(void *tgt);
 	int	(*sb_worker_init)(void *tgt, void **wctxp);
 	void	(*sb_worker_fini)(void *tgt, void *wctx);
-	int	(*sb_scan_chunk)(void *tgt, void *wctx, __u64 idx,
+	int	(*sb_scan_chunk)(void *tgt, void *wctx, __u64 idx, __u64 first,
 				 const struct llapi_scan_sink *sink, int *done);
 };
 
+/*
+ * The layout of the structures and entry points above.  The plugin and this
+ * library ship in separate packages, so the plugin exports the value it was
+ * built with as scan_ldiskfs_abi, and a plugin built with another is refused
+ * rather than read with the wrong layout.  Change it with any of them.
+ */
+#define LLAPI_SCAN_BACKEND_ABI	2
+
 /* The ldiskfs entry points, for the build that links them in. */
+extern const __u32 scan_ldiskfs_abi;
 int scan_ldiskfs_open(const char *device, void **tgtp,
 		      struct llapi_scan_tgt *tgt);
 void scan_ldiskfs_close(void *tgt);
 int scan_ldiskfs_worker_init(void *tgt, void **wctxp);
 void scan_ldiskfs_worker_fini(void *tgt, void *wctx);
-int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx,
+int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx, __u64 first,
 			    const struct llapi_scan_sink *sink, int *done);
 
 #endif /* _LUSTREAPI_SCAN_BACKEND_H_ */

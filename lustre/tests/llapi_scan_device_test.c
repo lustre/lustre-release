@@ -523,6 +523,367 @@ static void test7(void)
 	llapi_find_param_free(param);
 }
 
+/*
+ * An order-independent digest of what a scan and a stream both carry: the
+ * FID, zero for an object without one, the inode number on the target and
+ * the attributes the inode holds itself.  The size is left out: a record
+ * gives the file's, a stream the inode's and the EAs to derive it.
+ */
+static __u64 obj_digest(const struct lu_fid *fid, __u64 ino, __u32 mode,
+			__u32 uid, __u32 gid, __u32 nlink, __s64 mtime)
+{
+	__u64 h = fid->f_seq * 0x9e3779b97f4a7c15ULL;
+
+	h ^= ino * 0xd6e8feb86659fd93ULL;
+
+	h ^= ((__u64)fid->f_oid << 32 | fid->f_ver) * 0xc2b2ae3d27d4eb4fULL;
+	h ^= ((__u64)mode << 32 | uid) * 0x165667b19e3779f9ULL;
+	h ^= ((__u64)gid << 32 | nlink) * 0x27d4eb2f165667c5ULL;
+	h ^= (__u64)mtime * 0x94d049bb133111ebULL;
+	return h ^ (h >> 31);
+}
+
+struct lfu_tally {
+	__u64	lt_count;
+	__u64	lt_digest;	/* sum of obj_digest() */
+	__u64	lt_scanned;
+	__u64	lt_slots;
+};
+
+static int digest_cb(const struct llapi_scan_rec *rec, void *data)
+{
+	struct lfu_tally *t = data;
+	struct lu_fid zero = { 0 };
+
+	/* the stream sends an object without a FID too, with a zero one */
+	t->lt_count++;
+	t->lt_digest += obj_digest(rec->lfsr_valid & LLAPI_SCAN_FID ?
+				   &rec->lfsr_fid : &zero, rec->lfsr_ino,
+				   rec->lfsr_stx.stx_mode,
+				   rec->lfsr_stx.stx_uid,
+				   rec->lfsr_stx.stx_gid,
+				   rec->lfsr_stx.stx_nlink,
+				   rec->lfsr_stx.stx_mtime.tv_sec);
+	return 0;
+}
+
+#define LFU_CS		4096U
+#define LFU_SLOTS	3U
+
+static __u64 lfu_buf[LFU_SLOTS * LFU_CS / sizeof(__u64)];
+
+/* Read every chunk of a reply's valid slots into @t. */
+static void lfu_tally_bulk(struct lfu_tally *t, __u32 slots)
+{
+	size_t len = (size_t)slots * LFU_CS;
+	size_t off = 0;
+
+	while (off < len) {
+		struct llapi_scan_chunk ch;
+		struct llapi_scan_inode li;
+		__u32 i;
+		int rc;
+
+		rc = llapi_scan_chunk_parse((char *)lfu_buf + off, len - off,
+					    LFU_CS, &ch);
+		ASSERTF(rc == 0, "chunk at %zu: %s", off, strerror(-rc));
+		ASSERTF(ch.lc_which == LFU_CHUNK_INODES ||
+			ch.lc_which == LFU_CHUNK_EMPTY,
+			"chunk at %zu carries union member %u", off,
+			ch.lc_which);
+		for (i = 0; i < ch.lc_count; i++) {
+			rc = llapi_scan_chunk_inode(&ch, i, &li);
+			ASSERTF(rc == 0, "record %u at %zu: %s", i, off,
+				strerror(-rc));
+			ASSERTF(li.li_ino != 0, "record "DFID" has no ino",
+				PFID(&li.li_fid));
+			t->lt_count++;
+			t->lt_digest += obj_digest(&li.li_fid, li.li_ino,
+						   li.li_mode, li.li_uid,
+						   li.li_gid, li.li_nlink,
+						   li.li_mtime);
+		}
+		t->lt_scanned += ch.lc_scanned;
+		t->lt_slots += ch.lc_slots;
+		off += (size_t)ch.lc_slots * LFU_CS;
+	}
+}
+
+static struct llapi_scan *lfu_open_shard(__u32 index, __u32 count)
+{
+	struct llapi_scan_open_param lp = {
+		.lsop_size = sizeof(lp),
+		.lsop_source = LFU_SOURCE_DEVICE,
+		.lsop_features = LFU_FEATURE_BIT(LFU_FEATURE_JUMBO_CHUNKS) |
+				LFU_FEATURE_BIT(LFU_FEATURE_PARTIAL_RECORDS),
+		.lsop_chunk_size = LFU_CS,
+		.lsop_shard_index = index,
+		.lsop_shard_count = count,
+	};
+	struct llapi_scan *lfu;
+	int rc;
+
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == 0, "llapi_scan_open(%s, shard %u/%u): %s", device,
+		index, count, strerror(-rc));
+	return lfu;
+}
+
+/*
+ * Read @lfu from @cursor to its end, or for @max_reads reads if not 0.
+ * The cursor to go on from is left in @reply.
+ */
+static void lfu_read_all(struct llapi_scan *lfu, struct lfu_tally *t,
+			 struct llapi_scan_reply *reply, unsigned int max_reads)
+{
+	unsigned char cursor[LLAPI_SCAN_CURSOR_MAX];
+	__u32 cursor_len = reply->lsr_cursor_len;
+	unsigned int reads = 0;
+	int rc;
+
+	memcpy(cursor, reply->lsr_cursor, cursor_len);
+	do {
+		rc = llapi_scan_read(lfu, cursor_len ? cursor : NULL,
+				     cursor_len, lfu_buf, LFU_SLOTS, reply);
+		ASSERTF(rc == 0, "llapi_scan_read: %s", strerror(-rc));
+		ASSERTF(reply->lsr_slots <= LFU_SLOTS, "%u slots",
+			reply->lsr_slots);
+		ASSERTF(reply->lsr_eof || reply->lsr_slots > 0,
+			"a read that is not the last sent nothing");
+		ASSERTF(reply->lsr_cursor_len > 0, "no cursor");
+		lfu_tally_bulk(t, reply->lsr_slots);
+		memcpy(cursor, reply->lsr_cursor, reply->lsr_cursor_len);
+		cursor_len = reply->lsr_cursor_len;
+		reads++;
+	} while (!reply->lsr_eof && (max_reads == 0 || reads < max_reads));
+}
+
+/* a pre-filter that passes everything, and counts its calls in @data */
+static int filter_count_cb(const struct llapi_scan_rec *rec, void *data)
+{
+	(*(__u64 *)data)++;
+	return 0;
+}
+
+/* the same, for a stream */
+static int lfu_filter_count_cb(const struct llapi_scan_inode *li, void *data)
+{
+	(*(__u64 *)data)++;
+	return 0;
+}
+
+static int noop_cb(const struct llapi_scan_rec *rec, void *data)
+{
+	return 0;
+}
+
+#define T8_DESC "llapi_scan_read() sends the objects llapi_scan_device() does"
+static void test8(void)
+{
+	struct llapi_scan_open_param lp = {
+		.lsop_size = sizeof(lp),
+		.lsop_source = LFU_SOURCE_DEVICE,
+		/* a large linkea or layout needs more than a 4 KiB slot */
+		.lsop_features = LFU_FEATURE_BIT(LFU_FEATURE_JUMBO_CHUNKS),
+		.lsop_chunk_size = LFU_CS,
+	};
+	struct llapi_scan_reply reply = { .lsr_size = sizeof(reply) };
+	struct llapi_scan_summary sum = { .lss_size = sizeof(sum) };
+	struct lfu_tally want = { 0 };
+	struct lfu_tally got = { 0 };
+	struct lfu_tally part = { 0 };
+	struct llapi_scan_info info = { .lsi_size = sizeof(info) };
+	struct llapi_scan *lfu;
+	unsigned char junk[LLAPI_SCAN_CURSOR_MAX];
+	__u32 i;
+	int rc;
+
+	rc = llapi_scan_device(device, NULL, digest_cb, &want);
+	ASSERTF(rc == 0, "llapi_scan_device(%s): %s", device, strerror(-rc));
+	ASSERTF(want.lt_count > 0, "no object on %s", device);
+
+	/* whole, in reads of 3 slots of 4 KiB: many reads, many chunks */
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == 0, "llapi_scan_open(%s): %s", device, strerror(-rc));
+	rc = llapi_scan_info(lfu, &info);
+	ASSERTF(rc == 0 && info.lsi_chunk_size == LFU_CS &&
+		info.lsi_source == LFU_SOURCE_DEVICE &&
+		(info.lsi_kind == LFU_KIND_MDT_INODES ||
+		 info.lsi_kind == LFU_KIND_OST_OBJECTS) &&
+		(info.lsi_eas & LFU_EA_BIT(LFU_EA_LMA)) &&
+		info.lsi_attrs == LFU_ATTR_BIT(LFU_ATTR_INO + 1) - 1,
+		"info: kind %u attrs %#x eas %#x", info.lsi_kind,
+		info.lsi_attrs, info.lsi_eas);
+	ASSERTF(info.lsi_features ==
+		LFU_FEATURE_BIT(LFU_FEATURE_JUMBO_CHUNKS),
+		"features %#llx granted, not the one asked for",
+		(unsigned long long)info.lsi_features);
+	lfu_read_all(lfu, &got, &reply, 0);
+	ASSERTF(got.lt_count == want.lt_count &&
+		got.lt_digest == want.lt_digest,
+		"stream: %llu objects (%#llx); scan: %llu (%#llx)",
+		(unsigned long long)got.lt_count,
+		(unsigned long long)got.lt_digest,
+		(unsigned long long)want.lt_count,
+		(unsigned long long)want.lt_digest);
+	ASSERTF(reply.lsr_summary.lss_emitted == got.lt_count &&
+		reply.lsr_summary.lss_slots == got.lt_slots &&
+		reply.lsr_summary.lss_scanned == got.lt_scanned,
+		"summary: emitted %llu slots %llu scanned %llu",
+		(unsigned long long)reply.lsr_summary.lss_emitted,
+		(unsigned long long)reply.lsr_summary.lss_slots,
+		(unsigned long long)reply.lsr_summary.lss_scanned);
+
+	/* a read past the end is the end again */
+	rc = llapi_scan_read(lfu, reply.lsr_cursor, reply.lsr_cursor_len,
+			     lfu_buf, LFU_SLOTS, &reply);
+	ASSERTF(rc == 0 && reply.lsr_eof && reply.lsr_slots == 0,
+		"read at the end: rc %d eof %u slots %u", rc, reply.lsr_eof,
+		reply.lsr_slots);
+
+	/* a cursor this stream did not write */
+	memset(junk, 0x5a, sizeof(junk));
+	rc = llapi_scan_read(lfu, junk, sizeof(junk), lfu_buf, LFU_SLOTS,
+			     &reply);
+	ASSERTF(rc == -ESTALE, "junk cursor: %d", rc);
+	/* a failed read leaves the cursor it was given, to retry from */
+	ASSERTF(reply.lsr_cursor_len == sizeof(junk) && reply.lsr_slots == 0 &&
+		memcmp(reply.lsr_cursor, junk, sizeof(junk)) == 0,
+		"failed read: cursor %u bytes, %u slots", reply.lsr_cursor_len,
+		reply.lsr_slots);
+	rc = llapi_scan_read(lfu, junk, 7, lfu_buf, LFU_SLOTS, &reply);
+	ASSERTF(rc == -ESTALE, "short cursor: %d", rc);
+
+	rc = llapi_scan_close(lfu, &sum);
+	ASSERTF(rc == 0 && sum.lss_emitted == got.lt_count &&
+		sum.lss_size == sizeof(sum),
+		"close: rc %d emitted %llu", rc,
+		(unsigned long long)sum.lss_emitted);
+
+	/* resumed on a new stream from a cursor the first one gave */
+	lfu = lfu_open_shard(0, 1);
+	memset(&reply, 0, sizeof(reply));
+	reply.lsr_size = sizeof(reply);
+	lfu_read_all(lfu, &part, &reply, 1);
+	llapi_scan_close(lfu, NULL);
+	/* a target that fits in one read has nothing to resume */
+	if (!reply.lsr_eof) {
+		lfu = lfu_open_shard(0, 1);
+		lfu_read_all(lfu, &part, &reply, 0);
+		llapi_scan_close(lfu, NULL);
+	}
+	ASSERTF(part.lt_count == want.lt_count &&
+		part.lt_digest == want.lt_digest,
+		"resumed: %llu objects; scan: %llu",
+		(unsigned long long)part.lt_count,
+		(unsigned long long)want.lt_count);
+
+	/* three shards make the whole, and refuse each other's cursors */
+	memset(&part, 0, sizeof(part));
+	for (i = 0; i < 3; i++) {
+		struct llapi_scan_reply r = { .lsr_size = sizeof(r) };
+
+		lfu = lfu_open_shard(i, 3);
+		lfu_read_all(lfu, &part, &r, 0);
+		if (i > 0) {
+			rc = llapi_scan_read(lfu, reply.lsr_cursor,
+					     reply.lsr_cursor_len, lfu_buf,
+					    LFU_SLOTS, &r);
+			ASSERTF(rc == -ESTALE, "shard %u took another's cursor",
+				i);
+		}
+		llapi_scan_close(lfu, NULL);
+	}
+	ASSERTF(part.lt_count == want.lt_count &&
+		part.lt_digest == want.lt_digest,
+		"3 shards: %llu objects; scan: %llu",
+		(unsigned long long)part.lt_count,
+		(unsigned long long)want.lt_count);
+
+	/* the pre-filter sees each object once, however the reads fall */
+	{
+		struct llapi_scan_param fsp = {
+			.lfsp_size = sizeof(fsp),
+			.lfsp_filter = filter_count_cb,
+		};
+		struct llapi_scan_open_param flp = lp;
+		__u64 scan_calls = 0;
+		__u64 calls = 0;
+		struct lfu_tally t = { 0 };
+
+		rc = llapi_scan_device(device, &fsp, noop_cb, &scan_calls);
+		ASSERTF(rc == 0, "filtered scan: %s", strerror(-rc));
+		flp.lsop_filter = lfu_filter_count_cb;
+		flp.lsop_data = &calls;
+		rc = llapi_scan_open(device, &flp, &lfu);
+		ASSERTF(rc == 0, "filtered open: %s", strerror(-rc));
+		memset(&reply, 0, sizeof(reply));
+		reply.lsr_size = sizeof(reply);
+		lfu_read_all(lfu, &t, &reply, 0);
+		llapi_scan_close(lfu, NULL);
+		ASSERTF(calls == scan_calls,
+			"filter called %llu times on the stream, %llu on a scan",
+			(unsigned long long)calls,
+			(unsigned long long)scan_calls);
+	}
+
+	/* the EAs selected, and no others */
+	{
+		struct llapi_scan_open_param slp = lp;
+		struct llapi_scan_chunk ch;
+		struct llapi_scan_inode li;
+		__u32 e;
+
+		slp.lsop_eas = LFU_EA_BIT(LFU_EA_LINK);
+		rc = llapi_scan_open(device, &slp, &lfu);
+		ASSERTF(rc == 0, "open for the linkea: %s", strerror(-rc));
+		rc = llapi_scan_info(lfu, &info);
+		ASSERTF(rc == 0 &&
+			(info.lsi_eas & ~LFU_EA_BIT(LFU_EA_LINK)) == 0,
+			"EAs %#x carried for the linkea alone", info.lsi_eas);
+		memset(&reply, 0, sizeof(reply));
+		reply.lsr_size = sizeof(reply);
+		rc = llapi_scan_read(lfu, NULL, 0, lfu_buf, LFU_SLOTS, &reply);
+		ASSERTF(rc == 0 && reply.lsr_slots > 0, "read: %d", rc);
+		rc = llapi_scan_chunk_parse(lfu_buf, reply.lsr_slots * LFU_CS,
+					    LFU_CS, &ch);
+		ASSERTF(rc == 0, "parse: %s", strerror(-rc));
+		for (i = 0; i < ch.lc_count; i++) {
+			rc = llapi_scan_chunk_inode(&ch, i, &li);
+			ASSERTF(rc == 0, "record %u: %s", i, strerror(-rc));
+			for (e = 0; e < LFU_EA_DATA_MAX; e++)
+				ASSERTF(e == LFU_EA_LINK ||
+					li.li_ea[e].ld_buf == NULL,
+					"record "DFID" carries EA %u",
+					PFID(&li.li_fid), e);
+		}
+		llapi_scan_close(lfu, NULL);
+	}
+
+	/* what a stream refuses */
+	lp.lsop_fsname = "nosuchfs";
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == -EXDEV, "another filesystem's target: %d", rc);
+	lp.lsop_fsname = NULL;
+	lp.lsop_chunk_size = 5000;
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == -EINVAL, "chunk size 5000: %d", rc);
+	lp.lsop_chunk_size = LFU_CS;
+	lp.lsop_shard_index = 3;
+	lp.lsop_shard_count = 3;
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == -EINVAL, "shard 3 of 3: %d", rc);
+	lp.lsop_shard_index = 0;
+	lp.lsop_shard_count = 0;
+	lp.lsop_thread_count = 2;
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == -EINVAL, "two threads: %d", rc);
+	lp.lsop_thread_count = 0;
+	lp.lsop_flags = 0x80000000U;
+	rc = llapi_scan_open(device, &lp, &lfu);
+	ASSERTF(rc == -EINVAL, "an unknown flag: %d", rc);
+}
+
 static struct test_tbl_entry test_tbl[] = {
 	TEST_REGISTER(0),
 	TEST_REGISTER(1),
@@ -532,6 +893,7 @@ static struct test_tbl_entry test_tbl[] = {
 	TEST_REGISTER(5),
 	TEST_REGISTER(6),
 	TEST_REGISTER(7),
+	TEST_REGISTER(8),
 	TEST_REGISTER_END
 };
 

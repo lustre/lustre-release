@@ -156,6 +156,9 @@ enum lfu_ea {
 
 #define LFU_EA_PTRS		11
 
+/* an EA's bit in a mask of them, the EAs an LfuProjection selects */
+#define LFU_EA_BIT(e)		(1U << (e))
+
 /* struct LfuSkipped: 3 data words */
 #define LFU_SKIPPED_DATA_WORDS	3
 #define LFU_SKIPPED_FID_SEQ	0	/* UInt64 */

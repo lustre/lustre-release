@@ -317,6 +317,21 @@ struct llapi_scan_rec;
 	((__u32)(offsetof(struct llapi_scan_stats, ss_seen) +		\
 		 sizeof(((struct llapi_scan_stats *)0)->ss_seen)))
 /*
+ * The smallest struct llapi_scan_info, _summary and _reply a caller may
+ * pass: each as first released, so that a program built against that
+ * header keeps working as the structures grow.  The reply's summary is its
+ * last field, so the reply grows with it.
+ */
+#define LLAPI_SCAN_INFO_MIN_SIZE					\
+	((__u32)(offsetof(struct llapi_scan_info, lsi_target) +		\
+		 sizeof(((struct llapi_scan_info *)0)->lsi_target)))
+#define LLAPI_SCAN_SUMMARY_MIN_SIZE					\
+	((__u32)(offsetof(struct llapi_scan_summary, lss_filtered) +	\
+		 sizeof(((struct llapi_scan_summary *)0)->lss_filtered)))
+#define LLAPI_SCAN_REPLY_MIN_SIZE					\
+	((__u32)(offsetof(struct llapi_scan_reply, lsr_summary) +	\
+		 LLAPI_SCAN_SUMMARY_MIN_SIZE))
+/*
  * What a namespace scan has to reach the MDT for.  The rest of what it can
  * answer for comes from the directory entry and is LLAPI_SCAN_DIRENT_MASK,
  * which is public because lfsp_filter runs against it.  Enumerated rather

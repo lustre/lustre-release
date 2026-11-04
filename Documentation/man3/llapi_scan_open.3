@@ -1,0 +1,378 @@
+.TH LLAPI_SCAN_OPEN 3 2026-11-04 "Lustre User API" "Lustre Library Functions"
+.SH NAME
+llapi_scan_open, llapi_scan_info, llapi_scan_read, llapi_scan_close \- read a scan as an LFU Object Stream
+.SH SYNOPSIS
+.nf
+.B #include <lustre/lustreapi.h>
+.PP
+.BI "int llapi_scan_open(const char *" target ,
+.BI "                    const struct llapi_scan_open_param *" lp ,
+.BI "                    struct llapi_scan **" lfup ");"
+.BI "int llapi_scan_info(const struct llapi_scan *" lfu ,
+.BI "                    struct llapi_scan_info *" info ");"
+.BI "int llapi_scan_read(struct llapi_scan *" lfu ", const void *" cursor ,
+.BI "                    __u32 " cursor_len ", void *" buf ,
+.BI "                    __u32 " max_slots ,
+.BI "                    struct llapi_scan_reply *" reply ");"
+.BI "int llapi_scan_close(struct llapi_scan *" lfu ,
+.BI "                     struct llapi_scan_summary *" sum ");"
+.fi
+.SH DESCRIPTION
+These functions read a scan many objects at a time. Each read fills the
+caller's buffer with chunks of the LFU Object Stream, the Cap'n Proto
+format of
+.I <linux/lustre/lfu.capnp>
+that
+.BR llapi_scan_chunk_parse (3)
+reads. They are the operation that
+.I lfu.capnp
+describes, as a function call:
+.B llapi_scan_open()
+is LfuOpen and its reply,
+.B llapi_scan_read()
+is LfuRead, and
+.B llapi_scan_close()
+is LfuClose. Chunks are written straight into the caller's buffer, and
+are the same bytes whether they are then read in place, written to a file
+or sent elsewhere.
+.LP
+.B llapi_scan_open()
+opens
+.I target
+as
+.I lp
+says, and returns the stream in
+.IR *lfup :
+.LP
+.nf
+.RS
+typedef int (*llapi_scan_filter_t)(const struct llapi_scan_inode *li,
+                                   void *data);
+\&
+struct llapi_scan_open_param {
+        __u32   lsop_size;          /* sizeof(*lp) */
+        __u32   lsop_source;        /* enum lfu_source */
+        __u64   lsop_features;      /* LFU_FEATURE_BIT()s */
+        __u32   lsop_chunk_size;    /* 0: LFU_CHUNK_SIZE_DEFAULT */
+        __u32   lsop_shard_index;
+        __u32   lsop_shard_count;   /* 0 or 1: the whole target */
+        __u32   lsop_flags;         /* LLAPI_SCAN_OPEN_F_* */
+        __u32   lsop_attrs;         /* LFU_ATTR_BIT()s */
+        __u32   lsop_eas;           /* LFU_EA_BIT()s */
+        __u32   lsop_thread_count;  /* 0 or 1: the caller's thread */
+        __u32   lsop_padding;       /* must be zero */
+        llapi_scan_filter_t lsop_filter; /* or NULL */
+        void   *lsop_data;          /* for lsop_filter */
+        const char *lsop_fsname;    /* or NULL */
+};
+.RE
+.fi
+.TP
+.I lsop_size
+is
+.IR sizeof(*lp) .
+A larger size, from a program built against a newer header, is taken if
+the fields this library does not know of are zero.
+.TP
+.I lsop_source
+.B LFU_SOURCE_DEVICE
+reads an MDT or OST from its block device, image or snapshot, as
+.BR llapi_scan_device (3)
+does.
+.B LFU_SOURCE_ANY
+chooses it too.
+.TP
+.I lsop_features
+are the optional parts of the format the consumer can read. A local
+stream grants
+.B LFU_FEATURE_JUMBO_CHUNKS
+(a chunk may span several slots, for an object too large for one),
+.B LFU_FEATURE_PARTIAL_RECORDS
+(each record's
+.I li_valid
+says which attributes it has, where an inode is too small to hold a
+project ID or birth time), and
+.B LFU_FEATURE_SKIPPED
+(a chunk names the objects it could not carry). Without
+.BR LFU_FEATURE_JUMBO_CHUNKS ,
+an object too large for a slot is counted in the chunk's errors and not
+sent.
+.TP
+.I lsop_chunk_size
+is the slot size, a power of two between
+.B LFU_CHUNK_SIZE_MIN
+and
+.BR LFU_CHUNK_SIZE_MAX .
+.TP
+.IR lsop_shard_index ", " lsop_shard_count
+open one of
+.I lsop_shard_count
+disjoint parts of the target, which together cover it. A stream reads in
+the caller's thread; shards are read in parallel by opening each of them,
+in as many threads.
+.TP
+.I lsop_flags
+.B LLAPI_SCAN_OPEN_F_INTERNAL
+also sends the target's own objects, as
+.B LLAPI_SCAN_F_INTERNAL
+does for
+.BR llapi_scan_device (3).
+An unknown flag is refused.
+.TP
+.IR lsop_attrs ", " lsop_eas
+select what the records carry: the scalars, as
+.BR LFU_ATTR_BIT() s,
+and the EAs, as
+.BR LFU_EA_BIT() s
+of
+.BR "enum lfu_ea" ,
+as an LfuProjection does. Both 0 asks for the source's default, which
+for a device is every scalar and every EA it reads. A device reads all
+the scalars of an inode at once, so it sends them all whatever
+.I lsop_attrs
+says, but it sends no EA that is not selected.
+.B llapi_scan_info()
+says what was granted.
+.TP
+.I lsop_thread_count
+above 1 is refused for a device: a device stream reads in the caller's
+thread.
+.TP
+.I lsop_filter
+is called with
+.I lsop_data
+for each object before it is read, with the scalars the source has by
+then and
+.I li_valid
+saying which. A device stream has read no EA, so
+.I li_fid
+is zero. It returns 0 to send the object, 1 to drop it, or a negative
+errno to stop the stream, which the read returns. Every object a read
+meets is filtered, so an object read again is filtered again: after a
+failed read, on a read from an earlier cursor, or on a new stream. The
+one exception is the object the last read on this stream stopped at,
+which a read from the cursor it returned is not filtered twice for.
+A filter that counts objects, or has other side effects, must allow for
+this.
+.TP
+.I lsop_fsname
+is the filesystem the consumer resolves the target's FIDs against, as
+.BR llapi_search_fsname (3)
+answers for its mount; a target of another is refused with
+.BR -EXDEV .
+NULL leaves the target unchecked.
+.LP
+.B llapi_scan_info()
+says what the stream is:
+.LP
+.nf
+.RS
+struct llapi_scan_info {
+        __u32   lsi_size;          /* sizeof(*info), set by the caller */
+        __u32   lsi_kind;          /* enum lfu_kind */
+        __u32   lsi_source;        /* enum lfu_source */
+        __u32   lsi_chunk_size;
+        __u64   lsi_features;      /* in effect */
+        __u32   lsi_attrs;         /* LFU_ATTR_BIT()s carried */
+        __u32   lsi_eas;           /* LFU_EA_BIT()s carried */
+        char    lsi_target[64];    /* the target's label */
+};
+.RE
+.fi
+.LP
+.B LFU_KIND_MDT_INODES
+or
+.B LFU_KIND_OST_OBJECTS
+for a device.
+.LP
+This structure, the reply and the summary are the caller's, and start
+with their size, which the caller sets. The library fills what both it
+and the caller know of, and zeroes the rest, so a program built against
+an older or a newer header works with this library either way.
+.LP
+.B llapi_scan_read()
+fills
+.IR buf ,
+.I max_slots
+slots of the stream's chunk size, 8-byte aligned, with whole chunks from
+.I cursor
+on, and returns in
+.I reply
+how many slots are valid and where to go on from:
+.LP
+.nf
+.RS
+struct llapi_scan_reply {
+        __u32   lsr_size;          /* sizeof(*reply), set by the caller */
+        __u32   lsr_slots;         /* valid slots in buf */
+        __u32   lsr_need_slots;    /* with -EOVERFLOW */
+        __u32   lsr_eof;           /* the shard is exhausted */
+        __u32   lsr_cursor_len;
+        __u32   lsr_padding;
+        unsigned char lsr_cursor[LLAPI_SCAN_CURSOR_MAX];
+        struct llapi_scan_summary lsr_summary; /* with lsr_eof */
+};
+.RE
+.fi
+.LP
+A NULL
+.I cursor
+starts at the beginning of the shard. Pass
+.I lsr_cursor
+to the next read; it may be passed from the same
+.IR reply .
+A read that fails sends nothing and leaves the cursor it was given in
+.IR reply ,
+so passing it again, with a larger buffer after
+.B -EOVERFLOW
+for instance, retries from the same place.
+A read that meets an error after it has placed records, such as a
+filter that stops the scan or an inode table that cannot be read at
+all, sends them, and its cursor is the position after the last object
+it accounted for; the next read, from there, returns the error.
+Each chunk also carries the cursor of the position just after it, so a
+consumer that has processed only some of a read's chunks can resume from
+the last one it finished. A cursor stays valid across streams of the
+same target and shard, so a scan can be resumed after a restart by
+opening the stream again. The target is told by its filesystem UUID,
+so a cursor of another target, or of the same one reformatted, is
+.BR -ESTALE .
+A read that reaches the end of the shard sets
+.I lsr_eof
+and the totals in
+.IR lsr_summary ;
+a read after that returns no slots and
+.I lsr_eof
+again. The totals count every read, so chunks read again on the same
+stream are counted again.
+.LP
+Records carry the object's FID and the attributes its inode holds, and
+the EAs selected, as the target stores them: the size of a regular file
+on an MDT, for instance, is the inode's, with
+.B trusted.lov
+and
+.B trusted.som
+to say what the file's is.
+Every record carries the object's inode number on the target in
+.IR li_ino ,
+and an object without a FID is sent with a zero FID, so that its inode
+number names it.
+An object the backend could not read is not sent and is counted in the
+chunk's
+.I scanned
+and
+.IR errors .
+So, without
+.BR LFU_FEATURE_JUMBO_CHUNKS ,
+is one too large for a slot.
+With
+.BR LFU_FEATURE_SKIPPED ,
+only the object too large for a slot is named in the chunk's skipped
+list, by its FID, which is zero for an object without one, so
+.I lc_skipped
+can be less than
+.IR lc_errors .
+.LP
+.B llapi_scan_close()
+closes the stream and returns its totals in
+.IR sum ,
+if not NULL:
+.LP
+.nf
+.RS
+struct llapi_scan_summary {
+        __u32   lss_size;          /* sizeof(*sum), set by the caller */
+        __u32   lss_padding;
+        __u64   lss_scanned;       /* objects examined */
+        __u64   lss_emitted;       /* records sent */
+        __u64   lss_errors;        /* objects not sent */
+        __u64   lss_slots;         /* slots sent */
+        __u64   lss_elapsed_usec;  /* since the open */
+        __u64   lss_filtered;      /* dropped by lsop_filter */
+};
+.RE
+.fi
+.SH RETURN VALUES
+These functions return 0 on success, or a negative errno.
+.B llapi_scan_open()
+returns
+.B -EINVAL
+for a parameter it cannot honour,
+.B -ENOENT
+for a source this library does not have,
+.B -EXDEV
+for a target of another filesystem than
+.IR lsop_fsname ,
+and otherwise what
+.BR llapi_scan_device (3)
+returns for the target.
+.B llapi_scan_read()
+returns
+.B -ESTALE
+for a cursor this stream cannot resume from, which means the shard must
+be read again from its start;
+.B -EOVERFLOW
+when the next object needs a chunk of
+.I lsr_need_slots
+slots, more than
+.IR max_slots ,
+in which case nothing was sent; the value
+.I lsop_filter
+returned to stop the scan; or the error that ended it.
+.SH EXAMPLES
+Count the objects of an MDT, 64 slots of 64 KiB at a time:
+.LP
+.EX
+        struct llapi_scan_open_param lp = {
+                .lsop_size     = sizeof(lp),
+                .lsop_source   = LFU_SOURCE_DEVICE,
+                .lsop_features = LFU_FEATURE_BIT(LFU_FEATURE_JUMBO_CHUNKS),
+        };
+        struct llapi_scan_reply r = { .lsr_size = sizeof(r) };
+        struct llapi_scan *lfu;
+        __u64 n = 0;
+        void *buf;
+\&
+        if (posix_memalign(&buf, 4096, 64 * LFU_CHUNK_SIZE_DEFAULT))
+                return -ENOMEM;
+        if (llapi_scan_open("/dev/vdb", &lp, &lfu) != 0) {
+                free(buf);
+                return -EIO;
+        }
+        do {
+                size_t off = 0;
+\&
+                if (llapi_scan_read(lfu, r.lsr_cursor, r.lsr_cursor_len,
+                                   buf, 64, &r) != 0)
+                        break;
+                while (off < (size_t)r.lsr_slots * LFU_CHUNK_SIZE_DEFAULT) {
+                        struct llapi_scan_chunk ch;
+\&
+                        if (llapi_scan_chunk_parse((char *)buf + off,
+                                        r.lsr_slots *
+                                        LFU_CHUNK_SIZE_DEFAULT - off,
+                                        LFU_CHUNK_SIZE_DEFAULT, &ch) != 0)
+                                break;
+                        n += ch.lc_count;
+                        off += (size_t)ch.lc_slots *
+                               LFU_CHUNK_SIZE_DEFAULT;
+                }
+        } while (!r.lsr_eof);
+        llapi_scan_close(lfu, NULL);
+        free(buf);
+.EE
+.SH AVAILABILITY
+.BR llapi_scan_open() ,
+.BR llapi_scan_info() ,
+.B llapi_scan_read()
+and
+.B llapi_scan_close()
+are part of the
+.BR lustre (7)
+user application interface library since release 2.18.0.
+.\" Added in commit v2_17_60-xxx-gxxxxxxxxx
+.SH SEE ALSO
+.BR llapi_scan_chunk_parse (3),
+.BR llapi_scan_device (3),
+.BR llapi_scan_namespace (3),
+.BR lustreapi (7)

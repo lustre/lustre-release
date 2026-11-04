@@ -160,6 +160,8 @@ static int scan_errcode(errcode_t err)
 	return -EIO;
 }
 
+const __u32 scan_ldiskfs_abi = LLAPI_SCAN_BACKEND_ABI;
+
 int scan_ldiskfs_open(const char *device, void **tgtp,
 		      struct llapi_scan_tgt *tgt)
 {
@@ -193,6 +195,7 @@ int scan_ldiskfs_open(const char *device, void **tgtp,
 
 	memset(tgt, 0, sizeof(*tgt));
 	scan_ldiskfs_label(t->st_fs->super, tgt);
+	memcpy(tgt->tt_uuid, t->st_fs->super->s_uuid, sizeof(tgt->tt_uuid));
 	tgt->tt_chunks = (t->st_fs->group_desc_count +
 			  t->st_groups_per_chunk - 1) / t->st_groups_per_chunk;
 
@@ -457,6 +460,12 @@ static __s64 scan_inode_time(__u32 secs, __u32 extra, bool have_extra)
 	return t;
 }
 
+/* the rest of i_*time_extra, above the epoch bits, is the nanoseconds */
+static __u32 scan_inode_nsec(__u32 extra, bool have_extra)
+{
+	return have_extra ? extra >> 2 : 0;
+}
+
 /* whether i_extra_isize reaches @field, given the @have it accounts for */
 #define scan_inode_has(have, field)					\
 	((have) >= offsetof(struct ext2_inode_large, field) +		\
@@ -553,12 +562,17 @@ static void scan_inode_attrs(ext2_filsys fs,
 					inode->i_mtime_extra, xtra);
 	obj->so_ctime = scan_inode_time(inode->i_ctime,
 					inode->i_ctime_extra, xtra);
+	obj->so_atime_nsec = scan_inode_nsec(inode->i_atime_extra, xtra);
+	obj->so_mtime_nsec = scan_inode_nsec(inode->i_mtime_extra, xtra);
+	obj->so_ctime_nsec = scan_inode_nsec(inode->i_ctime_extra, xtra);
 
 	if (scan_inode_has(have, i_crtime)) {
 		bool cxtra = scan_inode_has(have, i_crtime_extra);
 
 		obj->so_btime = scan_inode_time(inode->i_crtime,
 						inode->i_crtime_extra, cxtra);
+		obj->so_btime_nsec = scan_inode_nsec(inode->i_crtime_extra,
+						     cxtra);
 		obj->so_valid |= LLAPI_SCAN_SO_BTIME;
 	}
 	if (scan_inode_has(have, i_projid)) {
@@ -644,7 +658,7 @@ static int scan_read_xattrs(struct scan_ldiskfs_worker *wk, ext2_ino_t ino,
 	return rc;
 }
 
-int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx,
+int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx, __u64 first,
 			    const struct llapi_scan_sink *sink, int *done)
 {
 	struct scan_ldiskfs_tgt *t = tgt;
@@ -668,6 +682,16 @@ int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx,
 		end_ino = fs->super->s_inodes_count;
 		*done = 1;
 	}
+
+	/*
+	 * A resumed read wants nothing below @first, so start at the group
+	 * that holds it instead of re-reading the chunk's inode table from
+	 * its start.
+	 */
+	if (first > end_ino)
+		return 0;
+	if (first != 0 && (first - 1) / ipg > group)
+		group = (first - 1) / ipg;
 
 	wk->sw_nbad = 0;
 	err = ext2fs_inode_scan_goto_blockgroup(wk->sw_scan, (int)group);
