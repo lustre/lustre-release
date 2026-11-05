@@ -200,15 +200,16 @@ static void mdt_reconstruct_setattr(struct mdt_thread_info *mti,
 	struct md_attr *ma = &mti->mti_attr;
 	struct mdt_object *obj;
 	struct mdt_body *body;
-	bool trunc0;
+	__u64 size = ma->ma_attr.la_size;
+	bool trunc;
 	int rc;
 
 	mdt_req_from_lrd(req, mti->mti_reply_data);
 	if (req->rq_status)
 		return;
 
-	trunc0 = exp_connect_layout_replace(exp) &&
-		 ma->ma_attr.la_valid & LA_SIZE && !ma->ma_attr.la_size &&
+	trunc = exp_connect_layout_replace(exp) &&
+		 ma->ma_attr.la_valid & LA_SIZE &&
 		 !(ma->ma_attr_flags & MDS_TRUNC_KEEP_LEASE);
 
 	body = req_capsule_server_get(mti->mti_pill, &RMF_MDT_BODY);
@@ -225,8 +226,8 @@ static void mdt_reconstruct_setattr(struct mdt_thread_info *mti,
 	}
 
 	ma->ma_need = MA_INODE;
-	/* trunc(0) may have replaced the layout; the original reply is lost */
-	if (trunc0)
+	/* truncate may have replaced the layout; the original reply is lost */
+	if (trunc)
 		mdt_prep_ma_buf_from_rep(mti, obj, ma, 0);
 	ma->ma_valid = 0;
 
@@ -234,8 +235,8 @@ static void mdt_reconstruct_setattr(struct mdt_thread_info *mti,
 	if (rc == -ENOENT)
 		mdt_fake_ma(ma);
 	mdt_pack_attr2body(mti, body, &ma->ma_attr, mdt_object_fid(obj));
-	if (trunc0 && !rc && (ma->ma_valid & MA_LOV))
-		mdt_pack_layout_replaced(body, ma);
+	if (trunc && !rc && (ma->ma_valid & MA_LOV))
+		mdt_pack_layout_replaced(body, ma, size);
 
 	mdt_object_put(mti->mti_env, obj);
 }

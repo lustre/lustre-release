@@ -2709,6 +2709,241 @@ test_27xt() {
 }
 run_test 27xt "truncate(0) replaces layouts on stopped OST"
 
+# set the failure domain of OST0 to $1, OST3 to $2 and every other OST to $3,
+# and wait for the client to see it
+set_27xu_fdom() {
+	local fd
+	local i
+
+	for ((i = 0; i < OSTCOUNT; i++)); do
+		case $i in
+		0) fd=$1 ;;
+		3) fd=$2 ;;
+		*) fd=$3 ;;
+		esac
+		do_facet ost$((i + 1)) $LCTL set_param -n \
+			obdfilter.$(ostname_from_index $i).failure_domain=$fd
+		wait_update_facet client \
+			"$LFS df --ost=$i --output=domain $MOUNT" "$fd" ||
+			error "OST$i failure_domain not $fd"
+	done
+}
+
+test_27xu() {
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "Need MDS >= 2.17.62 for partial layout replace"
+	# a replacement object needs an OST the component does not use
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs"
+	[[ $PARALLEL != "yes" ]] || skip "skip parallel run"
+
+	local file=$DIR/$tdir/$tfile
+	local ost=$(ostname_from_index 0)
+	local size=$((512 * 1024))
+	local -A gen sum
+	local f
+
+	# Pin to MDT0: OSP active is toggled only on $SINGLEMDS
+	test_mkdir -p -c 1 -i 0 $DIR/$tdir
+	stack_trap "mds_osp_reactivate ost1"
+
+	# plain: OST0 holds data only from 1M, so a truncate to 512K
+	# replaces that object and keeps OST1
+	$LFS setstripe -o 1,0 -S 1M $file.plain ||
+		error "setstripe $file.plain failed"
+	# dom: the OST0 component starts at 1M
+	$LFS setstripe -E 1M -L mdt -E eof -c 1 -i 0 $file.dom ||
+		error "setstripe $file.dom failed"
+	# keep: OST0 holds data from 0, so the layout must be kept
+	$LFS setstripe -o 0,1 -S 1M $file.keep ||
+		error "setstripe $file.keep failed"
+	# pool: no OST in the pool is free, so OST1 is reused and overstriped
+	pool_add $TESTNAME || error "pool_add $TESTNAME failed"
+	pool_add_targets $TESTNAME 0 1 || error "pool_add_targets failed"
+	$LFS setstripe -o 1,0 -S 1M -p $TESTNAME $file.pool ||
+		error "setstripe $file.pool failed"
+	# part: written only after OST0 is stopped, with dirty pages that
+	# cross the new size and end before OST0's first chunk at 1M
+	$LFS setstripe -o 1,0 -S 1M $file.part ||
+		error "setstripe $file.part failed"
+	gen[$file.part]=$($LFS getstripe -g $file.part | head -1)
+	# all: striped over every OST, so one OST is reused and overstriped
+	$LFS setstripe -c -1 -i 1 -S 1M $file.all ||
+		error "setstripe $file.all failed"
+	# over: more than 8 overstriped objects on OST0, all past 64K
+	$LFS setstripe -o 1$(printf ",0%.0s" {1..10}) -S 64K $file.over ||
+		error "setstripe $file.over failed"
+	dd if=/dev/urandom of=$file.over bs=64K count=11 ||
+		error "write $file.over"
+	sum[$file.over]=$(head -c 65536 $file.over | md5sum)
+
+	for f in $file.plain $file.dom $file.keep $file.pool $file.all; do
+		dd if=/dev/urandom of=$f bs=1M count=4 || error "write $f"
+		sum[$f]=$(head -c $size $f | md5sum)
+		gen[$f]=$($LFS getstripe -g $f | head -1)
+	done
+	sync
+
+	# fdom: every OST but OST0 and OST3 is in OST1's failure domain and
+	# has more free space, so the replacement for OST0 must go to OST3,
+	# the only OST in a domain the file does not use
+	local fd
+
+	if (( OSTCOUNT >= 4 )); then
+		stack_trap "set_27xu_fdom 0 0 0"
+		set_27xu_fdom 3 2 1
+		$LFS setstripe -o 1,0 -S 1M $file.fdom ||
+			error "setstripe $file.fdom failed"
+		dd if=/dev/urandom of=$file.fdom bs=1M count=4 ||
+			error "write $file.fdom"
+		sum[$file.fdom]=$(head -c $size $file.fdom | md5sum)
+		$LFS setstripe -i 3 -c 1 $file.fill ||
+			error "setstripe $file.fill failed"
+		dd if=/dev/zero of=$file.fill bs=1M count=32 conv=fsync ||
+			error "write $file.fill"
+		sleep_maxage
+	fi
+
+	# kept: OST0 has data before the new size.  A normal truncate
+	# still needs OST0, so only deactivate it on the MDS
+	do_facet $SINGLEMDS "$LCTL set_param -n osp.$ost-osc-MDT*.active=0" ||
+		error "deactivate $ost failed"
+	sleep_maxage
+	$TRUNCATE $file.keep $size || error "truncate $file.keep failed"
+	(( $($LFS getstripe -g $file.keep | head -1) == ${gen[$file.keep]} )) ||
+		error "$file.keep: layout gen changed"
+	mds_osp_reactivate ost1
+
+	# mc: another client holds dirty pages on OST1 below the new size
+	# and on OST0 past it while OST0 is stopped
+	local mc=$tdir/$tfile.mc
+
+	$LFS setstripe -o 1,0 -S 1M $DIR/$mc || error "setstripe $mc failed"
+	gen[$mc]=$($LFS getstripe -g $DIR/$mc | head -1)
+	if ! is_mounted $MOUNT2; then
+		mount_client $MOUNT2 || error "mount $MOUNT2 failed"
+		stack_trap "umount_client $MOUNT2"
+	fi
+	sync
+	cancel_lru_locks osc
+	dd if=/dev/urandom of=$DIR2/$mc bs=256K count=1 ||
+		error "write $DIR2/$mc"
+	dd if=/dev/urandom of=$DIR2/$mc bs=64K count=1 seek=16 conv=notrunc ||
+		error "write $DIR2/$mc past 1M"
+	sum[$mc]=$(head -c 262144 $DIR2/$mc | md5sum)
+
+	# replaced: OST0 holds no data before the new size, so it can be
+	# stopped and only its objects are replaced
+	stop_ost_unavailable ost1 keep_dirty
+	# dom: dirty DoM pages that cross the new size
+	dd if=/dev/urandom of=$file.dom bs=768K count=1 conv=notrunc ||
+		error "write $file.dom"
+	sum[$file.dom]=$(head -c $size $file.dom | md5sum)
+	for f in $file.plain $file.dom $file.pool $file.all; do
+		$TRUNCATE $f $size || error "truncate $f failed"
+		(( $(stat -c %s $f) == size )) ||
+			error "$f: size $(stat -c %s $f) != $size"
+		[[ "$(md5sum < $f)" == "${sum[$f]}" ]] ||
+			error "$f: data before $size changed"
+		(( $($LFS getstripe -g $f | head -1) != ${gen[$f]} )) ||
+			error "$f: layout gen unchanged ${gen[$f]}"
+		! $LFS getstripe -y $f | grep -qw "l_ost_idx: 0" ||
+			error "$f: still on stopped OST0"
+		echo "post-truncate" >> $f || error "append $f failed"
+	done
+	(( $($LFS getstripe -c $file.plain) == 2 )) ||
+		error "$file.plain: stripe count changed"
+	[[ -z "$($LFS getstripe -y $file.plain | grep l_ost_idx | sort |
+		uniq -d)" ]] || error "$file.plain: two stripes on one OST"
+	(( $($LFS getstripe -i $file.plain) == 1 )) ||
+		error "$file.plain: first stripe moved off OST1"
+	for f in $file.pool $file.all; do
+		$LFS getstripe $f | grep -q overstriped ||
+			error "$f: not overstriped"
+	done
+	(( $($LFS getstripe -c $file.all) == OSTCOUNT )) ||
+		error "$file.all: stripe count changed"
+	[[ -z "$($LFS getstripe -y $file.pool | grep l_ost_idx |
+		grep -vw 1)" ]] || error "$file.pool: object outside pool OST1"
+
+	# no stat before the truncate: a glimpse would wait for OST0
+	if (( OSTCOUNT >= 4 )); then
+		$TRUNCATE $file.fdom $size || error "truncate $file.fdom failed"
+		[[ "$(md5sum < $file.fdom)" == "${sum[$file.fdom]}" ]] ||
+			error "$file.fdom: data before $size changed"
+		fd=$($LFS getstripe -y $file.fdom |
+		     awk '/l_ost_idx/ { print $3 }' | tail -1)
+		(( fd == 3 )) ||
+			error "$file.fdom: OST0 replaced on OST$fd, not OST3"
+	fi
+
+	# over: all OST0 objects move together to one OST not in use
+	local osts
+
+	# without a replacement the truncate waits for the stopped OST0
+	timeout 120 $TRUNCATE $file.over 65536 ||
+		error "truncate $file.over failed"
+	[[ "$(md5sum < $file.over)" == "${sum[$file.over]}" ]] ||
+		error "$file.over: data before 64K changed"
+	$LFS getstripe -y $file.over
+	osts=$($LFS getstripe -y $file.over | grep -o "l_ost_idx: [0-9]*" |
+	       awk '{ print $2 }' | tail -n +2 | sort -u)
+	(( $($LFS getstripe -c $file.over) == 11 )) ||
+		error "$file.over: stripe count changed"
+	(( $($LFS getstripe -i $file.over) == 1 )) ||
+		error "$file.over: first stripe moved off OST1"
+	[[ $(wc -w <<< $osts) == 1 && $osts != 0 && $osts != 1 ]] ||
+		error "$file.over: OST0 objects moved to OSTs '$osts'"
+
+	# part: the dirty pages on OST1 below the size are written back by
+	# the layout change.  They are checked from the OSTs only after OST0
+	# returns, since $mc keeps dirty pages on OST0 until then
+	dd if=/dev/urandom of=$file.part bs=768K count=1 conv=notrunc ||
+		error "write $file.part"
+	sum[$file.part]=$(head -c $size $file.part | md5sum)
+	$TRUNCATE $file.part $size || error "truncate $file.part failed"
+	(( $($LFS getstripe -g $file.part | head -1) != ${gen[$file.part]} )) ||
+		error "$file.part: layout gen unchanged ${gen[$file.part]}"
+	! $LFS getstripe -y $file.part | grep -qw "l_ost_idx: 0" ||
+		error "$file.part: still on stopped OST0"
+	[[ "$(md5sum < $file.part)" == "${sum[$file.part]}" ]] ||
+		error "$file.part: dirty data before $size lost"
+	[[ $($LFS getstripe -I1 -L $file.dom) == "mdt" ]] ||
+		error "$file.dom: DoM component missing"
+
+	# mc: the punch on OST1 writes the other client's pages below the
+	# size, and its next IO waits to write its OST0 pages until OST0
+	# returns, then sees the truncated file
+	local pid
+
+	$TRUNCATE $DIR/$mc $size || error "truncate $mc failed"
+	(( $($LFS getstripe -g $DIR/$mc | head -1) != ${gen[$mc]} )) ||
+		error "$mc: layout gen unchanged ${gen[$mc]}"
+	! $LFS getstripe -y $DIR/$mc | grep -qw "l_ost_idx: 0" ||
+		error "$mc: still on stopped OST0"
+	[[ "$(head -c 262144 $DIR/$mc | md5sum)" == "${sum[$mc]}" ]] ||
+		error "$mc: other client's data before 262144 lost"
+	stat -c %s $DIR2/$mc > $TMP/$tfile.mc.size &
+	pid=$!
+	start_ost_available ost1 || error "restart ost1 failed"
+	wait $pid || error "stat $DIR2/$mc failed"
+	(( $(< $TMP/$tfile.mc.size) == size )) ||
+		error "$DIR2/$mc: size $(< $TMP/$tfile.mc.size) != $size"
+	rm -f $TMP/$tfile.mc.size
+	[[ "$(head -c 262144 $DIR2/$mc | md5sum)" == "${sum[$mc]}" ]] ||
+		error "$DIR2/$mc: data before 262144 changed"
+
+	sync
+	cancel_lru_locks
+	(( $(stat -c %s $file.part) == size )) ||
+		error "$file.part: size $(stat -c %s $file.part) != $size"
+	for f in $file.part $file.dom; do
+		[[ "$(head -c $size $f | md5sum)" == "${sum[$f]}" ]] ||
+			error "$f: dirty data before $size lost"
+	done
+}
+run_test 27xu "truncate(size) replaces stopped OST objects past size"
+
 test_27xv() {
 	remote_mds_nodsh && skip "remote MDS with nodsh"
 	(( MDS1_VERSION >= $(version_code 2.17.60.2) )) ||

@@ -944,7 +944,8 @@ int mdt_pack_acl2body(struct mdt_thread_info *info, struct mdt_body *repbody,
 #endif
 void mdt_pack_attr2body(struct mdt_thread_info *info, struct mdt_body *b,
 			const struct lu_attr *attr, const struct lu_fid *fid);
-void mdt_pack_layout_replaced(struct mdt_body *repbody, struct md_attr *ma);
+void mdt_pack_layout_replaced(struct mdt_body *repbody, struct md_attr *ma,
+			      __u64 size);
 int mdt_pack_size2body(struct mdt_thread_info *info,
 			const struct lu_fid *fid,  struct lustre_handle *lh);
 int mdt_getxattr(struct mdt_thread_info *info);

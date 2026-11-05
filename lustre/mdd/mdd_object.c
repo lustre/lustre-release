@@ -3002,6 +3002,13 @@ mdd_lmm_objects(struct lov_mds_md *v1, __u32 magic)
 	return NULL;
 }
 
+/* the component and object slots holding an OST object in a layout */
+struct mdd_lmm_slot {
+	struct lov_mds_md	*msl_lmm;
+	struct lov_ost_data_v1	*msl_objs;
+	int			 msl_count;
+};
+
 /**
  * Find a lov_ost_data_v1 entry in @lmm whose OST object matches @fid.
  * Walks simple (v1/v3) and composite layouts (COMP_V1 and SEL). Only
@@ -3013,15 +3020,15 @@ mdd_lmm_objects(struct lov_mds_md *v1, __u32 magic)
  * clamp every stripe_count read from the (untrusted) on-disk/wire layout
  * so a bogus or directory-default (LOV_ALL_STRIPES) stripe_count cannot
  * walk lov_ost_data_v1 slots past the end of the allocation.
- * @stripe_size: if non-NULL, set to the host-endian lmm_stripe_size of
- * the component the returned object was found in (simple layouts report
- * the top-level lmm_stripe_size).
+ * @slot: set to the header, objects and clamped stripe count of the
+ * component the returned object was found in (simple layouts report the
+ * top-level header).
  *
  * Returns pointer into the layout buffer on success, ERR_PTR on failure.
  */
 static struct lov_ost_data_v1 *
 mdd_lmm_find_ost_obj(struct lov_mds_md *lmm, size_t lmm_len,
-		     const struct lu_fid *fid, __u32 *stripe_size)
+		     const struct lu_fid *fid, struct mdd_lmm_slot *slot)
 {
 	struct lov_comp_md_v1 *comp;
 	struct lov_mds_md *v1;
@@ -3086,9 +3093,9 @@ mdd_lmm_find_ost_obj(struct lov_mds_md *lmm, size_t lmm_len,
 				if (rc)
 					continue;
 				if (lu_fid_eq(&obj_fid, fid)) {
-					if (stripe_size)
-						*stripe_size = le32_to_cpu(
-							v1->lmm_stripe_size);
+					slot->msl_lmm = v1;
+					slot->msl_objs = objs;
+					slot->msl_count = stripe_count;
 					return &objs[j];
 				}
 			}
@@ -3117,12 +3124,58 @@ mdd_lmm_find_ost_obj(struct lov_mds_md *lmm, size_t lmm_len,
 		if (rc)
 			continue;
 		if (lu_fid_eq(&obj_fid, fid)) {
-			if (stripe_size)
-				*stripe_size = le32_to_cpu(lmm->lmm_stripe_size);
+			slot->msl_lmm = lmm;
+			slot->msl_objs = objs;
+			slot->msl_count = stripe_count;
 			return &objs[j];
 		}
 	}
 	return ERR_PTR(-ENOENT);
+}
+
+/**
+ * mdd_lmm_slot_overstripe() - Check if a swap overstripes a component
+ * @slot: component holding @obj
+ * @obj: OST object to be replaced in the component
+ * @ost_idx: OST index (little-endian) of the object replacing @obj
+ *
+ * A swapped-in object may be on an OST that the component already uses,
+ * e.g. when replacing an object on an unusable OST of a file striped over
+ * every OST (LU-20211), so the component must then be overstriped.  A
+ * parity component is left as is, since overstriping changes its raid
+ * sets.
+ *
+ * Return:
+ * * %1 if the component must be marked overstriped
+ * * %0 if it needs no change
+ * * %-EOPNOTSUPP if its pattern cannot be overstriped (e.g. compressed)
+ */
+static int mdd_lmm_slot_overstripe(const struct mdd_lmm_slot *slot,
+				   const struct lov_ost_data_v1 *obj,
+				   __le32 ost_idx)
+{
+	__u32 pattern = le32_to_cpu(slot->msl_lmm->lmm_pattern);
+	int j;
+
+	if (pattern & (LOV_PATTERN_OVERSTRIPING | LOV_PATTERN_PARITY))
+		return 0;
+
+	for (j = 0; j < slot->msl_count; j++) {
+		const struct lov_ost_data_v1 *o = &slot->msl_objs[j];
+
+		if (o != obj && !lovea_slot_is_dummy(o) &&
+		    o->l_ost_idx == ost_idx)
+			return lov_pattern_supported(pattern |
+						     LOV_PATTERN_OVERSTRIPING) ?
+			       1 : -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+static void mdd_lmm_slot_pattern_flip(struct mdd_lmm_slot *slot)
+{
+	slot->msl_lmm->lmm_pattern ^= cpu_to_le32(LOV_PATTERN_OVERSTRIPING);
 }
 
 /**
@@ -3134,6 +3187,8 @@ mdd_lmm_find_ost_obj(struct lov_mds_md *lmm, size_t lmm_len,
  * @snd_lmm_len: size in bytes of the buffer @snd_lmm points into
  * @fid1: OST object FID to find in first layout
  * @fid2: OST object FID to find in second layout
+ * @undo: undo an earlier swap of these objects
+ * @marked: components the swap marked overstriped, which an undo clears
  *
  * Identifies objects by FID rather than (comp_id, stripe_index) so a
  * concurrent component delete/recreate cannot redirect the swap.
@@ -3144,35 +3199,42 @@ mdd_lmm_find_ost_obj(struct lov_mds_md *lmm, size_t lmm_len,
  * keeps its own stripe_size after the swap. Object length itself lives
  * on the OST, not in the LOV, so it cannot be checked here; the caller
  * (llapi_fswap_layout_fids()) is responsible for pairing objects of
- * matching length.
+ * matching length.  A component that gets two objects on one OST is
+ * marked overstriped and set in @marked (bit 0 for @fst_lmm, bit 1 for
+ * @snd_lmm), so that @undo restores the patterns too.
  */
 static int mdd_swap_single_stripe(struct lov_mds_md *fst_lmm,
 				  size_t fst_lmm_len,
 				  struct lov_mds_md *snd_lmm,
 				  size_t snd_lmm_len,
 				  const struct lu_fid *fid1,
-				  const struct lu_fid *fid2)
+				  const struct lu_fid *fid2, bool undo,
+				  unsigned int *marked)
 {
 	struct lov_ost_data_v1 *fst_obj, *snd_obj;
+	struct mdd_lmm_slot fst_slot, snd_slot;
 	struct lov_ost_data_v1 tmp_obj;
 	__u32 fst_ssize, snd_ssize;
+	int fst_mark = 0, snd_mark = 0;
 
 	ENTRY;
 
-	fst_obj = mdd_lmm_find_ost_obj(fst_lmm, fst_lmm_len, fid1, &fst_ssize);
+	fst_obj = mdd_lmm_find_ost_obj(fst_lmm, fst_lmm_len, fid1, &fst_slot);
 	if (IS_ERR(fst_obj)) {
 		CDEBUG(D_LAYOUT, "OST object "DFID" not found in first layout: rc = %ld\n",
 		       PFID(fid1), PTR_ERR(fst_obj));
 		RETURN(PTR_ERR(fst_obj));
 	}
 
-	snd_obj = mdd_lmm_find_ost_obj(snd_lmm, snd_lmm_len, fid2, &snd_ssize);
+	snd_obj = mdd_lmm_find_ost_obj(snd_lmm, snd_lmm_len, fid2, &snd_slot);
 	if (IS_ERR(snd_obj)) {
 		CDEBUG(D_LAYOUT, "OST object "DFID" not found in second layout: rc = %ld\n",
 		       PFID(fid2), PTR_ERR(snd_obj));
 		RETURN(PTR_ERR(snd_obj));
 	}
 
+	fst_ssize = le32_to_cpu(fst_slot.msl_lmm->lmm_stripe_size);
+	snd_ssize = le32_to_cpu(snd_slot.msl_lmm->lmm_stripe_size);
 	if (fst_ssize != snd_ssize) {
 		CDEBUG(D_LAYOUT,
 		       "stripe_size mismatch swapping "DFID" (%u) and "DFID" (%u)\n",
@@ -3180,9 +3242,39 @@ static int mdd_swap_single_stripe(struct lov_mds_md *fst_lmm,
 		RETURN(-EINVAL);
 	}
 
+	if (!undo) {
+		fst_mark = mdd_lmm_slot_overstripe(&fst_slot, fst_obj,
+						   snd_obj->l_ost_idx);
+		snd_mark = mdd_lmm_slot_overstripe(&snd_slot, snd_obj,
+						   fst_obj->l_ost_idx);
+		if (fst_mark < 0 || snd_mark < 0) {
+			CDEBUG(D_LAYOUT,
+			       "cannot overstripe swapping "DFID" and "DFID"\n",
+			       PFID(fid1), PFID(fid2));
+			RETURN(-EOPNOTSUPP);
+		}
+	}
+
 	tmp_obj = *fst_obj;
 	*fst_obj = *snd_obj;
 	*snd_obj = tmp_obj;
+	if (undo) {
+		if (*marked & BIT(0))
+			mdd_lmm_slot_pattern_flip(&fst_slot);
+		if (*marked & BIT(1))
+			mdd_lmm_slot_pattern_flip(&snd_slot);
+		*marked = 0;
+	} else {
+		*marked = 0;
+		if (fst_mark) {
+			mdd_lmm_slot_pattern_flip(&fst_slot);
+			*marked |= BIT(0);
+		}
+		if (snd_mark) {
+			mdd_lmm_slot_pattern_flip(&snd_slot);
+			*marked |= BIT(1);
+		}
+	}
 
 	CDEBUG(D_LAYOUT, "swapped OST objects "DFID" and "DFID"\n",
 	       PFID(fid1), PFID(fid2));
@@ -3236,6 +3328,7 @@ static int mdd_swap_layouts(const struct lu_env *env,
 	int rc;
 	bool snd_lov_committed = false;
 	bool fst_chown_committed = false;
+	unsigned int marked = 0;
 
 	ENTRY;
 
@@ -3433,7 +3526,8 @@ retry:
 		}
 		rc = mdd_swap_single_stripe(fst_lmm, fst_buf->lb_len,
 					    snd_lmm, snd_buf->lb_len,
-					    fst_fid, snd_fid);
+					    fst_fid, snd_fid, false,
+					    &marked);
 		if (rc)
 			GOTO(stop, rc);
 
@@ -3661,7 +3755,8 @@ out_restore:
 							     fst_buf->lb_len,
 							     snd_lmm,
 							     snd_buf->lb_len,
-							     snd_fid, fst_fid);
+							     snd_fid, fst_fid,
+							     true, &marked);
 				if (rc2) {
 					CERROR("%s: failed to undo single-stripe swap for rollback: rc = %d\n",
 					       mdd_obj_dev_name(fst_o), rc2);

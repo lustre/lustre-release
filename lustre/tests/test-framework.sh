@@ -10344,11 +10344,19 @@ stop_ost_unavailable() {
 		sync
 		cancel_lru_locks osc
 	fi
-	stack_trap "start $facet $(ostdevname ${facet#ost}) $OST_MOUNT_OPTS &&
-		wait_recovery_complete $facet &&
-		wait_osp_import $SINGLEMDS $facet FULL" EXIT
+	stack_trap "facet_up $facet || start_ost_available $facet"
 	stop $facet || error "stop $facet failed"
 	wait_osp_import $SINGLEMDS $facet "\(DISCONN\|CONNECTING\)"
+}
+
+# Restart an OST stopped by stop_ost_unavailable and wait for recovery
+# $1: ost facet, e.g. ost1
+start_ost_available() {
+	local facet=$1
+
+	start $facet $(ostdevname ${facet#ost}) $OST_MOUNT_OPTS &&
+		wait_recovery_complete $facet &&
+		wait_osp_import $SINGLEMDS $facet FULL
 }
 
 oos_full() {

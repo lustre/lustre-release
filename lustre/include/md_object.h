@@ -164,6 +164,15 @@ enum md_layout_opc {
 	MD_LAYOUT_MAX,
 };
 
+/* an offline OST object to replace, see MD_LAYOUT_UNAVAILABLE */
+struct md_layout_stripe {
+	struct lu_fid		mls_fid;
+	__u32			mls_stripe_size;
+	__u32			mls_ost_idx;	/* OST for the new object */
+	__u32			mls_offline_idx; /* OST of @mls_fid */
+	char			mls_pool[LOV_MAXPOOLNAME + 1];
+};
+
 /**
  * Parameters for layout change API.
  */
@@ -184,6 +193,16 @@ struct md_layout_change {
 			 */
 			bool			 mlc_stale_parity;
 			struct lustre_som_attrs	 mlc_som;
+			/* MD_LAYOUT_UNAVAILABLE: with @mlc_trunc_size set,
+			 * list offline stripes that hold no data before it,
+			 * or none if any offline stripe does, in
+			 * @mlc_stripes allocated with @mlc_stripes_size
+			 * entries.  Free it with md_layout_stripes_free().
+			 */
+			__u64			 mlc_trunc_size;
+			struct md_layout_stripe	*mlc_stripes;
+			int			 mlc_stripes_size;
+			int			 mlc_stripe_count;
 			size_t			 mlc_resync_count;
 			__u32			*mlc_resync_ids;
 			/* template layout source */
@@ -205,6 +224,16 @@ struct md_layout_change {
 		}; /* dir */
 	};
 };
+
+static inline void md_layout_stripes_free(struct md_layout_change *mlc)
+{
+	if (mlc->mlc_stripes)
+		OBD_FREE_PTR_ARRAY_LARGE(mlc->mlc_stripes,
+					 mlc->mlc_stripes_size);
+	mlc->mlc_stripes = NULL;
+	mlc->mlc_stripes_size = 0;
+	mlc->mlc_stripe_count = 0;
+}
 
 union ldlm_policy_data;
 /**

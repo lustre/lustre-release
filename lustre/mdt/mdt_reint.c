@@ -873,13 +873,196 @@ put_parent:
 }
 
 /**
+ * mdt_replace_one_stripe() - Replace one offline OST object of a file
+ * @info: MDT thread info
+ * @mo: MDT object whose stripe is replaced, LAYOUT locked by the caller
+ * @mls: the offline OST object in @mo's layout, with its stripe size and pool
+ *
+ * Create a volatile victim with one new object of the same stripe size and
+ * pool on the OST that LOD picked, and swap that object into @mo's layout in
+ * place of the offline object.  The offline object moves to the victim and is
+ * destroyed when the victim is closed.
+ *
+ * Return:
+ * * %0 if the object was replaced
+ * * %negative errno on failure
+ */
+static int mdt_replace_one_stripe(struct mdt_thread_info *info,
+				  struct mdt_object *mo,
+				  const struct md_layout_stripe *mls)
+{
+	char lmm_buf[sizeof(struct lov_mds_md_v3) +
+		     sizeof(struct lov_ost_data_v1)] __aligned(8);
+	struct lov_user_md_v3 lum = {
+		.lmm_magic = LOV_USER_MAGIC_V3,
+		.lmm_pattern = LOV_PATTERN_RAID0,
+		.lmm_stripe_size = mls->mls_stripe_size,
+		.lmm_stripe_count = 1,
+		.lmm_stripe_offset = mls->mls_ost_idx,
+	};
+	const struct lu_env *env = info->mti_env;
+	struct lu_buf buf = { .lb_buf = lmm_buf, .lb_len = sizeof(lmm_buf) };
+	struct lov_mds_md *lmm = (struct lov_mds_md *)lmm_buf;
+	struct lov_ost_data_v1 *obj;
+	struct mdt_object *victim;
+	struct lu_fid victim_fid;
+	struct lu_fid obj_fid;
+	struct md_attr *orp_ma;
+	struct ost_id oi;
+	int rc, rc2;
+
+	ENTRY;
+
+	/* the victim is created under the local ROOT, so don't let it take
+	 * the default pool there when the component has none
+	 */
+	strscpy(lum.lmm_pool_name, mls->mls_pool[0] ? mls->mls_pool :
+		LOV_POOL_IGNORE, sizeof(lum.lmm_pool_name));
+	rc = dt_fid_alloc(env, info->mti_mdt->mdt_bottom,
+			  &victim_fid, NULL, NULL);
+	if (rc < 0)
+		RETURN(rc);
+
+	orp_ma = &info->mti_u.hsm.attr;
+	memset(orp_ma, 0, sizeof(*orp_ma));
+	orp_ma->ma_attr.la_mode = S_IFREG | 0200;
+	orp_ma->ma_attr.la_valid = LA_MODE | LA_UID | LA_GID;
+	orp_ma->ma_lmm = (struct lov_mds_md *)&lum;
+	orp_ma->ma_lmm_size = sizeof(lum);
+	orp_ma->ma_valid = MA_INODE | MA_LOV;
+
+	victim = mdt_orphan_open(info, info->mti_mdt, &victim_fid, orp_ma,
+				 MDS_FMODE_WRITE);
+	if (IS_ERR(victim))
+		RETURN(PTR_ERR(victim));
+
+	rc = mo_xattr_get(env, mdt_object_child(victim), &buf, XATTR_NAME_LOV);
+	if (rc < 0)
+		GOTO(out_close, rc);
+
+	switch (le32_to_cpu(lmm->lmm_magic)) {
+	case LOV_MAGIC_V1:
+		obj = &((struct lov_mds_md_v1 *)lmm)->lmm_objects[0];
+		break;
+	case LOV_MAGIC_V3:
+		obj = &((struct lov_mds_md_v3 *)lmm)->lmm_objects[0];
+		break;
+	default:
+		GOTO(out_close, rc = -EPROTO);
+	}
+	/* the stripe offset is only where allocation starts, so LOD may
+	 * have put the object on another OST that @mo already uses
+	 */
+	if (le32_to_cpu(obj->l_ost_idx) != mls->mls_ost_idx) {
+		CDEBUG(D_LAYOUT, "%s: "DFID": new object on OST%04x not %04x\n",
+		       mdt_obd_name(info->mti_mdt), PFID(mdt_object_fid(mo)),
+		       le32_to_cpu(obj->l_ost_idx), mls->mls_ost_idx);
+		GOTO(out_close, rc = -ENOSPC);
+	}
+	ostid_le_to_cpu(&obj->l_ost_oi, &oi);
+	rc = ostid_to_fid(&obj_fid, &oi, le32_to_cpu(obj->l_ost_idx));
+	if (rc)
+		GOTO(out_close, rc);
+
+	/* mdd_swap_layouts() sorts the files by FID, but not the OST
+	 * object FIDs, so pass those in the sorted order
+	 */
+	if (lu_fid_cmp(mdt_object_fid(mo), &victim_fid) > 0)
+		rc = mo_swap_layouts(env, mdt_object_child(mo),
+				     mdt_object_child(victim), 0, 0,
+				     SWAP_LAYOUTS_SINGLE_STRIPE |
+				     SWAP_LAYOUTS_MDS_RELEASE,
+				     &mls->mls_fid, &obj_fid);
+	else
+		rc = mo_swap_layouts(env, mdt_object_child(mo),
+				     mdt_object_child(victim), 0, 0,
+				     SWAP_LAYOUTS_SINGLE_STRIPE |
+				     SWAP_LAYOUTS_MDS_RELEASE,
+				     &obj_fid, &mls->mls_fid);
+	if (!rc)
+		CDEBUG(D_LAYOUT, "%s: "DFID": replaced offline "DFID" by "DFID"\n",
+		       mdt_obd_name(info->mti_mdt), PFID(mdt_object_fid(mo)),
+		       PFID(&mls->mls_fid), PFID(&obj_fid));
+out_close:
+	rc2 = mo_close(env, mdt_object_child(victim), orp_ma, MDS_FMODE_WRITE);
+	if (rc2 < 0)
+		CERROR("%s: error closing volatile file "DFID": rc = %d\n",
+		       mdt_obd_name(info->mti_mdt), PFID(&victim_fid), rc2);
+	mdt_object_put(env, victim);
+
+	RETURN(rc);
+}
+
+/**
+ * mdt_replace_unavailable_stripes() - Replace offline stripes past a size
+ * @info: MDT thread info
+ * @mo: MDT object truncated to @size, LAYOUT locked by the caller
+ * @size: new file size, not zero
+ *
+ * A truncate keeps the data before @size, so only offline OST objects
+ * that hold no data before @size can be replaced, one at a time.  If any
+ * offline object holds data before @size, nothing is replaced.  If a
+ * later swap fails, the objects already replaced are kept, and the
+ * truncate still has to reach the OSTs of the others.
+ *
+ * Return:
+ * * %1 if any object was replaced
+ * * %0 if no object was replaced
+ * * %negative errno on failure
+ */
+static int mdt_replace_unavailable_stripes(struct mdt_thread_info *info,
+					   struct mdt_object *mo, __u64 size)
+{
+	struct md_layout_change mlc = {
+		.mlc_opc = MD_LAYOUT_UNAVAILABLE,
+		.mlc_trunc_size = size,
+	};
+	int replaced = 0;
+	int i, rc;
+
+	ENTRY;
+
+	rc = mo_layout_check(info->mti_env, mdt_object_child(mo), &mlc);
+	if (rc) {
+		md_layout_stripes_free(&mlc);
+		RETURN(rc == -EALREADY ? 0 : rc);
+	}
+
+	for (i = 0; i < mlc.mlc_stripe_count; i++) {
+		rc = mdt_replace_one_stripe(info, mo, &mlc.mlc_stripes[i]);
+		if (rc)
+			break;
+		replaced++;
+	}
+	md_layout_stripes_free(&mlc);
+
+	/* an earlier swap already changed the layout */
+	RETURN(replaced ? 1 : rc);
+}
+
+/* replay skips replace, so commit the swap before replying */
+static void mdt_replace_sync(struct mdt_thread_info *info,
+			     struct mdt_object *mo)
+{
+	int rc;
+
+	rc = mo_object_sync(info->mti_env, mdt_object_child(mo));
+	if (rc < 0)
+		CERROR("%s: cannot sync replaced layout "DFID": rc = %d\n",
+		       mdt_obd_name(info->mti_mdt), PFID(mdt_object_fid(mo)),
+		       rc);
+}
+
+/**
  * mdt_replace_unavailable_layout() - Replace layout with inactive OST stripes.
  * @info: MDT thread info
  * @mo: MDT object whose layout may be replaced
+ * @size: new file size of the truncate
  *
  * When a file layout references stripes on inactive OSTs, create a volatile
  * victim, instantiate a fresh layout from @mo's pattern (QoS/RR), and swap
- * layouts with the victim.
+ * layouts with the victim.  For a truncate to a non-zero @size, replace
+ * only the offline OST objects that hold no data before @size.
  *
  * The caller holds UPDATE|LAYOUT|XATTR EX on @mo, taken in one enqueue.
  * It observed an unavailable layout without MDS_INODELOCK_LAYOUT, so
@@ -897,7 +1080,7 @@ put_parent:
  */
 static int
 mdt_replace_unavailable_layout(struct mdt_thread_info *info,
-			       struct mdt_object *mo)
+			       struct mdt_object *mo, __u64 size)
 {
 	const struct lu_env *env = info->mti_env;
 	struct mdt_object *victim;
@@ -917,9 +1100,12 @@ mdt_replace_unavailable_layout(struct mdt_thread_info *info,
 	if (!S_ISREG(lu_object_attr(&mo->mot_obj)))
 		RETURN(0);
 
-	rc = mo_layout_check(env, mdt_object_child(mo), &mlc_unavail);
-	if (rc)
-		RETURN(rc == -EALREADY ? 0 : rc);
+	/* the stripes path checks the layout itself with @size */
+	if (!size) {
+		rc = mo_layout_check(env, mdt_object_child(mo), &mlc_unavail);
+		if (rc)
+			RETURN(rc == -EALREADY ? 0 : rc);
+	}
 
 	rc = mdt_big_xattr_get(info, mo, XATTR_NAME_LOV);
 	if (rc < 0 && rc != -ENODATA)
@@ -929,6 +1115,13 @@ mdt_replace_unavailable_layout(struct mdt_thread_info *info,
 		       mdt_obd_name(info->mti_mdt),
 		       PFID(mdt_object_fid(mo)));
 		RETURN(0);
+	}
+
+	if (size) {
+		rc = mdt_replace_unavailable_stripes(info, mo, size);
+		if (rc > 0)
+			mdt_replace_sync(info, mo);
+		RETURN(rc);
 	}
 
 	rc = dt_fid_alloc(env, info->mti_mdt->mdt_bottom,
@@ -956,14 +1149,8 @@ mdt_replace_unavailable_layout(struct mdt_thread_info *info,
 	rc = mo_swap_layouts(env, mdt_object_child(mo),
 			     mdt_object_child(victim), 0, 0,
 			     SWAP_LAYOUTS_MDS_RELEASE, NULL, NULL);
-	/* replay skips replace, so commit the swap before replying */
-	if (rc == 0) {
-		rc2 = mo_object_sync(env, mdt_object_child(mo));
-		if (rc2 < 0)
-			CERROR("%s: cannot sync replaced layout "DFID": rc = %d\n",
-			       mdt_obd_name(info->mti_mdt),
-			       PFID(mdt_object_fid(mo)), rc2);
-	}
+	if (rc == 0)
+		mdt_replace_sync(info, mo);
 
 out_close:
 	rc2 = mo_close(env, mdt_object_child(victim), orp_ma, MDS_FMODE_WRITE);
@@ -1051,7 +1238,8 @@ static int mdt_attr_set(struct mdt_thread_info *info, struct mdt_object *mo,
 	if (replace_layout) {
 		CFS_FAIL_TIMEOUT(OBD_FAIL_MDS_LAYOUT_REPLACE_PAUSE,
 				 cfs_fail_val);
-		rc2 = mdt_replace_unavailable_layout(info, mo);
+		rc2 = mdt_replace_unavailable_layout(info, mo,
+						     ma->ma_attr.la_size);
 		if (rc2 > 0) {
 			info->mti_layout_replaced = 1;
 		} else if (rc2 < 0) {
@@ -1060,7 +1248,7 @@ static int mdt_attr_set(struct mdt_thread_info *info, struct mdt_object *mo,
 			 */
 			CDEBUG_LIMIT(rc2 == -ENOSPC || rc2 == -EFBIG ?
 				     D_LAYOUT : D_ERROR,
-				     "%s: "DFID": trunc(0) layout replace failed: rc = %d\n",
+				     "%s: "DFID": truncate layout replace failed: rc = %d\n",
 				     mdt_obd_name(info->mti_mdt),
 				     PFID(mdt_object_fid(mo)), rc2);
 		}
@@ -1125,15 +1313,18 @@ int mdt_add_dirty_flag(struct mdt_thread_info *info, struct mdt_object *mo,
  * mdt_pack_layout_replaced() - Return the replaced layout in setattr reply
  * @repbody: reply body to fill in
  * @ma: attributes of the truncated file, with the new layout in ma_lmm
+ * @size: size that the file was truncated to
  *
- * Tell the client that trunc(0) replaced the layout, so it discards the
- * cached pages of the old layout instead of writing them back to OSTs
- * that are unavailable.
+ * Tell the client that the truncate replaced the layout or its OST objects
+ * past @size, so it discards the cached pages past @size instead of writing
+ * them back to OSTs that are unavailable.  @size is the requested size and
+ * not the MDT inode size, which a DoM file does not update.
  */
-void mdt_pack_layout_replaced(struct mdt_body *repbody, struct md_attr *ma)
+void mdt_pack_layout_replaced(struct mdt_body *repbody, struct md_attr *ma,
+			      __u64 size)
 {
 	repbody->mbo_eadatasize = ma->ma_lmm_size;
-	repbody->mbo_size = 0;
+	repbody->mbo_size = size;
 	repbody->mbo_t_state |= MS_LAYOUT_REPLACED;
 	repbody->mbo_valid |= OBD_MD_FLEASIZE | OBD_MD_FLSIZE | OBD_MD_TSTATE;
 	mdt_dump_lmm(D_INFO, ma->ma_lmm, repbody->mbo_valid);
@@ -1149,6 +1340,7 @@ static int mdt_reint_setattr(struct mdt_thread_info *info,
 	struct mdt_object *mo;
 	struct mdt_body *repbody;
 	ktime_t kstart = ktime_get();
+	__u64 size = ma->ma_attr.la_size;
 	int rc;
 
 	ENTRY;
@@ -1253,24 +1445,28 @@ static int mdt_reint_setattr(struct mdt_thread_info *info,
 			}
 		}
 
-		/* This check is an optimistic filter so healthy trunc(0)
-		 * skips LAYOUT EX. Replace re-checks under the lock.
-		 * A lease holder (e.g. lfs mirror resync) truncates only
+		/* This check is an optimistic filter so a truncate of a
+		 * healthy file skips LAYOUT EX.  Replace re-checks under the
+		 * lock.  A lease holder (e.g. lfs mirror resync) truncates only
 		 * one mirror, so the other mirrors must be kept.
 		 * Skip on replay: instantiate would osp_precreate_reserve()
 		 * while opd_pre_recovering, stalling the recovery thread.
 		 */
 		if (ma->ma_attr.la_valid & LA_SIZE &&
-		    ma->ma_attr.la_size == 0 &&
 		    !(ma->ma_attr_flags & MDS_TRUNC_KEEP_LEASE) &&
 		    exp_connect_layout_replace(info->mti_exp) &&
 		    !req_is_replay(mdt_info_req(info))) {
+			/* check the size too, so a stripe holding data
+			 * before it does not take LAYOUT EX for nothing
+			 */
 			struct md_layout_change mlc_unavail = {
 				.mlc_opc = MD_LAYOUT_UNAVAILABLE,
+				.mlc_trunc_size = ma->ma_attr.la_size,
 			};
 
 			rc = mo_layout_check(info->mti_env,
 					mdt_object_child(mo), &mlc_unavail);
+			md_layout_stripes_free(&mlc_unavail);
 			if (rc == 0) {
 				CDEBUG(D_LAYOUT, "%s: "DFID": unavailable layout, replacing\n",
 				       mdt_obd_name(info->mti_mdt),
@@ -1278,7 +1474,7 @@ static int mdt_reint_setattr(struct mdt_thread_info *info,
 				replace_layout = true;
 			} else if (rc != -EALREADY) {
 				CDEBUG_LIMIT(D_ERROR,
-					     "%s: "DFID": trunc(0) layout check failed: rc = %d\n",
+					     "%s: "DFID": truncate layout check failed: rc = %d\n",
 					     mdt_obd_name(info->mti_mdt),
 					     PFID(mdt_object_fid(mo)), rc);
 			}
@@ -1387,7 +1583,7 @@ static int mdt_reint_setattr(struct mdt_thread_info *info,
 
 	mdt_pack_attr2body(info, repbody, &ma->ma_attr, mdt_object_fid(mo));
 	if (info->mti_layout_replaced && (ma->ma_valid & MA_LOV))
-		mdt_pack_layout_replaced(repbody, ma);
+		mdt_pack_layout_replaced(repbody, ma, size);
 
 	EXIT;
 out_put:

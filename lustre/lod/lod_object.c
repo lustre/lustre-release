@@ -8790,29 +8790,377 @@ static int lod_dir_layout_check(const struct lu_env *env,
 }
 
 /**
+ * lod_stripe_first_offset() - File offset of the first chunk of a stripe
+ * @comp: instantiated RAID0 component
+ * @idx: stripe index within @comp
+ *
+ * Return: offset of the first byte of @comp that stripe @idx holds, which
+ * may be at or beyond the end of @comp if the stripe holds no data
+ */
+static __u64 lod_stripe_first_offset(const struct lod_layout_component *comp,
+				     int idx)
+{
+	__u64 start = comp->llc_extent.e_start;
+	__u64 chunk = div_u64(start, comp->llc_stripe_size);
+	__u32 cur;
+
+	div_u64_rem(chunk, comp->llc_stripe_count, &cur);
+	chunk += (idx + comp->llc_stripe_count - cur) %
+		 comp->llc_stripe_count;
+
+	/* a component may start part way into its first chunk */
+	return max(chunk * comp->llc_stripe_size, start);
+}
+
+/**
+ * lod_replacement_ost_taken() - Check if another replacement took an OST
+ * @idx: OST index to check
+ * @mlc: layout change with the replacements picked so far
+ * @first: first replacement picked for the component
+ * @count: number of replacements picked so far
+ * @offline_idx: offline OST being replaced
+ *
+ * Return: true if a replacement in the component for another offline OST
+ * already took @idx
+ */
+static bool lod_replacement_ost_taken(__u32 idx,
+				      const struct md_layout_change *mlc,
+				      int first, int count, __u32 offline_idx)
+{
+	int i;
+
+	for (i = first; i < count; i++)
+		if (mlc->mlc_stripes[i].mls_ost_idx == idx &&
+		    mlc->mlc_stripes[i].mls_offline_idx != offline_idx)
+			return true;
+
+	return false;
+}
+
+/**
+ * lod_replacement_ost_used() - Check if a component uses an OST
+ * @idx: OST index to check
+ * @comp: instantiated component
+ * @mlc: layout change with the replacements picked so far
+ * @first: first replacement picked for the component
+ * @count: number of replacements picked so far
+ * @offline_idx: offline OST being replaced
+ *
+ * Return: true if the component uses @idx, or a replacement in the
+ * component for another offline OST already took @idx
+ */
+static bool lod_replacement_ost_used(__u32 idx,
+				     const struct lod_layout_component *comp,
+				     const struct md_layout_change *mlc,
+				     int first, int count, __u32 offline_idx)
+{
+	int i;
+
+	for (i = 0; i < comp->llc_stripe_count; i++)
+		if (comp->llc_stripe[i] && comp->llc_ost_indices[i] == idx)
+			return true;
+
+	return lod_replacement_ost_taken(idx, mlc, first, count, offline_idx);
+}
+
+/* failure domain of OST @idx, or 0 if it has none or is not configured */
+static __u32 lod_ost_fdom(struct lod_device *lod, __u32 idx)
+{
+	if (validate_lod_and_idx(lod, idx) != 0)
+		return 0;
+
+	return OST_TGT(lod, idx)->ltd_qos.ltq_failure_domain;
+}
+
+/* whether a stripe on OST @idx fails with OST @used: the same OST or domain */
+static bool lod_ost_fails_with(struct lod_device *lod, __u32 idx, __u32 used)
+{
+	__u32 fdom;
+
+	if (idx == used)
+		return true;
+
+	fdom = lod_ost_fdom(lod, idx);
+
+	return fdom && fdom == lod_ost_fdom(lod, used);
+}
+
+/**
+ * lod_mirror_ost_used() - Check whether another mirror uses an OST here
+ * @lod: LOD device
+ * @lo: LOD object
+ * @comp: component of the replaced stripe
+ * @idx: OST index
+ *
+ * Return: %true if a component of another mirror that overlaps @comp has a
+ * stripe on OST @idx or in its failure domain, so one failure could lose
+ * both copies
+ */
+static bool lod_mirror_ost_used(struct lod_device *lod, struct lod_object *lo,
+				struct lod_layout_component *comp, __u32 idx)
+{
+	__u16 mirror_id = mirror_id_of(comp->llc_id);
+	struct lod_layout_component *other;
+	int i, j;
+
+	for (i = 0; i < lo->ldo_comp_cnt; i++) {
+		other = &lo->ldo_comp_entries[i];
+		if (mirror_id_of(other->llc_id) == mirror_id ||
+		    other->llc_magic == LOV_MAGIC_FOREIGN ||
+		    !lod_comp_inited(other) || !other->llc_stripe ||
+		    !lu_extent_is_overlapped(&other->llc_extent,
+					     &comp->llc_extent))
+			continue;
+		/* a lost stripe has no object and no OST index */
+		for (j = 0; j < other->llc_stripe_count; j++)
+			if (other->llc_stripe[j] &&
+			    lod_ost_fails_with(lod, idx,
+					       other->llc_ost_indices[j]))
+				return true;
+	}
+
+	return false;
+}
+
+/**
+ * lod_comp_fdom_used() - Check whether @comp has a stripe in OST's domain
+ * @lod: LOD device
+ * @comp: component of the replaced stripe
+ * @idx: OST index
+ * @offline_idx: offline OST whose stripes are being replaced
+ *
+ * Return: %true if OST @idx has a failure domain that another stripe of
+ * @comp, not on @offline_idx, is already in
+ */
+static bool lod_comp_fdom_used(struct lod_device *lod,
+			       struct lod_layout_component *comp, __u32 idx,
+			       __u32 offline_idx)
+{
+	__u32 fdom = lod_ost_fdom(lod, idx);
+	int i;
+
+	if (!fdom)
+		return false;
+
+	for (i = 0; i < comp->llc_stripe_count; i++) {
+		__u32 used = comp->llc_ost_indices[i];
+
+		if (comp->llc_stripe[i] && used != offline_idx &&
+		    lod_ost_fdom(lod, used) == fdom)
+			return true;
+	}
+
+	return false;
+}
+
+/**
+ * lod_pick_replacement_ost() - Pick the OST for a replaced stripe
+ * @env: execution environment
+ * @lo: LOD object
+ * @comp: component of the replaced stripe
+ * @mlc: layout change with the replacements picked so far
+ * @first: first replacement picked for @comp
+ * @count: number of replacements picked so far
+ * @offline_idx: offline OST of the replaced stripe
+ *
+ * Move all objects of one offline OST to the same new OST, so an overstriped
+ * component keeps its stripes per OST.  Otherwise pick the active OST with
+ * the most free space in @comp's pool, or among all OSTs without a pool, that
+ * @comp does not use and no replacement in @comp for another offline OST
+ * took, so a new object puts two stripes of @comp on one OST only if every
+ * usable OST is taken, e.g. for a file striped over all OSTs.  Among those,
+ * prefer an OST that shares neither its index nor its failure domain with an
+ * overlapping component of another mirror, then one in a failure domain that
+ * @comp does not use yet, as normal allocation does.  Then reuse
+ * the OST of @comp with the most free space, preferring one no other
+ * replacement took, and the single-stripe swap marks @comp overstriped.
+ * A compressed component cannot be overstriped, so it gets no OST then.
+ *
+ * Return: OST index, or %-ENOSPC if there is no suitable OST
+ */
+static int lod_pick_replacement_ost(const struct lu_env *env,
+				    struct lod_object *lo,
+				    struct lod_layout_component *comp,
+				    struct md_layout_change *mlc, int first,
+				    int count, __u32 offline_idx)
+{
+	bool can_overstripe = !(comp->llc_pattern & LOV_PATTERN_PARITY) &&
+			      lov_pattern_supported(comp->llc_pattern |
+						    LOV_PATTERN_OVERSTRIPING);
+	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
+	struct lod_pool_desc *pool = NULL;
+	__u64 best_avail = 0, used_avail = 0;
+	int best = -ENOSPC, best_used = -ENOSPC;
+	bool used_taken = true;
+	int best_rank = INT_MAX;
+	struct lu_tgt_desc *tgt;
+	int i;
+
+	if (comp->llc_pool && comp->llc_pool[0] != '\0') {
+		pool = lod_find_pool(lod, comp->llc_pool);
+		if (!pool)
+			return -ENOSPC;
+	}
+
+	/* newest first, so @comp's own mapping wins over another component */
+	for (i = count - 1; i >= 0; i--) {
+		__u32 idx = mlc->mlc_stripes[i].mls_ost_idx;
+
+		if (mlc->mlc_stripes[i].mls_offline_idx != offline_idx)
+			continue;
+		if (i >= first)
+			GOTO(out_pool, best = idx);
+		if (pool && lod_check_index_in_pool(idx, pool))
+			continue;
+		if (!lod_replacement_ost_used(idx, comp, mlc, first, count,
+					      offline_idx))
+			GOTO(out_pool, best = idx);
+	}
+
+	lod_getref(&lod->lod_ost_descs);
+	ltd_foreach_tgt(&lod->lod_ost_descs, tgt) {
+		__u32 idx = tgt->ltd_index;
+		bool in_use;
+		__u64 avail;
+
+		if (!tgt->ltd_active || lod_ost_offline(env, lod, idx))
+			continue;
+		if (pool && lod_check_index_in_pool(idx, pool))
+			continue;
+
+		in_use = lod_replacement_ost_used(idx, comp, mlc, first, count,
+						  offline_idx);
+		avail = tgt->ltd_statfs.os_bavail * tgt->ltd_statfs.os_bsize;
+		if (!in_use) {
+			int rank = lod_comp_fdom_used(lod, comp, idx,
+						      offline_idx);
+
+			if (lo->ldo_mirror_count > 1 &&
+			    lod_mirror_ost_used(lod, lo, comp, idx))
+				rank += 2;
+			if (best < 0 || rank < best_rank ||
+			    (rank == best_rank && avail > best_avail)) {
+				best = idx;
+				best_avail = avail;
+				best_rank = rank;
+			}
+		} else if (can_overstripe) {
+			bool taken = lod_replacement_ost_taken(idx, mlc, first,
+							       count,
+							       offline_idx);
+
+			if (best_used < 0 || (used_taken && !taken) ||
+			    (used_taken == taken && avail > used_avail)) {
+				best_used = idx;
+				used_avail = avail;
+				used_taken = taken;
+			}
+		}
+	}
+	lod_putref(lod, &lod->lod_ost_descs);
+	if (best < 0)
+		best = best_used;
+out_pool:
+	if (pool)
+		lod_pool_putref(pool);
+
+	return best;
+}
+
+/**
+ * lod_layout_stripe_max() - Upper bound of stripes to replace
+ * @lo: LOD object with loaded striping
+ *
+ * Return: number of stripes in the instantiated components of @lo
+ */
+static int lod_layout_stripe_max(struct lod_object *lo)
+{
+	int count = 0;
+	int i;
+
+	for (i = 0; i < lo->ldo_comp_cnt; i++) {
+		struct lod_layout_component *comp = &lo->ldo_comp_entries[i];
+
+		if (lod_comp_inited(comp) && comp->llc_stripe)
+			count += comp->llc_stripe_count;
+	}
+
+	return count;
+}
+
+/**
  * lod_layout_has_unavailable_stripe() - Check for stripes on offline OSTs
  * @env: execution environment
  * @lo: LOD object with loaded striping
  * @mirror_idx: mirror to check, or -1 to check all components
+ * @mlc: layout change parameters
  *
  * Only a deactivated, disconnected or read-only OST (lod_ost_offline())
  * makes a stripe unavailable.  An OST that is full or not accepting creates
  * can still be truncated and must not trigger a layout replacement.
  *
+ * Without @mlc->mlc_trunc_size any offline stripe makes the layout
+ * unavailable.  With it, list the offline stripes (FID, stripe size, pool
+ * and an OST for the new object) for a truncate to that size in an array
+ * allocated in @mlc->mlc_stripes: each must hold no data before that size
+ * and have an OST to move to, and no other mirror may be in sync,
+ * otherwise none can be replaced and none are listed.
+ *
  * Return:
- * * %1 if any stripe sits on an offline OST
- * * %0 if all checked stripes are usable
+ * * %1 if any stripe sits on an offline OST (and is listed, if asked)
+ * * %0 if all checked stripes are usable, or with @mlc->mlc_trunc_size
+ *   if the offline stripes cannot be replaced (data before the size, EC
+ *   parity, an in-sync mirror or no OST to move to)
+ * * %negative errno on failure
  */
 static int lod_layout_has_unavailable_stripe(const struct lu_env *env,
 					     struct lod_object *lo,
-					     int mirror_idx)
+					     int mirror_idx,
+					     struct md_layout_change *mlc)
 {
 	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
 	struct lod_layout_component *lod_comp;
-	int i, j;
+	int count = 0, comp_first = 0;
+	int i, j, rc = 0;
+
+	mlc->mlc_stripe_count = 0;
+	/* the other mirrors keep their data past the size until the
+	 * client's write intent marks them stale, so a client lost before
+	 * that would leave in-sync mirrors with different data
+	 */
+	for (i = 0; mlc->mlc_trunc_size && mirror_idx >= 0 &&
+		    i < lo->ldo_mirror_count; i++) {
+		struct lu_extent tail = { .e_start = mlc->mlc_trunc_size,
+					  .e_end = OBD_OBJECT_EOF };
+
+		if (i == mirror_idx)
+			continue;
+
+		lod_foreach_mirror_comp(lod_comp, lo, i) {
+			if (!lod_comp_inited(lod_comp) ||
+			    lod_comp->llc_flags & LCME_FL_STALE ||
+			    !lu_extent_is_overlapped(&tail,
+						     &lod_comp->llc_extent))
+				continue;
+
+			CDEBUG(D_LAYOUT, DFID": mirror %d in sync\n",
+			       PFID(lod_object_fid(lo)), i);
+			GOTO(out, rc = 0);
+		}
+	}
 
 	for (i = 0; i < lo->ldo_comp_cnt; i++) {
 		lod_comp = &lo->ldo_comp_entries[i];
+
+		/* EC parity covers the data before the size in every stripe
+		 * of a raid set, so a partial replace would break it
+		 */
+		if (mlc->mlc_trunc_size &&
+		    lod_comp->llc_flags & LCME_FL_PARITY) {
+			CDEBUG(D_LAYOUT, DFID": keep EC layout\n",
+			       PFID(lod_object_fid(lo)));
+			GOTO(out, rc = 0);
+		}
 
 		if (mirror_idx >= 0 &&
 		    (i < lo->ldo_mirrors[mirror_idx].lme_start ||
@@ -8831,21 +9179,73 @@ static int lod_layout_has_unavailable_stripe(const struct lu_env *env,
 		if (!lod_comp_inited(lod_comp) || !lod_comp->llc_stripe)
 			continue;
 
+		comp_first = count;
 		for (j = 0; j < lod_comp->llc_stripe_count; j++) {
+			struct dt_object *stripe = lod_comp->llc_stripe[j];
 			__u32 idx = lod_comp->llc_ost_indices[j];
+			struct md_layout_stripe *mls;
+			__u64 first;
+			int ost;
 
 			if (!lod_comp->llc_stripe[j])
 				continue;
 
-			if (lod_ost_offline(env, lod, idx)) {
-				CDEBUG(D_LAYOUT, DFID": OST%04x offline\n",
-				       PFID(lod_object_fid(lo)), idx);
-				return 1;
+			if (!lod_ost_offline(env, lod, idx))
+				continue;
+
+			CDEBUG(D_LAYOUT, DFID": OST%04x offline\n",
+			       PFID(lod_object_fid(lo)), idx);
+			if (!mlc->mlc_trunc_size)
+				GOTO(out, rc = 1);
+
+			/* truncate keeps data before the new size; a plain
+			 * layout has no extent and covers the whole file
+			 */
+			first = lod_stripe_first_offset(lod_comp, j);
+			if (first < mlc->mlc_trunc_size &&
+			    (!lo->ldo_is_composite ||
+			     first < lod_comp->llc_extent.e_end)) {
+				CDEBUG(D_LAYOUT,
+				       DFID": OST%04x data at %llu < %llu\n",
+				       PFID(lod_object_fid(lo)), idx, first,
+				       mlc->mlc_trunc_size);
+				GOTO(out, rc = 0);
 			}
+			if (!mlc->mlc_stripes) {
+				int max = lod_layout_stripe_max(lo);
+
+				OBD_ALLOC_PTR_ARRAY_LARGE(mlc->mlc_stripes,
+							  max);
+				if (!mlc->mlc_stripes)
+					GOTO(out, rc = -ENOMEM);
+				mlc->mlc_stripes_size = max;
+			}
+
+			ost = lod_pick_replacement_ost(env, lo, lod_comp, mlc,
+						       comp_first, count, idx);
+			if (ost < 0) {
+				CDEBUG(D_LAYOUT,
+				       DFID": no OST to replace OST%04x\n",
+				       PFID(lod_object_fid(lo)), idx);
+				GOTO(out, rc = 0);
+			}
+
+			mls = &mlc->mlc_stripes[count++];
+			mls->mls_fid = *lu_object_fid(&stripe->do_lu);
+			mls->mls_stripe_size = lod_comp->llc_stripe_size;
+			mls->mls_ost_idx = ost;
+			mls->mls_offline_idx = idx;
+			strscpy(mls->mls_pool, lod_comp->llc_pool ?: "",
+				sizeof(mls->mls_pool));
 		}
 	}
+	mlc->mlc_stripe_count = count;
+	rc = count > 0;
+out:
+	if (rc <= 0)
+		md_layout_stripes_free(mlc);
 
-	return 0;
+	return rc;
 }
 
 /**
@@ -8859,7 +9259,8 @@ static int lod_layout_has_unavailable_stripe(const struct lu_env *env,
  * so an offline OST in another mirror does not cause a replacement.
  *
  * Return:
- * * %0 if all checked stripes are usable
+ * * %0 if all checked stripes are usable, or with @mlc->mlc_trunc_size
+ *   if the offline stripes cannot be replaced
  * * %1 if any checked stripe sits on an offline OST
  * * %negative errno on failure
  */
@@ -8884,7 +9285,7 @@ static int lod_layout_unavailable_check(const struct lu_env *env,
 		if (mirror_idx < 0)
 			GOTO(out_unlock, rc = mirror_idx);
 	}
-	rc = lod_layout_has_unavailable_stripe(env, lo, mirror_idx);
+	rc = lod_layout_has_unavailable_stripe(env, lo, mirror_idx, mlc);
 	if (rc > 0)
 		CDEBUG(D_LAYOUT, DFID": layout unavailable (mirror %d)\n",
 		       PFID(lod_object_fid(lo)), mirror_idx);
@@ -8928,7 +9329,7 @@ static int lod_layout_check(const struct lu_env *env,
 		rc = lod_layout_unavailable_check(env, dt, mlc);
 		if (rc < 0)
 			return rc;
-		/* 0 = usable -> already conforms; >0 = unavailable */
+		/* 0: usable or not replaceable; >0: replace the layout */
 		return rc ? 0 : -EALREADY;
 	}
 
