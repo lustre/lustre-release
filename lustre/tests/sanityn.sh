@@ -1282,59 +1282,6 @@ test_31t() {
 }
 run_test 31t "getattr should not revalidate invalid dentry"
 
-test_32b() { # bug 11270
-	remote_ost_nodsh && skip "remote OST with nodsh" && return
-	(( $OST1_VERSION < $(version_code 2.17.53) )) ||
-		skip "max_nolock_bytes is removed >= 2.17.53"
-
-	local node
-	local facets=$(get_facets OST)
-	local p="$TMP/$TESTSUITE-$TESTNAME.parameters"
-
-	save_lustre_params $facets \
-		"ldlm.namespaces.filter-*.max_nolock_bytes" > $p
-	save_lustre_params $facets \
-		"ldlm.namespaces.filter-*.contended_locks" >> $p
-	save_lustre_params $facets \
-		"ldlm.namespaces.filter-*.contention_seconds" >> $p
-	clear_stats $OSC.*.${OSC}_stats
-	local osts=$(osts_nodes)
-
-	# agressive lockless i/o settings
-	do_nodes $osts \
-		"lctl set_param -n ldlm.namespaces.*.max_nolock_bytes=2000000 \
-			ldlm.namespaces.filter-*.contended_locks=0 \
-			ldlm.namespaces.filter-*.contention_seconds=60"
-	for i in {1..5}; do
-		dd if=/dev/zero of=$DIR1/$tfile bs=4k count=1 conv=notrunc > \
-			/dev/null 2>&1
-		dd if=/dev/zero of=$DIR2/$tfile bs=4k count=1 conv=notrunc > \
-			/dev/null 2>&1
-	done
-	[ $(calc_stats $OSC.*.${OSC}_stats lockless_write_bytes) -ne 0 ] ||
-		error "lockless i/o was not triggered"
-	# disable lockless i/o (it is disabled by default)
-	# set contention_seconds to 0 at client too, otherwise Lustre still
-	# remembers lock contention
-	do_nodes $osts \
-		"lctl set_param -n ldlm.namespaces.filter-*.max_nolock_bytes=0 \
-			ldlm.namespaces.filter-*.contended_locks=32 \
-			ldlm.namespaces.filter-*.contention_seconds=0"
-	clear_stats $OSC.*.${OSC}_stats
-	for i in {1..1}; do
-		dd if=/dev/zero of=$DIR1/$tfile bs=4k count=1 conv=notrunc > \
-			/dev/null 2>&1
-		dd if=/dev/zero of=$DIR2/$tfile bs=4k count=1 conv=notrunc > \
-			/dev/null 2>&1
-	done
-	[ $(calc_stats $OSC.*.${OSC}_stats lockless_write_bytes) -eq 0 ] ||
-		error "lockless i/o works when disabled"
-	rm -f $DIR1/$tfile
-	restore_lustre_params <$p
-	rm -f $p
-}
-run_test 32b "lockless i/o"
-
 test_32c() {
 	# need only one client & no parallel, to keep 'contentions' correct
 	(( ${CLIENTCOUNT:-1} == 1 )) || skip "need only one client"
