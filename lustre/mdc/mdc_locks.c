@@ -272,10 +272,8 @@ mdc_intent_open_pack(struct obd_export *exp, struct lookup_intent *it,
 			if (it->it_open_flags & (MDS_FMODE_WRITE |
 						 MDS_OPEN_TRUNC))
 				mode = LCK_CW;
-#ifdef FMODE_EXEC
-			else if (it->it_open_flags & FMODE_EXEC)
+			else if (it->it_open_flags & MDS_FMODE_EXEC)
 				mode = LCK_PR;
-#endif
 			else
 				mode = LCK_CR;
 		}

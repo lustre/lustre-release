@@ -2340,11 +2340,11 @@ void ll_clear_inode(struct inode *inode)
 	LASSERT(!lli->lli_open_fd_exec_count);
 
 	if (lli->lli_mds_write_och)
-		ll_md_real_close(inode, FMODE_WRITE);
+		ll_md_real_close(inode, MDS_FMODE_WRITE);
 	if (lli->lli_mds_exec_och)
-		ll_md_real_close(inode, FMODE_EXEC);
+		ll_md_real_close(inode, MDS_FMODE_EXEC);
 	if (lli->lli_mds_read_och)
-		ll_md_real_close(inode, FMODE_READ);
+		ll_md_real_close(inode, MDS_FMODE_READ);
 
 	if (S_ISLNK(inode->i_mode))
 		OBD_FREE_STR(lli->lli_symlink_name);

@@ -921,7 +921,8 @@ static int get_acl_from_req(struct ptlrpc_request *req, struct posix_acl **acl)
 
 /* Build the access mode an intent asks for from its open flags.
  * ll_file_open() fills it_open_flags in the enum mds_open_flags encoding,
- * but ll_atomic_open() stores the kernel open flags as they are.
+ * but ll_atomic_open() stores the kernel open flags as they are, apart
+ * from exec, which both store as MDS_FMODE_EXEC.
  */
 static inline int accmode_from_openflags(enum mds_open_flags open_flags)
 {
@@ -931,7 +932,7 @@ static inline int accmode_from_openflags(enum mds_open_flags open_flags)
 		may_mask |= MAY_READ;
 	if (open_flags & MDS_FMODE_WRITE)
 		may_mask |= MAY_WRITE;
-	if (open_flags & (MDS_FMODE_EXECUTE | __FMODE_EXEC))
+	if (open_flags & MDS_FMODE_EXEC)
 		may_mask = MAY_EXEC;
 
 	return may_mask;
@@ -1506,6 +1507,11 @@ static int ll_atomic_open(struct inode *dir, struct dentry *dentry,
 	it->it_create_mode = (mode & S_IALLUGO) | S_IFREG;
 	it->it_open_flags = (open_flags & ~O_ACCMODE) | OPEN_FMODE(open_flags);
 	it->it_open_flags &= ~MDS_OPEN_FL_INTERNAL;
+	/* every user of the intent tests MDS_FMODE_EXEC for exec (LU-21074) */
+	if (open_flags & __FMODE_EXEC) {
+		it->it_open_flags &= ~__FMODE_EXEC;
+		it->it_open_flags |= MDS_FMODE_EXEC;
+	}
 
 	CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_CREATE_FILE_PAUSE2, cfs_fail_val);
 
@@ -1518,7 +1524,8 @@ static int ll_atomic_open(struct inode *dir, struct dentry *dentry,
 	else
 		open_threshold = ll_i2sbi(dir)->ll_oc_thrsh_count;
 
-	if (open_threshold == 1 &&
+	/* exec handles are not cached, see ll_md_close() */
+	if (open_threshold == 1 && !(it->it_open_flags & MDS_FMODE_EXEC) &&
 	    exp_connect_flags2(ll_i2mdexp(dir)) &
 	    OBD_CONNECT2_ATOMIC_OPEN_LOCK) {
 		it->it_open_flags |= MDS_OPEN_LOCK;

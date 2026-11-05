@@ -327,7 +327,7 @@ run_test 13 "test directory page revocation"
 test_14aa() {
 	test_mkdir $DIR1/$tdir
 	cp -p /bin/ls $DIR1/$tdir/$tfile
-	multiop_bg_pause $DIR1/$tdir/$tfile Ow_c || return 1
+	multiop_bg_pause $DIR1/$tdir/$tfile O_c || return 1
 	MULTIPID=$!
 
 	$DIR2/$tdir/$tfile && error || true
@@ -335,21 +335,83 @@ test_14aa() {
 }
 run_test 14aa "execution of file open for write returns -ETXTBSY"
 
+# wait until process $1 is running the executable $2
+wait_exec_running() {
+	local pid=$1
+	local exe=$2
+	local i
+
+	for ((i = 0; i < 100; i++)); do
+		[[ "$(readlink /proc/$pid/exe)" == "$exe" ]] && return 0
+		sleep 0.1
+	done
+	error "pid $pid is not running $exe"
+}
+
 test_14ab() {
 	test_mkdir $DIR1/$tdir
 	cp -p $(which sleep) $DIR1/$tdir/sleep || error "cp failed"
 	$DIR1/$tdir/sleep 60 &
 	SLEEP_PID=$!
+	wait_exec_running $SLEEP_PID $DIR1/$tdir/sleep
 	$MULTIOP $DIR2/$tdir/sleep Oc && error "expected error, got success"
 	kill $SLEEP_PID
 }
 run_test 14ab "open(RDWR) of executing file returns -ETXTBSY"
+
+test_14ac() {
+	local param=llite.*.opencache_threshold_count
+	local file=$DIR1/$tdir/sleep
+	local thrsh
+	local out
+	local pid
+	local i
+
+	test_mkdir $DIR1/$tdir
+	cp -p $(which sleep) $file || error "cp failed"
+
+	# an unfixed client would cache the exec open handle
+	thrsh=$($LCTL get_param -n $param | head -n1)
+	$LCTL set_param -n $param=1
+	stack_trap "$LCTL set_param -n $param=$thrsh"
+
+	# exec through a cached dentry opens in ll_file_open() (LU-21074)
+	stat $file > /dev/null || error "stat $file failed"
+	$file 60 &
+	pid=$!
+	stack_trap "kill $pid 2> /dev/null || true"
+	wait_exec_running $pid $file
+	$MULTIOP $DIR2/$tdir/sleep Oc &&
+		error "open(RDWR) of file executing on $DIR1 succeeded"
+	kill $pid
+	wait $pid
+
+	# the exited program must not leave a cached exec handle behind
+	for ((i = 0; i < 10; i++)); do
+		$MULTIOP $DIR2/$tdir/sleep Oc && break
+		sleep 0.5
+	done
+	(( i < 10 )) || error "open(RDWR) after exit failed"
+
+	stat $file > /dev/null || error "stat $file failed"
+	multiop_bg_pause $DIR2/$tdir/sleep O_c || error "multiop failed"
+	pid=$!
+	stack_trap "kill -USR1 $pid 2> /dev/null || true"
+	out=$($file 0 2>&1) &&
+		error "exec of file open for write on $DIR2 succeeded"
+	[[ "$out" =~ "Text file busy" ]] ||
+		error "exec of file open for write on $DIR2: $out"
+	kill -USR1 $pid
+	wait $pid || error "multiop failed"
+}
+run_test 14ac "exec through cached dentry and open(RDWR) give -ETXTBSY"
 
 test_14b() { # bug 3192, 7040
 	test_mkdir $DIR1/$tdir
 	cp -p $(which sleep) $DIR1/$tdir/sleep || error "cp failed"
 	$DIR1/$tdir/sleep 60 &
 	SLEEP_PID=$!
+	wait_exec_running $SLEEP_PID $DIR1/$tdir/sleep
 	$TRUNCATE $DIR2/$tdir/sleep 60 && kill -9 $SLEEP_PID && \
 		error "expected truncate error, got success"
 	kill $SLEEP_PID
@@ -362,6 +424,7 @@ test_14c() { # bug 3430, 7040
 	cp -p $(which sleep) $DIR1/$tdir/sleep || error "cp failed"
 	$DIR1/$tdir/sleep 60 &
 	SLEEP_PID=$!
+	wait_exec_running $SLEEP_PID $DIR1/$tdir/sleep
 	cp /etc/hosts $DIR2/$tdir/sleep && error "expected error, got success"
 	kill $SLEEP_PID
 	cmp $(which sleep) $DIR1/$tdir/sleep || error "binary changed"

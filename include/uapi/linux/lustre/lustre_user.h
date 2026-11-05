@@ -2067,14 +2067,11 @@ enum mds_open_flags {
 	MDS_FMODE_CLOSED	=	          00000000,
 	MDS_FMODE_READ		=	          00000001,
 	MDS_FMODE_WRITE		=	          00000002,
-	/* MAY_EXEC checks for permission eg inode_permission(). Different from
-	 * MDS_FMODE_EXECUTE which is permission check via execve
-	 */
+	/* open for execve */
 	MDS_FMODE_EXEC		=	          00000004,
 	MDS_OPEN_CREATED	=	          00000010,
 /*	MDS_OPEN_CROSS		=	          00000020, obsolete in 2.12, internal use only */
-	/* open for execution via execve */
-	MDS_FMODE_EXECUTE	=	          00000020,
+/*	MDS_FMODE_EXECUTE	=	          00000020, unused */
 	MDS_OPEN_CREAT		=	          00000100,
 	MDS_OPEN_EXCL		=	          00000200,
 	MDS_OPEN_NOCTTY		=	          00000400,

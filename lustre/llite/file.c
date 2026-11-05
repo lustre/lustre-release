@@ -425,8 +425,12 @@ static int ll_md_close(struct inode *inode, struct file *file)
 	}
 	mutex_unlock(&lli->lli_och_mutex);
 
-	/* LU-4398: do not cache write open lock if the file has exec bit */
+	/* LU-4398: do not cache write open lock if the file has exec bit,
+	 * nor an exec open handle, which would deny write opens on other
+	 * clients after the program has exited (LU-21074).
+	 */
 	if ((lockmode == LCK_CW && inode->i_mode & 0111) ||
+	    lockmode == LCK_PR ||
 	    !md_lock_match(ll_i2mdexp(inode), flags, ll_inode2fid(inode),
 			   LDLM_IBITS, &policy, lockmode, 0, &lockh)) {
 		rc2 = ll_md_real_close(inode, lfd->fd_open_mode);
@@ -1028,7 +1032,7 @@ enum mds_open_flags ll_kernel_to_mds_open_flags(unsigned int kernel_open_flags)
 	 * which indicates file is opened for execution with sys_execve
 	 */
 	if (kernel_open_flags & __FMODE_EXEC)
-		mds_open_flags |= MDS_FMODE_EXECUTE;
+		mds_open_flags |= MDS_FMODE_EXEC;
 
 	if (ll_lov_delay_create_is_set(kernel_open_flags))
 		mds_open_flags |= O_LOV_DELAY_CREATE;
@@ -1304,6 +1308,10 @@ restart:
 				 * make this more readable I think.
 				 * We do not want openlock for volatile
 				 * files under any circumstances
+				 */
+			} else if (it->it_open_flags & MDS_FMODE_EXEC) {
+				/* exec handles are not cached, see
+				 * ll_md_close()
 				 */
 			} else if (open_threshold > 0) {
 				/* Take MDS_OPEN_LOCK with many opens */
