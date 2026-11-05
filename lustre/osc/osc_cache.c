@@ -3358,6 +3358,21 @@ again:
 }
 EXPORT_SYMBOL(osc_cache_wait_range);
 
+/* Return true if @ext holds a dirty page before index @start */
+static bool osc_extent_has_page_before(struct osc_extent *ext, pgoff_t start)
+{
+	struct osc_async_page *oap;
+
+	if (ext->oe_start >= start)
+		return false;
+
+	list_for_each_entry(oap, &ext->oe_pages, oap_pending_item)
+		if (osc_index(oap2osc(oap)) < start)
+			return true;
+
+	return false;
+}
+
 /**
  * osc_cache_writeback_range() - Called to write out a range of osc object.
  * @env: Lustre environment
@@ -3366,7 +3381,9 @@ EXPORT_SYMBOL(osc_cache_wait_range);
  * @end: End index
  * @hp: should be set this is caused by lock cancel;
  * @discard: is set if dirty pages should be dropped - file will be deleted or
- *           truncated, this implies there is no partially discarding extents.
+ *           truncated.  An extent holding pages before @start is written
+ *           back rather than partially discarded, and an active extent is
+ *           discarded once its writer releases it.
  * @prio: priority of IO
  *
  * Return how many pages this call queued for IO or discarded, or %-ERRNO if
@@ -3377,6 +3394,7 @@ int osc_cache_writeback_range(const struct lu_env *env, struct osc_object *obj,
 			      enum cl_io_priority prio)
 {
 	struct osc_extent *ext;
+	struct osc_extent *active_ext = NULL;
 	LIST_HEAD(discard_list);
 	bool active_ext_check = false;
 	bool unplug = false;
@@ -3404,11 +3422,30 @@ repeat:
 		if (ext->oe_start > end)
 			break;
 
+		if (discard && ext->oe_state == OES_ACTIVE) {
+			/* A truncate discard may race an mmap write.  Wait
+			 * for the writer to release the extent and discard it
+			 * then, rather than write it to an object that is
+			 * being replaced (LU-20211).
+			 */
+			if (!active_ext)
+				active_ext = osc_extent_get(ext);
+			ext = next_extent(ext);
+			continue;
+		}
+
 		ext->oe_fsync_wait = 1;
 		switch (ext->oe_state) {
 		case OES_CACHE:
 			cached += ext->oe_nr_pages;
-			if (!discard) {
+			/* A discard from a truncate size is page aligned, so a
+			 * chunk-wide extent may hold dirty pages below @start.
+			 * Write it back: only a kept object maps data below
+			 * the size, and the truncate punch removes the rest
+			 * (LU-20211).
+			 */
+			if (!discard ||
+			    osc_extent_has_page_before(ext, start)) {
 				struct list_head *list = NULL;
 
 				if (ext->oe_hp) {
@@ -3520,6 +3557,27 @@ repeat:
 
 	if (unplug)
 		osc_io_unplug(env, osc_cli(obj), obj);
+
+	if (active_ext) {
+		int rc;
+
+		/* The layout change waits for an active writer anyway, see
+		 * lov_layout_wait().  Wait here too and discard its pages
+		 * once it releases the extent, rather than leave them for
+		 * vvp_prune() to write to an object being replaced.  Only a
+		 * fatal signal stops the wait, and leaves the pages cached.
+		 */
+		rc = l_wait_event_abortable(active_ext->oe_waitq,
+				/* pairs with osc_extent_state_set() */
+				smp_load_acquire(&active_ext->oe_state) !=
+				OES_ACTIVE);
+		osc_extent_put(env, active_ext);
+		active_ext = NULL;
+		if (rc == 0)
+			GOTO(repeat, result);
+		if (result >= 0)
+			result = rc;
+	}
 
 	if (hp || discard) {
 		int rc;

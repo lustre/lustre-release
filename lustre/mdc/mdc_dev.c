@@ -1189,6 +1189,8 @@ static int mdc_io_fsync_start(const struct lu_env *env,
 	struct cl_fsync_io *fio = &io->u.ci_fsync;
 	struct cl_object *obj = slice->cis_obj;
 	struct osc_object *osc = cl2osc(obj);
+	pgoff_t start = 0;
+	pgoff_t end = CL_PAGE_EOF;
 	int result = 0;
 
 	ENTRY;
@@ -1211,9 +1213,14 @@ static int mdc_io_fsync_start(const struct lu_env *env,
 	}
 
 	/* a MDC lock always covers whole object, do sync for whole
-	 * possible range despite of supplied start/end values.
+	 * possible range despite of supplied start/end values, but
+	 * discard only from a truncate size on (LU-20211)
 	 */
-	result = osc_cache_writeback_range(env, osc, 0, CL_PAGE_EOF, 0,
+	if (fio->fi_mode == CL_FSYNC_DISCARD) {
+		start = fio->fi_start >> PAGE_SHIFT;
+		end = fio->fi_end >> PAGE_SHIFT;
+	}
+	result = osc_cache_writeback_range(env, osc, start, end, 0,
 					   fio->fi_mode == CL_FSYNC_DISCARD,
 					   fio->fi_prio);
 	if (result > 0) {

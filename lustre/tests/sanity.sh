@@ -2509,6 +2509,59 @@ test_27x() {
 }
 run_test 27x "create files while OST0 is degraded"
 
+test_27xs() {
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	(( MDS1_VERSION >= $(version_code 2.17.60.2) )) ||
+		skip "Need MDS >= 2.17.60.2 for trunc(0) layout replace"
+	(( OSTCOUNT >= 2 )) || skip_env "needs >= 2 OSTs"
+	[[ $PARALLEL != "yes" ]] || skip "skip parallel run"
+
+	local file=$DIR/$tdir/$tfile
+	local ost=$(ostname_from_index 0)
+	local gen
+	local pid
+	local rc
+	local i
+
+	# Pin to MDT0: OSP active is toggled only on $SINGLEMDS
+	test_mkdir -p -c 1 -i 0 $DIR/$tdir
+	$LFS setstripe -i 0 -c 1 $file || error "setstripe $file failed"
+	dd if=/dev/zero of=$file bs=64k count=1 || error "write $file failed"
+	sync
+	cat $file > /dev/null
+	gen=$($LFS getstripe -g $file | head -1)
+	# deactivate OST0 only on the MDS, so the layout is replaced but a
+	# write that the mmap fault sends synchronously can still finish
+	stack_trap "mds_osp_reactivate ost1"
+	do_facet $SINGLEMDS "$LCTL set_param -n osp.$ost-osc-MDT*.active=0" ||
+		error "deactivate $ost failed"
+	sleep_maxage
+
+	# the mmap write holds its active extent while trunc(0) discards
+	#define OBD_FAIL_LLITE_MKWRITE_PAUSE	0x1440
+	$LCTL set_param fail_loc=0x80001440 fail_val=10
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+	$MULTIOP $file OSMWUc &
+	pid=$!
+	# truncate only once the write holds its extent (CFS_FAILED set)
+	for ((i = 0; i < 20; i++)); do
+		(( $($LCTL get_param -n fail_loc) & 0x40000000 )) && break
+		sleep 0.5
+	done
+	(( i < 20 )) || error "mmap write did not reach fail_loc 0x1440"
+	timeout 120 $TRUNCATE $file 0 || error "truncate $file failed"
+	# the write may finish first, or fault past the new EOF (SIGBUS)
+	wait $pid
+	rc=$?
+	(( rc == 0 || rc == 128 + 7 )) || error "mmap write $file: rc = $rc"
+	(( $($LFS getstripe -g $file | head -1) != gen )) ||
+		error "layout gen unchanged $gen"
+	(( $($LFS getstripe -i $file) != 0 )) || error "still on inactive OST0"
+	(( $(stat -c %s $file) == 0 )) ||
+		error "size $(stat -c %s $file) != 0"
+}
+run_test 27xs "truncate(0) layout replace races an mmap write"
+
 # check_27xt_layout <file> <type> <ostidx> <on|off>
 check_27xt_layout() {
 	local file=$1
@@ -2526,6 +2579,9 @@ check_27xt_layout() {
 			error "$t: no DoM"
 		(( $($LFS getstripe -I1 -E $file) == 1048576 )) ||
 			error "$t: DoM extent changed"
+		idx=$($LFS getstripe -I2 -i $file)
+		;;
+	pfl)
 		idx=$($LFS getstripe -I2 -i $file)
 		;;
 	sel)
@@ -2556,7 +2612,7 @@ test_27xt() {
 	local ost=$(ostname_from_index $ostidx)
 	local file=$DIR/$tdir/$tfile
 	local pool=$TESTNAME
-	local -a types=(plain sel)
+	local -a types=(plain sel pfl)
 	local -A gen_before
 	local t gen_after
 	local dom_size=$(do_facet mds1 $LCTL get_param -n \
@@ -2581,6 +2637,10 @@ test_27xt() {
 	# sel: as_template LOVEA is LOV_MAGIC_SEL; instantiate must accept it
 	$LFS setstripe -E -1 -z 64M -c 1 -i $ostidx $file.sel ||
 		error "setstripe SEL failed"
+	# pfl: component 2 = OST0 from 256K, inside the first 1MiB chunk
+	$LFS setstripe -E 256K -S 64K -c 1 -i $((ostidx + 1)) \
+		-E eof -S 1M -c 1 -i $ostidx $file.pfl ||
+		error "setstripe PFL failed"
 	# dom: component 1 = DoM, component 2 = OST0
 	if (( dom_size >= 1048576 )); then
 		$LFS setstripe -E 1M -L mdt -E eof -c 1 -S 1M -i $ostidx \
@@ -2609,8 +2669,17 @@ test_27xt() {
 	#define OBD_FAIL_OSC_NO_FLUSH		0x41a
 	$LCTL set_param -n fail_loc=0x41a || error "set fail_loc failed"
 	stack_trap "$LCTL set_param -n fail_loc=0"
+	# nor may the flusher send them to the stopped OST before trunc(0)
+	local wb=$(sysctl -n vm.dirty_writeback_centisecs)
+
+	sysctl -qw vm.dirty_writeback_centisecs=0
+	stack_trap "sysctl -qw vm.dirty_writeback_centisecs=$wb"
 	dd if=/dev/zero of=$file.plain bs=64k count=1 conv=notrunc ||
 		error "dirty write failed"
+	# pfl: dirty pages only in OST0's object, from 256K.  With 1MiB ZFS
+	# chunks they share an extent with offset 0, below the discard start
+	dd if=/dev/zero of=$file.pfl bs=64k count=4 seek=4 conv=notrunc ||
+		error "dirty write pfl failed"
 
 	# one deactivation covers all layouts; keep the dirty plain cache
 	stop_ost_unavailable ost$((ostidx + 1)) keep_dirty

@@ -1869,6 +1869,9 @@ static int vvp_io_fault_start(const struct lu_env *env,
 				}
 			}
 
+			/* hold the active extent for a truncate to race */
+			CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_MKWRITE_PAUSE,
+					 cfs_fail_val);
 			LASSERT(cl_page_is_owned(cl_page, io));
 			cl_page_list_fini(env, plist);
 
