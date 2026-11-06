@@ -513,9 +513,9 @@ cfg_keyutils() {
 		return ${PIPESTATUS[0]}
 
 		if ! do_node_mute $node \
-	"grep -q \\\"^create.*$lgss_keyring\\\" $REQUEST_KEY_CONF"; then
+	"grep -q \\\"^create [.]lgssc .*$lgss_keyring\\\" $REQUEST_KEY_CONF"; then
 			do_node_mute $node \
-			"echo 'create lgssc * * $lgss_keyring %o %k %t %d %c %u %g %T %P %S' \
+			"echo 'create .lgssc * * $lgss_keyring %o %k %t %d %c %u %g %T %P %S' \
 	>> $REQUEST_KEY_CONF"
 		fi
 		checked="$checked $node"

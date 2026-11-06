@@ -148,7 +148,7 @@ error_dbench()
 }
 
 restore_krb5_cred() {
-	local keys=$(keyctl show | awk '$6 ~ "^lgssc:" {print $1}')
+	local keys=$(keyctl show | awk '$6 ~ /^\.?lgssc:/ {print $1}')
 
 	for key in $keys; do
 		keyctl unlink $key

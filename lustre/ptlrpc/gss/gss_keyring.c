@@ -2008,7 +2008,7 @@ static void gss_kt_revoke(struct key *key)
 }
 
 static struct key_type gss_key_type = {
-	.name		= "lgssc",
+	.name		= ".lgssc",
 	.def_datalen	= 0,
 	.instantiate	= gss_kt_instantiate,
 	.update		= gss_kt_update,

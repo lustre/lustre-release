@@ -955,6 +955,7 @@ echo '%{_sysconfdir}/init.d/lnet' >>lustre.files
 
 %if %{with gss_keyring}
 echo '%config(noreplace) %{_sysconfdir}/request-key.d/lgssc.conf' >>lustre.files
+echo '%{_sysconfdir}/request-key.d/.lgssc.conf' >>lustre.files
 %endif
 
 # fc18 needs 'x' permission for library files
@@ -1224,6 +1225,14 @@ semodule -X 200 -i %{_datadir}/selinux/packages/lustre_helpers.pp || \
 restorecon -F %{_sbindir}/l_getsepol %{_sbindir}/lctl \
 	%{_sbindir}/l_getidentity %{_sbindir}/l_getauth \
 	%{_sbindir}/l_foreign_symlink 2>/dev/null || :
+%endif
+%if %{with gss_keyring}
+# switch rule from the former lgssc key type name to .lgssc
+lgssc_conf=%{_sysconfdir}/request-key.d/lgssc.conf
+if [ -f $lgssc_conf ]; then
+	sed -i -e 's/^\(create[[:space:]]\+\)lgssc\([[:space:]]\)/\1.lgssc\2/' \
+		$lgssc_conf || :
+fi
 %endif
 
 %preun

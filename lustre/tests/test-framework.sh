@@ -1678,10 +1678,12 @@ init_gss() {
 			else
 				mount -o bind $SK_OM_PATH /etc/request-key.d/
 			fi
-			local lgssc_conf_line='create lgssc * * '
+			local lgssc_conf_line='create .lgssc * * '
 			lgssc_conf_line+=$(which lgss_keyring)
 			lgssc_conf_line+=' %o %k %t %d %c %u %g %T %P %S'
 			echo "$lgssc_conf_line" > $lgssc_conf_file
+			# for keyutils < 1.6, which look up <key type>.conf
+			ln -sf lgssc.conf /etc/request-key.d/.lgssc.conf
 		fi
 
 		[ -e $lgssc_conf_file ] ||
@@ -1697,6 +1699,8 @@ init_gss() {
 				do_nodes $nodes \
 					"rsync -aqv $HOSTNAME:$lgssc_conf_file \
 					 $lgssc_conf_file >/dev/null 2>&1"
+				do_nodes $nodes "ln -sf lgssc.conf \
+					 /etc/request-key.d/.lgssc.conf"
 			else
 				do_nodes $nodes "echo $lgssc_conf_file: ; \
 						 cat $lgssc_conf_file"
@@ -1866,7 +1870,8 @@ cleanup_sk() {
 			do_nodes $all "while grep -q \
 				request-key.d /proc/mounts; do umount \
 				/etc/request-key.d/; done"
-			do_nodes $all "rm -f $SK_OM_PATH/lgssc.conf"
+			do_nodes $all "rm -f $SK_OM_PATH/lgssc.conf \
+				$SK_OM_PATH/.lgssc.conf"
 			do_nodes $all "rmdir $SK_OM_PATH"
 		fi
 		SK_NO_KEY=true

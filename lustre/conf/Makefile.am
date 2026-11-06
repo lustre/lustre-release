@@ -52,6 +52,17 @@ endif
 if GSS_KEYRING
 requestkeydir = $(sysconfdir)/request-key.d
 requestkey_DATA = lgssc.conf
+
+# keyutils < 1.6 only reads request-key.d/<key type>.conf, and the key
+# type is .lgssc. Newer keyutils skip dot files, so the rule is not
+# matched twice.
+install-data-hook:
+	@$(NORMAL_INSTALL)
+	ln -sf lgssc.conf $(DESTDIR)$(requestkeydir)/.lgssc.conf
+
+uninstall-hook:
+	@$(NORMAL_UNINSTALL)
+	rm -f $(DESTDIR)$(requestkeydir)/.lgssc.conf
 endif
 
 modprobedir = $(sysconfdir)/modprobe.d
