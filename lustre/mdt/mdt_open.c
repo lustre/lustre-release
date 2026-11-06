@@ -908,6 +908,26 @@ static int mdt_object_open_lock(struct mdt_thread_info *info,
 			try_layout = false;
 
 			lhc = &info->mti_lh[MDT_LH_LOCAL];
+		} else if ((open_flags & MDS_FMODE_WRITE &&
+			    mdt_write_read(obj) < 0) ||
+			   (open_flags & MDS_FMODE_EXEC &&
+			    mdt_write_read(obj) > 0)) {
+			/* The file is open for exec and this open is for
+			 * write, or the reverse.  Revoke the conflicting
+			 * open locks, so that clients close the open handles
+			 * which they only keep cached, before
+			 * mdt_write_get() or mdt_write_deny() decide whether
+			 * the open fails with -ETXTBSY (LU-21074).
+			 */
+			if (open_flags & MDS_FMODE_WRITE)
+				lm = LCK_CW;
+			else
+				lm = LCK_PR;
+
+			*ibits = MDS_INODELOCK_OPEN;
+			try_layout = false;
+
+			lhc = &info->mti_lh[MDT_LH_LOCAL];
 		} else if (dom_lock) {
 			lm = (open_flags & MDS_FMODE_WRITE) ? LCK_PW : LCK_PR;
 			trybits |= MDS_INODELOCK_DOM | MDS_INODELOCK_LAYOUT;
