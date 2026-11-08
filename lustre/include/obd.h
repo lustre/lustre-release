@@ -157,6 +157,13 @@ enum tgt_sync_lock_cancel {
 	SYNC_LOCK_CANCEL_ALWAYS   = 2,
 };
 
+/* possible values for lut_dynamic_nids, MDT/OST peers on unlisted NIDs */
+enum tgt_dynamic_nids {
+	TGT_DYNAMIC_NIDS_DENY	= 0,
+	TGT_DYNAMIC_NIDS_ALLOW	= 1,
+	TGT_DYNAMIC_NIDS_WARN	= 2,
+};
+
 /*
  * Limit reply buffer size for striping data to one x86_64 page. This
  * value is chosen to fit the striping data for common use cases while

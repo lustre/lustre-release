@@ -182,6 +182,8 @@ struct lu_target {
 	spinlock_t		 lut_flags_lock;
 	unsigned int		 lut_syncjournal:1,
 				 lut_sync_lock_cancel:2,
+				 /* enum tgt_dynamic_nids */
+				 lut_dynamic_nids:2,
 				 /* e.g. OST node */
 				 lut_no_reconstruct:1,
 				 /* enforce recovery for local clients */

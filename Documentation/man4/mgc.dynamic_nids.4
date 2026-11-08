@@ -1,0 +1,161 @@
+.TH MGC.DYNAMIC_NIDS 4 2026-11-08 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+mgc.dynamic_nids, mdt.dynamic_nids, obdfilter.dynamic_nids \- allow unlisted server NIDs
+.SH SYNOPSIS
+.SY
+.B "lctl get_param mgc.*.dynamic_nids"
+.SY
+.BR "lctl set_param mgc.*.dynamic_nids=" { 0 | 1 }
+.SY
+.BI "lctl get_param mdt." FSNAME "-MDT*.dynamic_nids"
+.SY
+.BI "lctl set_param mdt." FSNAME "-MDT*.dynamic_nids=" MODE
+.SY
+.BI "lctl get_param obdfilter." FSNAME "-OST*.dynamic_nids"
+.SY
+.BI "lctl set_param obdfilter." FSNAME "-OST*.dynamic_nids=" MODE
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+.BR mgc.*.dynamic_nids :
+per-MGC device, on clients and servers.
+.br
+.BR mdt.*.dynamic_nids ", " obdfilter.*.dynamic_nids :
+per-MDT and per-OST device.
+.TP
+.B Config
+.br
+Always present on MGC, MDT and OST devices.
+.TP
+.B Default
+.br
+.RB "mgc.*.dynamic_nids=0"
+.br
+.RB "mdt." FSNAME "-MDT*.dynamic_nids=0"
+.br
+.RB "obdfilter." FSNAME "-OST*.dynamic_nids=0"
+.TP
+.B Valid Range
+.br
+.BR mgc.*.dynamic_nids :
+.BR 0 ", " 1
+.br
+.BR mdt.*.dynamic_nids ", " obdfilter.*.dynamic_nids :
+.BR 0 " or " deny ", " 1 " or " allow ", " 2 " or " warn
+.SH DESCRIPTION
+Clients connect to every MDT and OST of a filesystem, the MDTs connect to
+each other and to all OSTs, and every OST connects to all MDTs.
+Each of these connections is configured from the configuration log with the
+NIDs of the target, including its failover or service node NIDs.
+.P
+When a target registers with the MGS, imperative recovery sends its current
+NIDs to the clients and MDTs.
+If a connection to the target already has one of those NIDs,
+the other NIDs are added to that connection.
+.SS mgc.*.dynamic_nids
+This controls what a client or MDT does with an imperative recovery record
+for a target that has none of the NIDs of its connection to the target,
+such as for a server that moved to new NIDs without a configuration update.
+.TP
+.B 0
+Ignore the NIDs of the record.
+.TP
+.B 1
+Add a new connection to the target with the NIDs of the record,
+so that it can still reach the target.
+.P
+This applies to the MDC and OSC connections of a client, and to the
+connections of an MDT to the OSTs, for the filesystems that use this MGC.
+Set it on the clients and on the MDS nodes.
+A connection whose configuration has no usable NIDs always uses the NIDs
+from imperative recovery.
+.SS mdt.*.dynamic_nids, obdfilter.*.dynamic_nids
+A server that is not part of the filesystem but still has an old copy of
+its configuration, such as a stale test node or a reformatted spare server
+with the same filesystem name, can connect to a target as one of its peers.
+The target would then evict the existing connection of the real peer,
+so that operations between the two fail.
+.P
+.I MODE
+controls what a target does when a peer target connects from a NID that is
+not configured for that peer, in the connection of this target to the peer.
+On an MDT, this includes the NIDs that imperative recovery added for the
+OSTs.
+It is given as a number or as its name, and is shown as a number:
+.TP
+.BR 0 ", " deny
+Refuse the connection with
+.BR EACCES ,
+and print a console message naming the NID and the peer.
+The existing connection of the peer is kept.
+The connecting server retries, and is accepted once its NID is listed, or
+once the target has no connection from that peer.
+.TP
+.BR 1 ", " allow
+Accept the connection from any NID.
+.TP
+.BR 2 ", " warn
+Accept the connection, and print a console warning.
+.P
+Connections from the same node are always accepted.
+A peer whose configuration has no usable NIDs, so that the target relies on
+dynamic NIDs for it, is not checked.
+A filesystem whose servers change NIDs without a configuration update,
+and so sets
+.BR mgc.*.dynamic_nids=1 ,
+also needs
+.B dynamic_nids=1
+on its MDTs and OSTs.
+.P
+The NID is checked when a peer target connects from a NID other than the one
+of its existing connection, which is when the existing connection would be
+evicted.
+.P
+If a server legitimately moves to new NIDs, update the configuration with
+.BR "lctl replace_nids" ,
+or with
+.B tunefs.lustre --servicenode
+and
+.BR --writeconf ,
+rather than allowing all NIDs.
+.SH EXAMPLES
+Use new server NIDs from imperative recovery on a client or MDS node:
+.EX
+.B # lctl set_param mgc.*.dynamic_nids=1
+.EE
+.P
+Allow peer targets to connect from any NID, on all MDTs and OSTs:
+.EX
+.B # lctl set_param -P mdt.*.dynamic_nids=allow obdfilter.*.dynamic_nids=allow
+.EE
+.P
+A target refusing a peer prints a message like:
+.EX
+testfs-MDT0000: refusing connection from 192.168.1.20@tcp as
+testfs-MDT0001-mdtlov_UUID: NID is not configured for this peer,
+see dynamic_nids: rc = -13
+.EE
+.SH AVAILABILITY
+.B mgc.dynamic_nids
+is part of the
+.BR lustre (7)
+filesystem package since release 2.14.0.
+.\" commit v2_13_55-106-g37be05eca3f4
+.B mdt.dynamic_nids
+and
+.B obdfilter.dynamic_nids
+are part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" commit v2_17_61-xxx
+.SH SEE ALSO
+.BR lctl-get_param (8),
+.BR lctl-replace_nids (8),
+.BR lctl-set_param (8),
+.BR tunefs.lustre (8)

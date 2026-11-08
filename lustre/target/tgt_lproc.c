@@ -103,6 +103,64 @@ static ssize_t sync_lock_cancel_store(struct kobject *kobj,
 }
 LUSTRE_RW_ATTR(sync_lock_cancel);
 
+static const char *const tgt_dynamic_nids_names[] = {
+	[TGT_DYNAMIC_NIDS_DENY]		= "deny",
+	[TGT_DYNAMIC_NIDS_ALLOW]	= "allow",
+	[TGT_DYNAMIC_NIDS_WARN]		= "warn",
+};
+
+static ssize_t dynamic_nids_show(struct kobject *kobj, struct attribute *attr,
+				 char *buf)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	struct lu_target *tgt = obd2obt(obd)->obt_lut;
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tgt->lut_dynamic_nids);
+}
+
+/**
+ * dynamic_nids_store() - set the policy for peers on unlisted NIDs
+ * @kobj: kobject of the target
+ * @attr: attribute to store
+ * @buffer: new value, a name or number of enum tgt_dynamic_nids
+ * @count: length of @buffer
+ *
+ * An MDT or OST that reconnects to this target from a new NID that this
+ * target's OSP or LWP device for that peer does not have is refused (0 or
+ * "deny"), accepted (1 or "allow"), or accepted with a console warning
+ * (2 or "warn"), see target_peer_nid_check().
+ *
+ * Return: @count on success, negative errno on error
+ */
+static ssize_t dynamic_nids_store(struct kobject *kobj, struct attribute *attr,
+				  const char *buffer, size_t count)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	struct lu_target *tgt = obd2obt(obd)->obt_lut;
+	unsigned int val;
+	int rc;
+
+	rc = sysfs_match_string(tgt_dynamic_nids_names, buffer);
+	if (rc >= 0) {
+		val = rc;
+	} else {
+		rc = kstrtouint(buffer, 0, &val);
+		if (rc)
+			return rc;
+		if (val > TGT_DYNAMIC_NIDS_WARN)
+			return -ERANGE;
+	}
+
+	spin_lock(&tgt->lut_flags_lock);
+	tgt->lut_dynamic_nids = val;
+	spin_unlock(&tgt->lut_flags_lock);
+
+	return count;
+}
+LUSTRE_RW_ATTR(dynamic_nids);
+
 /**
  * Show maximum number of Filter Modification Data (FMD) maintained.
  *
@@ -226,6 +284,7 @@ static struct lustre_attr tgt_fmd_seconds_compat = __ATTR(client_cache_seconds,
 
 static const struct attribute *tgt_attrs[] = {
 	&lustre_attr_sync_lock_cancel.attr,
+	&lustre_attr_dynamic_nids.attr,
 	&lustre_attr_tgt_fmd_count.attr,
 	&lustre_attr_tgt_fmd_seconds.attr,
 	&tgt_fmd_count_compat.attr,

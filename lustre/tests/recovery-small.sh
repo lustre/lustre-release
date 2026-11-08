@@ -4010,6 +4010,70 @@ test_158a() {
 }
 run_test 158a "connect without access right"
 
+wait_osp_full_158() {
+	local osp="osp.$FSNAME-MDT0000-osp-MDT0001.mdt_server_uuid"
+
+	do_rpc_nodes $(facet_active_host mds2) \
+		wait_import_state FULL "$osp" $((TIMEOUT * 4))
+}
+
+test_158b() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+
+	local param=mdt.$FSNAME-MDT0000.dynamic_nids
+	local osp=$FSNAME-MDT0000-osp-MDT0001
+	local msg="connection from .* as $FSNAME-MDT0001-mdtlov_UUID"
+	local names=(deny allow warn)
+	local old
+	local mode
+
+	old=$(do_facet mds1 $LCTL get_param -n $param) ||
+		skip "MDS does not have $param"
+
+	stack_trap wait_osp_full_158
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0 $param=$old"
+
+	(( old == 0 )) || error "default $param=$old, not 0"
+	do_facet mds1 $LCTL set_param $param=3 && error "$param=3 accepted"
+	do_facet mds1 $LCTL set_param $param=allowed &&
+		error "$param=allowed accepted"
+	do_facet mds1 $LCTL set_param $param=2 || error "set $param=2 failed"
+	(( $(do_facet mds1 $LCTL get_param -n $param) == 2 )) ||
+		error "$param=2 not set"
+
+	for mode in 0 2 1; do
+		do_facet mds1 $LCTL clear
+		# MDT0000 checks the reconnect as if it came from a new NID,
+		# and does not find the MDT0001 NID in its config
+		#define OBD_FAIL_TGT_PEER_NID		 0x72c
+		do_facet mds1 $LCTL set_param $param=${names[mode]} \
+			fail_loc=0x72c
+		(( $(do_facet mds1 $LCTL get_param -n $param) == mode )) ||
+			error "$param=${names[mode]} is not $mode"
+		# reconnect MDT0001 to MDT0000, which has an export for it
+		do_facet mds2 $LCTL --device $osp recover
+		if (( mode == 0 )); then
+			sleep $((TIMEOUT / 2))
+			do_facet mds2 $LCTL get_param -n \
+				osp.$osp.mdt_server_uuid | grep -w FULL &&
+				error "MDT0001 connected from unlisted NID"
+			do_facet mds1 $LCTL dk | grep "refusing $msg" ||
+				error "no refusal message with $param=0"
+			do_facet mds1 $LCTL set_param fail_loc=0
+		fi
+		wait_osp_full_158 || error "OSP did not connect, $param=$mode"
+		if (( mode == 2 )); then
+			do_facet mds1 $LCTL dk | grep "accepting $msg" ||
+				error "no warning with $param=2"
+		elif (( mode == 1 )); then
+			do_facet mds1 $LCTL dk | grep "$msg" &&
+				error "warning printed with $param=1"
+		fi
+	done
+	do_facet mds1 $LCTL set_param fail_loc=0
+}
+run_test 158b "refuse peer MDT reconnect from unlisted NID"
+
 test_160() {
 	(( $MDS1_VERSION >= $(version_code 2.15.62) )) ||
 		skip "Need MDS version at least 2.15.62 for group lock destroy fix"

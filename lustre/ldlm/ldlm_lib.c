@@ -1262,6 +1262,200 @@ static void target_recovery_phase_tally(struct obd_device *obd,
 					     delay, prev);
 }
 
+/* import of the client device @name with a reference, or NULL */
+static struct obd_import *target_peer_name2imp(const char *name)
+{
+	struct obd_import *imp = NULL;
+	struct obd_import *tmp;
+	unsigned long dev_no = 0;
+	struct obd_device *obd;
+	int rc;
+
+	obd_device_lock();
+	obd_device_for_each(dev_no, obd) {
+		if (strcmp(obd->obd_name, name) != 0)
+			continue;
+		if (test_bit(OBDF_SET_UP, obd->obd_flags) &&
+		    !test_bit(OBDF_STOPPING, obd->obd_flags))
+			class_incref(obd, __func__, current);
+		else
+			obd = NULL;
+		break;
+	}
+	obd_device_unlock();
+	if (!obd)
+		return NULL;
+
+	/* cl_sem keeps the import from being destroyed meanwhile */
+	with_imp_locked(obd, tmp, rc)
+		imp = class_import_get(tmp);
+	class_decref(obd, __func__, current);
+
+	return imp;
+}
+
+/**
+ * target_peer_imp_get() - find the import of this target to a server peer
+ * @target: MDT or OST being connected to
+ * @cluuid: client UUID of the connect request
+ *
+ * MDTs and OSTs connect to each other with fixed client UUIDs,
+ * "FSNAME-MDTxxxx-mdtlov_UUID" from an OSP and
+ * "FSNAME-MDTxxxx-lwp-{MDT,OST}yyyy_UUID" from an LWP.  A target has its
+ * own OSP or LWP device for each peer that connects to it, set up from the
+ * config log with the NIDs and failover NIDs of that peer, and on an MDT
+ * the OSPs of OSTs also get the NIDs from imperative recovery.
+ *
+ * Return: import of that device with a reference, NULL if @target is not
+ * an MDT or OST, ERR_PTR(-EINVAL) if @cluuid does not name an MDT or OST of
+ * this filesystem, ERR_PTR(-ENOENT) if this target has no such device
+ */
+static struct obd_import *target_peer_imp_get(struct obd_device *target,
+					      struct obd_uuid *cluuid)
+{
+	const char *uuid = cluuid->uuid;
+	size_t len = strnlen(uuid, sizeof(cluuid->uuid));
+	char fsname[LUSTRE_MAXFSNAME + 1];
+	char peer[MAX_OBD_NAME] = "";
+	struct obd_import *imp;
+	const char *self, *end, *lwp, *type;
+	int self_type, peer_type;
+
+	if (server_name2fsname(target->obd_name, fsname, &self))
+		return NULL;
+	self_type = server_name2index(target->obd_name, NULL, NULL);
+	if (self_type < 0 ||
+	    !(self_type & (LDD_F_SV_TYPE_MDT | LDD_F_SV_TYPE_OST)))
+		return NULL;
+
+	if (len <= 5 || strcmp(uuid + len - 5, "_UUID") != 0)
+		return ERR_PTR(-EINVAL);
+	len -= 5;
+
+	lwp = strnstr(uuid, "-" LUSTRE_LWP_NAME "-", len);
+	if (len > 7 && strncmp(uuid + len - 7, "-mdtlov", 7) == 0) {
+		strscpy(peer, uuid, min(len - 7 + 1, sizeof(peer)));
+	} else if (lwp && lwp - uuid == strlen(target->obd_name) &&
+		   strncmp(uuid, target->obd_name, lwp - uuid) == 0) {
+		size_t off = scnprintf(peer, sizeof(peer), "%s-", fsname);
+
+		lwp += strlen("-" LUSTRE_LWP_NAME "-");
+		strscpy(peer + off, lwp,
+			min_t(size_t, uuid + len - lwp + 1,
+			      sizeof(peer) - off));
+	} else {
+		return ERR_PTR(-EINVAL);
+	}
+
+	peer_type = server_name2index(peer, NULL, &end);
+	if (peer_type < 0 || *end != '\0' ||
+	    strncmp(peer, fsname, strlen(fsname)) != 0 ||
+	    peer[strlen(fsname)] != '-')
+		return ERR_PTR(-EINVAL);
+
+	if (self_type & LDD_F_SV_TYPE_MDT)
+		type = peer_type & LDD_F_SV_TYPE_OST ? LUSTRE_OSC_NAME :
+						       LUSTRE_OSP_NAME;
+	else if (peer_type & LDD_F_SV_TYPE_MDT)
+		type = LUSTRE_LWP_NAME;
+	else
+		return ERR_PTR(-EINVAL);
+
+	/* e.g. FSNAME-OST0001-osc-MDT0000, FSNAME-MDT0000-lwp-OST0001 */
+	strlcat(peer, "-", sizeof(peer));
+	strlcat(peer, type, sizeof(peer));
+	strlcat(peer, self, sizeof(peer));
+
+	imp = target_peer_name2imp(peer);
+	return imp ?: ERR_PTR(-ENOENT);
+}
+
+/**
+ * target_peer_nid_check() - check the NID of a reconnecting peer target
+ * @target: MDT or OST being connected to
+ * @cluuid: client UUID of the connect request
+ * @req: connect request
+ *
+ * Called when a peer MDT or OST reconnects from a NID other than that of
+ * its existing export.  Check that the NID is one of those that this
+ * target's own OSP or LWP device for that peer has from the config log,
+ * and on an MDT also from imperative recovery for the OSTs.  Connections
+ * from 0@lo, from peers whose device uses dynamic NIDs and from peers that
+ * this target has no device for are accepted, as are all connections if
+ * the target's dynamic_nids tunable allows them.
+ *
+ * Return: 0 to accept, -EACCES to refuse.  The peer retries the connect,
+ * see ptlrpc_connect_interpret().
+ */
+static int target_peer_nid_check(struct obd_device *target,
+				 struct obd_uuid *cluuid,
+				 struct ptlrpc_request *req)
+{
+	const char *why = "NID is not configured for this peer";
+	struct obd_import_conn *conn;
+	enum tgt_dynamic_nids mode;
+	struct obd_import *imp;
+	bool found = false;
+	int rc = -EACCES;
+	int type;
+
+	type = server_name2index(target->obd_name, NULL, NULL);
+	if (type < 0 || !(type & (LDD_F_SV_TYPE_MDT | LDD_F_SV_TYPE_OST)))
+		return 0;
+
+	mode = obd2obt(target)->obt_lut->lut_dynamic_nids;
+	if (mode == TGT_DYNAMIC_NIDS_ALLOW)
+		return 0;
+
+	if (nid_is_lo0(&req->rq_peer.nid) &&
+	    !CFS_FAIL_PRECHECK(OBD_FAIL_TGT_PEER_NID))
+		return 0;
+
+	imp = target_peer_imp_get(target, cluuid);
+	if (IS_ERR_OR_NULL(imp))
+		return 0;
+
+	if (test_bit(OBDF_DYNAMIC_NIDS, imp->imp_obd->obd_flags)) {
+		found = true;
+	} else if (!CFS_FAIL_CHECK(OBD_FAIL_TGT_PEER_NID)) {
+		spin_lock(&imp->imp_lock);
+		list_for_each_entry(conn, &imp->imp_conn_list, oic_item) {
+			/*
+			 * the request NID, its source NID, or the primary
+			 * NID (c_peer) of a Multi-Rail peer is listed
+			 */
+			if (class_check_uuid(&conn->oic_uuid,
+					     &req->rq_peer.nid) ||
+			    class_check_uuid(&conn->oic_uuid,
+					     &req->rq_source.nid) ||
+			    (conn->oic_conn &&
+			     nid_same(&conn->oic_conn->c_peer.nid,
+				      &req->rq_peer.nid))) {
+				found = true;
+				break;
+			}
+		}
+		spin_unlock(&imp->imp_lock);
+	}
+	class_import_put(imp);
+	if (found)
+		return 0;
+
+	if (mode == TGT_DYNAMIC_NIDS_WARN) {
+		LCONSOLE_WARN("%s: accepting connection from %s as %s: %s, see dynamic_nids\n",
+			      target->obd_name,
+			      libcfs_nidstr(&req->rq_peer.nid), cluuid->uuid,
+			      why);
+		return 0;
+	}
+
+	CWARN("%s: refusing connection from %s as %s: %s, see dynamic_nids: rc = %d\n",
+	      target->obd_name, libcfs_nidstr(&req->rq_peer.nid), cluuid->uuid,
+	      why, rc);
+
+	return rc;
+}
+
 int target_handle_connect(struct ptlrpc_request *req)
 {
 	struct obd_device *target = NULL;
@@ -1460,6 +1654,18 @@ int target_handle_connect(struct ptlrpc_request *req)
 	} else if ((mds_conn || (lw_client && initial_conn) ||
 		   OCD_HAS_FLAG(data, MDS_MDS)) && export->exp_connection) {
 		spin_unlock(&export->exp_lock);
+		if (!nid_same(&req->rq_peer.nid,
+			      &export->exp_connection->c_peer.nid) ||
+		    CFS_FAIL_PRECHECK(OBD_FAIL_TGT_PEER_NID)) {
+			rc = target_peer_nid_check(target, &cluuid, req);
+			if (rc < 0) {
+				/* keep the export of the peer at its NID */
+				class_export_put(export);
+				export = NULL;
+				GOTO(out, rc);
+			}
+		}
+
 		if (!nid_same(&req->rq_peer.nid,
 			      &export->exp_connection->c_peer.nid)) {
 			/* MDS or LWP reconnected after failover. */
