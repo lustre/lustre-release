@@ -117,6 +117,13 @@ struct lustre_mount_data {
 struct ll_sb_info;
 struct kobject;
 
+/* NID of an MDT that the client config excludes, kept by OSTs */
+struct lustre_excluded_nid {
+	struct list_head	len_list;
+	struct lnet_nid		len_nid;
+	u32			len_idx;
+};
+
 struct lustre_sb_info {
 	int                       lsi_flags;
 	struct obd_device        *lsi_mgc;     /* mgc obd */
@@ -139,6 +146,9 @@ struct lustre_sb_info {
 	struct list_head	  lsi_lwp_list;
 	unsigned long		  lsi_lwp_started:1,
 				  lsi_server_started:1;
+	/* NIDs of excluded MDTs, which have no LWP on an OST */
+	spinlock_t		  lsi_excluded_lock;
+	struct list_head	  lsi_excluded_nids;
 	struct list_head	  lsi_notifier_link;
 
 #ifdef CONFIG_LL_ENCRYPTION
@@ -367,6 +377,9 @@ struct lustre_mount_info {
 int server_fill_super(struct super_block *sb);
 struct lustre_mount_info *server_get_mount(const char *name);
 int server_put_mount(const char *name, bool dereg_mnt);
+int server_excluded_nid_check(const char *svname, u32 idx,
+			      const struct lnet_nid *peer,
+			      const struct lnet_nid *source);
 struct mgs_target_info;
 int server_mti_print(const char *title, struct mgs_target_info *mti);
 void server_calc_timeout(struct lustre_sb_info *lsi, struct obd_device *obd);

@@ -94,8 +94,7 @@ Refuse the connection with
 .BR EACCES ,
 and print a console message naming the NID and the peer.
 The existing connection of the peer is kept.
-The connecting server retries, and is accepted once its NID is listed, or
-once the target has no connection from that peer.
+The connecting server retries, and is accepted once its NID is listed.
 .TP
 .BR 1 ", " allow
 Accept the connection from any NID.
@@ -113,9 +112,17 @@ also needs
 .B dynamic_nids=1
 on its MDTs and OSTs.
 .P
-The NID is checked when a peer target connects from a NID other than the one
-of its existing connection, which is when the existing connection would be
-evicted.
+Every connection from a peer target is checked, including its first one.
+An MDT also refuses a connection that claims to be a target it has no
+configuration for, such as an OST index that the filesystem does not have,
+with
+.BR EAGAIN .
+A target that is added while the filesystem is running can be refused that
+way until the MDTs and OSTs have processed the configuration update, and then
+connects.
+An OST refuses an MDT the same way, and it also keeps the NIDs of each
+MDT that the configuration excludes, so that it can check the connections
+from that MDT.
 .P
 If a server legitimately moves to new NIDs, update the configuration with
 .BR "lctl replace_nids" ,

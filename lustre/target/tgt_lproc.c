@@ -126,7 +126,7 @@ static ssize_t dynamic_nids_show(struct kobject *kobj, struct attribute *attr,
  * @buffer: new value, a name or number of enum tgt_dynamic_nids
  * @count: length of @buffer
  *
- * An MDT or OST that reconnects to this target from a new NID that this
+ * An MDT or OST that connects to this target from a NID that this
  * target's OSP or LWP device for that peer does not have is refused (0 or
  * "deny"), accepted (1 or "allow"), or accepted with a console warning
  * (2 or "warn"), see target_peer_nid_check().

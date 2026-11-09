@@ -5046,6 +5046,28 @@ test_50i() {
 	start_ost2 || error "Unable to start OST2"
 	mount_client $MOUNT || error "client start failed"
 
+	# OST0000 has no LWP for the excluded MDT0001, but checks its NIDs
+	if do_facet ost1 $LCTL get_param -n \
+		obdfilter.$FSNAME-OST0000.dynamic_nids > /dev/null; then
+		local osp=$FSNAME-OST0000-osc-MDT0001
+
+		wait_osc_import_state mds2 ost1 FULL
+		do_facet ost1 $LCTL clear
+		#define OBD_FAIL_TGT_PEER_NID		 0x72c
+		do_facet ost1 $LCTL set_param fail_loc=0x72c
+		stack_trap "do_facet ost1 $LCTL set_param fail_loc=0"
+		do_facet mds2 $LCTL --device $osp deactivate
+		do_facet mds2 $LCTL --device $osp activate
+		sleep $((TIMEOUT / 2))
+		do_facet mds2 $LCTL get_param -n osp.$osp.ost_server_uuid |
+			grep -w FULL && error "excluded MDT on unlisted NID"
+		do_facet ost1 $LCTL dk |
+			grep "as $FSNAME-MDT0001-mdtlov_UUID: NID is not" ||
+			error "no refusal message for excluded MDT"
+		do_facet ost1 $LCTL set_param fail_loc=0
+		wait_osc_import_state mds2 ost1 FULL
+	fi
+
 	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $DIR/$tdir failed"
 
 	if [[ $PERM_CMD == *"set_param -P"* ]]; then
@@ -5090,10 +5112,11 @@ test_50i() {
 		error "wrong $stripe_count != $((MDSCOUNT -1)) for striped_dir"
 
 	# cleanup
+	rm -rf $DIR/$tdir || error "rm $DIR/$tdir failed"
 	umount_client $MOUNT || error "Unable to umount client"
 	stop_mds
 	stop_ost
-	stop_ost 2
+	stop_ost2
 }
 run_test 50i "activate deactivated MDT"
 

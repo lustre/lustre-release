@@ -157,6 +157,58 @@ struct lustre_mount_info *server_get_mount(const char *name)
 EXPORT_SYMBOL(server_get_mount);
 
 /**
+ * server_excluded_nid_check() - check the NID of an MDT that has no LWP
+ * @svname: name of the OST being connected to
+ * @idx: index of the connecting MDT
+ * @peer: NID that the connection came from
+ * @source: source NID of the connection
+ *
+ * An OST has no LWP for an MDT that the client config excludes, but it
+ * keeps the NIDs of that MDT from the config.
+ *
+ * Return: 0 if MDT @idx is excluded and the NID, or the primary NID of a
+ * Multi-Rail peer, is one of its NIDs, -EACCES if it is excluded with other
+ * NIDs, -ENOENT if it is not excluded
+ */
+int server_excluded_nid_check(const char *svname, u32 idx,
+			      const struct lnet_nid *peer,
+			      const struct lnet_nid *source)
+{
+	struct lustre_excluded_nid *len;
+	struct lustre_mount_info *lmi;
+	struct lustre_sb_info *lsi;
+	int rc = -ENOENT;
+
+	mutex_lock(&lustre_mount_info_lock);
+	lmi = server_find_mount(svname);
+	if (lmi) {
+		lsi = s2lsi(lmi->lmi_sb);
+		spin_lock(&lsi->lsi_excluded_lock);
+		list_for_each_entry(len, &lsi->lsi_excluded_nids, len_list) {
+			struct lnet_nid nid = len->len_nid;
+
+			if (len->len_idx != idx)
+				continue;
+			if (nid_same(&nid, peer) || nid_same(&nid, source)) {
+				rc = 0;
+				break;
+			}
+			/* @peer is the primary NID of a Multi-Rail peer */
+			if (!LNetPrimaryNIDNoWait(&nid) &&
+			    nid_same(&nid, peer)) {
+				rc = 0;
+				break;
+			}
+			rc = -EACCES;
+		}
+		spin_unlock(&lsi->lsi_excluded_lock);
+	}
+	mutex_unlock(&lustre_mount_info_lock);
+
+	return rc;
+}
+
+/**
  * server_put_mount: to be called from obd_cleanup methods
  * @name:	obd name
  * @dereg_mnt:	0 or 1 depending on whether the mount is to be deregistered or
@@ -663,6 +715,59 @@ out:
 	RETURN(rc);
 }
 
+/* is MDT @idx excluded from the client config, with its NIDs kept */
+static bool lustre_excluded_idx(struct lustre_sb_info *lsi, u32 idx)
+{
+	struct lustre_excluded_nid *len;
+	bool found = false;
+
+	spin_lock(&lsi->lsi_excluded_lock);
+	list_for_each_entry(len, &lsi->lsi_excluded_nids, len_list) {
+		if (len->len_idx == idx) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock(&lsi->lsi_excluded_lock);
+
+	return found;
+}
+
+/* keep a NID of excluded MDT @idx, see server_excluded_nid_check() */
+static int lustre_excluded_nid_add(struct lustre_sb_info *lsi, u32 idx,
+				   struct lustre_cfg *lcfg)
+{
+	struct lustre_excluded_nid *len, *tmp;
+	struct lnet_nid nid;
+	int rc = 0;
+
+	if (lcfg->lcfg_nid)
+		lnet_nid4_to_nid(lcfg->lcfg_nid, &nid);
+	else
+		rc = libcfs_strnid(&nid, lustre_cfg_string(lcfg, 2));
+	if (rc)
+		return rc;
+
+	OBD_ALLOC_PTR(len);
+	if (!len)
+		return -ENOMEM;
+	len->len_idx = idx;
+	len->len_nid = nid;
+
+	spin_lock(&lsi->lsi_excluded_lock);
+	list_for_each_entry(tmp, &lsi->lsi_excluded_nids, len_list) {
+		if (tmp->len_idx == idx && nid_same(&tmp->len_nid, &nid)) {
+			spin_unlock(&lsi->lsi_excluded_lock);
+			OBD_FREE_PTR(len);
+			return 0;
+		}
+	}
+	list_add_tail(&len->len_list, &lsi->lsi_excluded_nids);
+	spin_unlock(&lsi->lsi_excluded_lock);
+
+	return 0;
+}
+
 /* the caller is responsible for memory free */
 static struct obd_device *lustre_find_lwp(struct lustre_sb_info *lsi,
 					  char **lwpname, u32 idx)
@@ -697,6 +802,18 @@ out:
 	}
 
 	RETURN(lwp ? lwp : ERR_PTR(-ENOENT));
+}
+
+static bool lustre_lwp_exists(struct lustre_sb_info *lsi, u32 idx)
+{
+	struct obd_device *lwp;
+	char *lwpname = NULL;
+
+	lwp = lustre_find_lwp(lsi, &lwpname, idx);
+	if (lwpname)
+		OBD_FREE(lwpname, MTI_NAME_MAXLEN);
+
+	return !IS_ERR(lwp);
 }
 
 static int lustre_lwp_add_conn(struct lustre_cfg *cfg,
@@ -811,8 +928,7 @@ static int client_lwp_config_process(const struct lu_env *env,
 
 		lustre_swab_cfg_marker(marker, swab,
 				       LUSTRE_CFG_BUFLEN(lcfg, 1));
-		if (marker->cm_flags & CM_SKIP ||
-		    marker->cm_flags & CM_EXCLUDE)
+		if (marker->cm_flags & CM_SKIP)
 			GOTO(out, rc = 0);
 
 		if (!tgt_is_mdt(marker->cm_tgtname, &cfg->cfg_lwp_idx))
@@ -820,6 +936,15 @@ static int client_lwp_config_process(const struct lu_env *env,
 
 		if (IS_MDT(lsi) && cfg->cfg_lwp_idx != 0)
 			GOTO(out, rc = 0);
+
+		/* an excluded MDT gets no LWP, but an OST keeps its NIDs */
+		if (marker->cm_flags & CM_EXCLUDE) {
+			if (IS_OST(lsi) &&
+			    !strncmp(marker->cm_comment, "add mdc", 7))
+				cfg->cfg_flags = marker->cm_flags & CM_START ?
+					CFG_F_MARKER | CFG_F_EXCLUDE : 0;
+			GOTO(out, rc = 0);
+		}
 
 		if (!strncmp(marker->cm_comment, "add mdc", 7) ||
 		    !strncmp(marker->cm_comment, "add failnid", 11)) {
@@ -839,7 +964,10 @@ static int client_lwp_config_process(const struct lu_env *env,
 		break;
 	}
 	case LCFG_ADD_UUID: {
-		if (cfg->cfg_flags == CFG_F_MARKER) {
+		if (cfg->cfg_flags == (CFG_F_MARKER | CFG_F_EXCLUDE)) {
+			rc = lustre_excluded_nid_add(lsi, cfg->cfg_lwp_idx,
+						     lcfg);
+		} else if (cfg->cfg_flags == CFG_F_MARKER) {
 			rc = lustre_lwp_setup(lcfg, lsi, cfg->cfg_lwp_idx);
 			/* XXX: process only the first nid if on restricted net,
 			 * we don't need another instance of lwp
@@ -863,6 +991,11 @@ static int client_lwp_config_process(const struct lu_env *env,
 			if (rc < 0)
 				CERROR("%s: Fail to add uuid, rc:%d\n",
 				       lsi->lsi_svname, rc);
+			/* failover NID of an excluded MDT */
+			else if (lustre_excluded_idx(lsi, cfg->cfg_lwp_idx))
+				rc = lustre_excluded_nid_add(lsi,
+							     cfg->cfg_lwp_idx,
+							     lcfg);
 		}
 		break;
 	}
@@ -874,7 +1007,8 @@ static int client_lwp_config_process(const struct lu_env *env,
 		if (!is_mdc_device(devname))
 			break;
 
-		if (!(cfg->cfg_flags & CFG_F_MARKER)) {
+		if (!(cfg->cfg_flags & CFG_F_MARKER) ||
+		    cfg->cfg_flags & CFG_F_EXCLUDE) {
 			CDEBUG(D_CONFIG, "Skipping add_conn for %s, rec %d\n",
 			       devname, rec->lrh_index);
 			break;
@@ -900,6 +1034,11 @@ static int client_lwp_config_process(const struct lu_env *env,
 		*ptr = '-';
 
 		if (IS_MDT(lsi) && idx != 0)
+			break;
+
+		/* no LWP for an excluded MDT, the add_uuid kept its NID */
+		if (lustre_excluded_idx(lsi, idx) &&
+		    !lustre_lwp_exists(lsi, idx))
 			break;
 
 		rc = lustre_lwp_add_conn(lcfg, lsi, idx);

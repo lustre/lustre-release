@@ -4074,6 +4074,77 @@ test_158b() {
 }
 run_test 158b "refuse peer MDT reconnect from unlisted NID"
 
+wait_lwp_full_158() {
+	local lwp="lwp.$FSNAME-MDT0000-lwp-OST0000.mdt_server_uuid"
+
+	do_rpc_nodes $(facet_active_host ost1) \
+		wait_import_state FULL "$lwp" $((TIMEOUT * 4))
+}
+
+test_158c() {
+	local param=obdfilter.$FSNAME-OST0000.dynamic_nids
+	local mdsparam=mdt.$FSNAME-MDT0000.dynamic_nids
+	local lwp="lwp.$FSNAME-MDT0000-lwp-OST0000.mdt_server_uuid"
+	local osp=$FSNAME-OST0000-osc-MDT0000
+	local refuse="refusing connection from .* as $FSNAME-MDT0000"
+	local old mdsold
+
+	old=$(do_facet ost1 $LCTL get_param -n $param) ||
+		skip "OST does not have $param"
+	mdsold=$(do_facet mds1 $LCTL get_param -n $mdsparam)
+
+	stack_trap "wait_osc_import_state mds1 ost1 FULL"
+	stack_trap "do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0 \
+		$param=$old"
+
+	# OST0000 does not find the mds1 NID in its config for MDT0000
+	#define OBD_FAIL_TGT_PEER_NID		 0x72c
+	do_facet ost1 $LCTL clear
+	do_facet ost1 $LCTL set_param $param=0 fail_loc=0x72c
+	do_facet mds1 $LCTL --device $osp deactivate
+	do_facet mds1 $LCTL --device $osp activate
+	sleep $((TIMEOUT / 2))
+	do_facet mds1 $LCTL get_param -n osp.$osp.ost_server_uuid |
+		grep -w FULL && error "OSP from unlisted NID connected"
+	do_facet ost1 $LCTL dk | grep "$refuse-mdtlov_UUID" ||
+		error "no refusal message from OST"
+	do_facet ost1 $LCTL set_param fail_loc=0
+	wait_osc_import_state mds1 ost1 FULL
+
+	# OST0000 has no LWP for MDT0000, which the config does not exclude
+	do_facet ost1 $LCTL clear
+	do_facet ost1 $LCTL set_param fail_loc=0x72c fail_val=1
+	do_facet mds1 $LCTL --device $osp deactivate
+	do_facet mds1 $LCTL --device $osp activate
+	sleep $((TIMEOUT / 2))
+	do_facet mds1 $LCTL get_param -n osp.$osp.ost_server_uuid |
+		grep -w FULL && error "OSP of unconfigured MDT connected"
+	do_facet ost1 $LCTL dk |
+		grep "$refuse-mdtlov_UUID: not a configured peer" ||
+		error "no refusal message for unconfigured MDT"
+	do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0
+	wait_osc_import_state mds1 ost1 FULL
+
+	# a new LWP export from an OST that MDT0000 has no OSP for, after a
+	# clean unmount removed the old export
+	stack_trap wait_lwp_full_158
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0 \
+		$mdsparam=$mdsold"
+	stop ost1 || error "stop ost1 failed"
+	do_facet mds1 $LCTL clear
+	do_facet mds1 $LCTL set_param $mdsparam=0 fail_loc=0x72c fail_val=1
+	start ost1 $(ostdevname 1) $OST_MOUNT_OPTS || error "start ost1 failed"
+	sleep $((TIMEOUT / 2))
+	do_facet ost1 $LCTL get_param -n "$lwp" | grep -w FULL &&
+		error "LWP export from unconfigured OST connected"
+	do_facet mds1 $LCTL dk |
+		grep "$refuse-lwp-OST0000_UUID: not a configured peer" ||
+		error "no refusal message for unconfigured OST"
+	do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0
+	wait_lwp_full_158 || error "LWP did not connect from listed NID"
+}
+run_test 158c "refuse unlisted NID and unconfigured peers"
+
 test_160() {
 	(( $MDS1_VERSION >= $(version_code 2.15.62) )) ||
 		skip "Need MDS version at least 2.15.62 for group lock destroy fix"

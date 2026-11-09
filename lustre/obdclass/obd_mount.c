@@ -670,6 +670,8 @@ struct lustre_sb_info *lustre_init_lsi(struct fs_context *fc, struct super_block
 	lsi->lsi_flags = LSI_UMOUNT_FAILOVER;
 	INIT_LIST_HEAD(&lsi->lsi_lwp_list);
 	mutex_init(&lsi->lsi_lwp_mutex);
+	INIT_LIST_HEAD(&lsi->lsi_excluded_nids);
+	spin_lock_init(&lsi->lsi_excluded_lock);
 	INIT_LIST_HEAD(&lsi->lsi_notifier_link);
 
 	RETURN(lsi);
@@ -678,6 +680,8 @@ EXPORT_SYMBOL(lustre_init_lsi);
 
 static int lustre_free_lsi(struct lustre_sb_info *lsi)
 {
+	struct lustre_excluded_nid *len, *tmp;
+
 	ENTRY;
 
 	LASSERT(lsi != NULL);
@@ -687,6 +691,8 @@ static int lustre_free_lsi(struct lustre_sb_info *lsi)
 	LASSERT(kref_read(&lsi->lsi_mounts) == 0);
 
 	llcrypt_sb_free(lsi);
+	list_for_each_entry_safe(len, tmp, &lsi->lsi_excluded_nids, len_list)
+		OBD_FREE_PTR(len);
 	if (lsi->lsi_lmd)
 		kref_put(&lsi->lsi_lmd->lmd_ref, lustre_put_lsm_free);
 	LASSERT(!lsi->lsi_llsbi);
