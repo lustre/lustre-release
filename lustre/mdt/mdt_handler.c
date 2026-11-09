@@ -2695,12 +2695,31 @@ static int mdt_getattr_name_lock(struct mdt_thread_info *info,
 			rc = mdt_pack_size2body(info, child_fid,
 						&lhc->mlh_reg_lh);
 			if (rc != 0 && child_bits & MDS_INODELOCK_DOM) {
+				bool empty;
+
 				/* DOM lock was taken in advance but this is
 				 * not DoM file. Drop the lock.
 				 */
 				lock_res_and_lock(lock);
 				ldlm_inodebits_drop(lock, MDS_INODELOCK_DOM);
+				empty = lock->l_policy_data.l_inodebits.bits ==
+					MDS_INODELOCK_NONE;
 				unlock_res_and_lock(lock);
+
+				/*
+				 * A batched statahead trylock may get only
+				 * DOM. Never return a lock with no bits: the
+				 * client replays it after recovery, and
+				 * tgt_request_preprocess() rejects it every
+				 * time until the client is evicted.
+				 */
+				if (empty) {
+					ldlm_lock_put(lock);
+					if (!is_resent)
+						mdt_object_unlock(info, NULL,
+								  lhc, 1);
+					GOTO(unlock_parent, rc = -EBUSY);
+				}
 			}
 			ldlm_lock_put(lock);
 			GOTO(unlock_parent, rc = 0);

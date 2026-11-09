@@ -1,0 +1,76 @@
+# ---
+# summary: batched statahead returns no lock with no inodebits
+# jira: LU-21467
+# keywords: [mdt, ldlm, statahead, recovery]
+# requires:
+#   mds1_version: 2.17.63.1
+#   reason: no empty statahead locks
+# modifies: [tunables, debug]
+# observes: [locks, debug_log]
+# ...
+
+# Count the client locks in MDC namespace $1 that the namespace dump shows,
+# and those among them with no inodebits.  Prints "<locks> <empty>".
+# The dump of a namespace is skipped if it was dumped in the last 10s.
+sub_test_130_count_locks() {
+	local ns=$1
+	local saved_debug=$($LCTL get_param -n debug)
+	local dump
+
+	$LCTL set_param -n debug=+dlmtrace
+	$LCTL clear
+	$LCTL set_param -n ldlm.dump_namespaces=1
+	dump=$($LCTL dk)
+	$LCTL set_param -n debug="$saved_debug"
+
+	awk -v ns="ns: $ns lock:" '
+		index($0, ns) { locks++; if (/ bits 0x0\/0x0 /) empty++ }
+		END { print locks + 0, empty + 0 }' <<< "$dump"
+}
+
+test_130() {
+	local inst1=$($LFS getname -i $DIR1)
+	local inst2=$($LFS getname -i $DIR2)
+	local ns2=$FSNAME-MDT0000-mdc-$inst2
+	local nr=64
+	local i
+
+	$LCTL get_param -n mdc.$ns2.import | grep -q batch_rpc ||
+		skip "MDT does not support batched statahead"
+	(( $($LCTL get_param -n llite.*$inst2.statahead_batch_max) > 0 )) ||
+		skip "batched statahead is disabled"
+
+	# non-DoM files on MDT0000, created from the first mount
+	mkdir_on_mdt0 $DIR1/$tdir || error "mkdir $tdir failed"
+	$LFS setstripe -c 1 $DIR1/$tdir || error "setstripe $tdir failed"
+	createmany -o $DIR1/$tdir/$tfile- $nr || error "createmany failed"
+
+	# cache a CW open lock on every file from the first mount: its
+	# LOOKUP|UPDATE|PERM|LAYOUT bits conflict with a statahead PR lock,
+	# which then can only get DOM
+	local oc=$($LCTL get_param -n llite.*$inst1.opencache_threshold_count)
+
+	stack_trap "$LCTL set_param -n \
+		llite.*$inst1.opencache_threshold_count=$oc"
+	$LCTL set_param -n llite.*$inst1.opencache_threshold_count=1
+	for ((i = 0; i < nr; i++)); do
+		exec 3>>$DIR1/$tdir/$tfile-$i 4>>$DIR1/$tdir/$tfile-$i
+		exec 3>&- 4>&-
+	done
+
+	# batched statahead from the second mount
+	$LCTL set_param -n ldlm.namespaces.$ns2.lru_size=clear
+	ls -l $DIR2/$tdir > /dev/null || error "ls -l $DIR2/$tdir failed"
+
+	# the second mount must not hold any lock with no inodebits
+	local counts=($(sub_test_130_count_locks $ns2))
+
+	if (( counts[0] == 0 )); then
+		sleep 11
+		counts=($(sub_test_130_count_locks $ns2))
+	fi
+	(( counts[0] > 0 )) || error "no locks of $ns2 in the dump"
+	echo "$ns2: ${counts[0]} locks, ${counts[1]} with no inodebits"
+	(( counts[1] == 0 )) ||
+		error "${counts[1]} of ${counts[0]} locks have no inodebits"
+}
