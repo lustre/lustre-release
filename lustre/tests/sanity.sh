@@ -27355,6 +27355,32 @@ test_185a(){
 }
 run_test 185a "Volatile file creation in .lustre/fid/"
 
+test_185b() {
+	(( MDS1_VERSION >= $(version_code 2.14.52) )) ||
+		skip "need MDS >= 2.14.52, older MDTs lock the parent"
+	[[ "$PARALLEL" != "yes" ]] || skip "skip parallel run"
+
+	local old=$($LCTL get_param -n llite.*.dir_read_on_open | head -n1)
+	local rpcs
+
+	$LFS mkdir -i 0 $DIR/$tdir || error "mkdir $tdir failed"
+	touch $DIR/$tdir/$tfile || error "touch $tfile failed"
+
+	# read the directory by readpage RPCs, not in the open reply
+	$LCTL set_param -n llite.*.dir_read_on_open=0
+	stack_trap "$LCTL set_param -n llite.*.dir_read_on_open=$old"
+
+	cancel_lru_locks mdc
+	ls $DIR/$tdir > /dev/null || error "ls $tdir failed"
+	$LCTL set_param -n mdc.*.stats=clear
+	$MULTIOP $DIR/$tdir V0c || error "volatile create in $tdir failed"
+	# the directory did not change, so its pages are still cached
+	ls $DIR/$tdir > /dev/null || error "ls $tdir failed"
+	rpcs=$(calc_stats mdc.*.stats mds_readpage)
+	(( rpcs == 0 )) || error "$rpcs readpage RPCs after volatile create"
+}
+run_test 185b "volatile create keeps parent's UPDATE lock"
+
 test_187a() {
 	remote_mds_nodsh && skip "remote MDS with nodsh"
 	[ $MDS1_VERSION -lt $(version_code 2.3.0) ] &&

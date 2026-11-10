@@ -120,6 +120,7 @@ static int create_volatile(const char *directory, int mdt_idx,
 	int saved_errno = errno;
 	int fd = -1;
 	unsigned int rnumber;
+	int idx;
 	int rc;
 
 	if (stripe_param != NULL && layout != NULL) {
@@ -182,15 +183,17 @@ static int create_volatile(const char *directory, int mdt_idx,
 	/*
 	 * Unlink file in case this wasn't a Lustre filesystem and the magic
 	 * volatile filename wasn't handled as intended. The effect is the
-	 * same. If volatile open was supported then we expect unlink() to
-	 * return -ENOENT.
+	 * same. On Lustre, where LL_IOC_GET_MDTIDX works on the file, the
+	 * volatile file has no name, and the unlink would only cancel the
+	 * client's lock on the directory.
 	 */
-	(void)unlink(file_path);
+	if (fd < 0 || llapi_file_fget_mdtidx(fd, &idx) < 0)
+		(void)unlink(file_path);
 
 	/*
 	 * Restore errno to the incoming value on success, or to the error
 	 * that failed the open, masking out any EEXIST from open() and
-	 * ENOENT from unlink().
+	 * errors of the MDT index check and the unlink().
 	 */
 	errno = saved_errno;
 

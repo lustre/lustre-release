@@ -1047,6 +1047,7 @@ static int create_restore_volatile(struct hsm_copyaction_private *hcp,
 		 */
 		char file_path[PATH_MAX];
 		unsigned int rnumber;
+		int idx;
 
 		do {
 			rnumber = cfs_random();
@@ -1073,7 +1074,8 @@ static int create_restore_volatile(struct hsm_copyaction_private *hcp,
 			fd = open(file_path, open_flags, S_IRUSR | S_IWUSR);
 			if (fd < 0)
 				rc = -errno;
-			else
+			else if (llapi_file_fget_mdtidx(fd, &idx) < 0)
+				/* not on Lustre, see create_volatile() */
 				(void)unlink(file_path);
 		} while (fd < 0 && rc == -EEXIST);
 	}
