@@ -1618,7 +1618,6 @@ osc_brw_prep_request(int cmd, struct client_obd *cli, struct obdo *oa,
 	bool directio = false;
 	bool gpu = 0;
 	bool enable_checksum = true;
-	unsigned int unaligned = 0;
 	struct cl_page *clpage;
 	bool ciphertext = false;
 
@@ -1808,11 +1807,6 @@ retry_encrypt:
 
 	for (i = 0; i < page_count; i++) {
 		short_io_size += pga[i]->bp_count;
-		/* each unaligned page might needs one page for split */
-#if PAGE_SIZE != PTLRPC_BULK_INTEROP_PAGE_SIZE
-		if (pga[i]->bp_off != 0)
-			unaligned++;
-#endif
 		if (!inode || !IS_ENCRYPTED(inode) ||
 		    !ll_has_encryption_key(inode) || ciphertext) {
 			pga[i]->bp_count_diff = 0;
@@ -1862,7 +1856,7 @@ retry_encrypt:
 		goto no_bulk;
 	}
 
-	desc = ptlrpc_prep_bulk_imp(req, page_count + unaligned,
+	desc = ptlrpc_prep_bulk_imp(req, page_count,
 		cli->cl_import->imp_connect_data.ocd_brw_size >> LNET_MTU_BITS,
 		(opc == OST_WRITE ? PTLRPC_BULK_GET_SOURCE :
 			PTLRPC_BULK_PUT_SINK),

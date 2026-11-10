@@ -27,11 +27,11 @@ void ptlrpc_fill_bulk_md(struct lnet_md *md, struct ptlrpc_bulk_desc *desc,
 {
 	unsigned int start;
 
-	BUILD_BUG_ON(PTLRPC_MAX_BRW_PAGES >= LI_POISON);
+	BUILD_BUG_ON(PTLRPC_MAX_BRW_PAGES + PTLRPC_BULK_OPS_LIMIT >= LI_POISON);
 
 	LASSERTF(mdidx < desc->bd_md_max_brw, "%d < max: %d\n",
 		 mdidx, desc->bd_md_max_brw);
-	LASSERT(desc->bd_iov_count <= PTLRPC_MAX_BRW_PAGES);
+	LASSERT(desc->bd_iov_count <= desc->bd_max_iov);
 
 	/* just send a lnet header */
 	if (mdidx >= desc->bd_md_count) {

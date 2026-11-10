@@ -157,6 +157,7 @@ struct ptlrpc_bulk_desc *ptlrpc_new_bulk(unsigned int nfrags,
 					 const struct ptlrpc_bulk_frag_ops *ops)
 {
 	struct ptlrpc_bulk_desc *desc;
+	unsigned int max_iov = nfrags;
 	int i;
 
 	LASSERT(ops->add_kiov_frag != NULL);
@@ -167,18 +168,27 @@ struct ptlrpc_bulk_desc *ptlrpc_new_bulk(unsigned int nfrags,
 	if (nfrags > LNET_MAX_IOV * max_brw)
 		RETURN(NULL);
 
+	/*
+	 * __ptlrpc_prep_bulk_page() splits a page into two kiovs where it
+	 * crosses an MD boundary.  A page larger than the 4KiB interop page
+	 * can straddle one, so leave a spare kiov for each MD boundary
+	 * (LU-21181).  Callers pass only their page count.
+	 */
+	if (PAGE_SIZE > PTLRPC_BULK_INTEROP_PAGE_SIZE)
+		max_iov += PTLRPC_BULK_OPS_LIMIT;
+
 	OBD_ALLOC_PTR(desc);
 	if (!desc)
 		return NULL;
 
 	OBD_ALLOC_LARGE(desc->bd_vec,
-			nfrags * sizeof(*desc->bd_vec));
+			max_iov * sizeof(*desc->bd_vec));
 	if (!desc->bd_vec)
 		goto out;
 
 	spin_lock_init(&desc->bd_lock);
 	init_waitqueue_head(&desc->bd_waitq);
-	desc->bd_max_iov = nfrags;
+	desc->bd_max_iov = max_iov;
 	desc->bd_iov_count = 0;
 	desc->bd_portal = portal;
 	desc->bd_type = type;

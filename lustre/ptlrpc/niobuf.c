@@ -353,7 +353,7 @@ int ptlrpc_register_bulk(struct ptlrpc_request *req)
 	/* NB no locking required until desc is on the network */
 	LASSERT(desc->bd_nob > 0);
 	LASSERT(desc->bd_md_max_brw <= PTLRPC_BULK_OPS_COUNT);
-	LASSERT(desc->bd_iov_count <= PTLRPC_MAX_BRW_PAGES);
+	LASSERT(desc->bd_iov_count <= desc->bd_max_iov);
 	LASSERT(desc->bd_req != NULL);
 	LASSERT(ptlrpc_is_bulk_op_passive(desc->bd_type));
 
