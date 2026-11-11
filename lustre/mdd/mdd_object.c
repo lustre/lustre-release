@@ -649,6 +649,49 @@ static bool is_project_state_change(const struct lu_attr *oattr,
 }
 
 /**
+ * mdd_attr_protected_valid() - check a change to a protected object
+ * @attr_flags: request attribute flags (ma_attr_flags), e.g. MDS_PERM_BYPASS
+ * @obj_flags: current object flags
+ * @old_mode: current object mode
+ * @new_mode: requested object mode
+ * @valid: valid bits for the requested attributes
+ *
+ * For an immutable object, this only allows a change of its flags.  For
+ * an append-only object, it also allows the setuid/setgid strip that the
+ * kernel forces on write or truncate (ATTR_FORCE with ATTR_KILL_SUID/SGID),
+ * and no other mode change.  MDS_PERM_BYPASS does not skip this check.
+ *
+ * Return: %true if the change is allowed, including any change to an
+ * object that is neither immutable nor append-only.
+ */
+static bool mdd_attr_protected_valid(unsigned long attr_flags, __u32 obj_flags,
+				     __u32 old_mode, __u32 new_mode,
+				     __u64 valid)
+{
+	if (!(obj_flags & (LUSTRE_IMMUTABLE_FL | LUSTRE_APPEND_FL)))
+		return true;
+
+	if (!(valid & ~LA_FLAGS))
+		return true;
+
+	if ((obj_flags & LUSTRE_APPEND_FL) && (attr_flags & MDS_PERM_BYPASS) &&
+	    !(valid & ~(LA_FLAGS | LA_KILL_SUID | LA_KILL_SGID | LA_MODE)) &&
+	    (valid & (LA_KILL_SUID | LA_KILL_SGID))) {
+		/* kill bits alone only remove the setid bits */
+		if (!(valid & LA_MODE))
+			return true;
+		if (valid & LA_KILL_SUID)
+			old_mode &= ~S_ISUID;
+		if (valid & LA_KILL_SGID)
+			old_mode &= ~S_ISGID;
+
+		return (new_mode & S_IALLUGO) == (old_mode & S_IALLUGO);
+	}
+
+	return false;
+}
+
+/**
  * mdd_fix_attr() - adjust file attributes
  * @env: execution environment
  * @obj: metadata object which attributes are adjusted/fixed
@@ -772,9 +815,8 @@ static int mdd_fix_attr(const struct lu_env *env, struct mdd_object *obj,
 		}
 	}
 
-	if (oattr->la_flags & (LUSTRE_IMMUTABLE_FL | LUSTRE_APPEND_FL) &&
-	    (la->la_valid & ~LA_FLAGS) &&
-	    !(flags & MDS_PERM_BYPASS))
+	if (!mdd_attr_protected_valid(flags, oattr->la_flags, oattr->la_mode,
+				      la->la_mode, la->la_valid))
 		RETURN(-EPERM);
 
 	/* Check for setting the obj time. */

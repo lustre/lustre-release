@@ -3333,6 +3333,10 @@ void ll_update_inode_flags(struct inode *inode, unsigned int ext_flags)
 	/* do not clear encryption flag */
 	ext_flags |= ll_inode_to_ext_flags(inode->i_flags) & LUSTRE_ENCRYPT_FL;
 
+	/* for testing the MDS checks of protected files */
+	if (CFS_FAIL_CHECK(OBD_FAIL_LLITE_HIDE_IMMUTABLE))
+		ext_flags &= ~(LUSTRE_IMMUTABLE_FL | LUSTRE_APPEND_FL);
+
 	inode->i_flags = ll_ext_to_inode_flags(ext_flags);
 
 	/* add here future new lli_flags */

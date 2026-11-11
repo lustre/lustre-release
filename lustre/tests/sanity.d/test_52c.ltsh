@@ -1,0 +1,104 @@
+# ---
+# keywords: [mdd, llite, chattr, setattr, runas]
+# modifies: []
+# observes: []
+# subtests:
+#   52c:
+#     summary: write strips setuid/setgid bits on an append-only file
+#     jira: LU-21185
+#     description: >
+#       A write by a user without CAP_FSETID clears the setuid and setgid
+#       bits with a forced setattr.  The MDS must still allow that on an
+#       append-only file.
+#   52d:
+#     summary: MDS refuses forced setattr on immutable/append-only files
+#     jira: LU-21185
+#     description: >
+#       The client hides the immutable and append-only flags from its
+#       VFS, so truncate(2) of a setuid file sends a setattr with
+#       ATTR_FORCE to the MDS.  The MDS must refuse it and leave the
+#       size and mode alone.  The files use a DoM-only layout, so that
+#       mdd_fix_attr() is the only MDS check of the size change.
+#     requires:
+#       mds1_version: 2.17.62
+#       client_version: 2.17.62
+#       reason: MDS checks forced setattr on protected files
+#     modifies: [fail_loc]
+# requires:
+#   fstype: [ldiskfs, zfs]
+#   reason: append-only and immutable flags
+# ...
+
+test_52c() {
+	(( RUNAS_ID != UID )) || skip_env "RUNAS_ID = UID = $UID"
+	check_runas_id $RUNAS_ID $RUNAS_GID $RUNAS
+
+	local file=$DIR/$tdir/$tfile
+	local mode
+
+	test_mkdir $DIR/$tdir
+	chmod 777 $DIR/$tdir
+	stack_trap "chattr -a $file 2>/dev/null || true"
+
+	for mode in 4777 2777 6777; do
+		touch $file || error "touch $file failed"
+		chmod $mode $file || error "chmod $mode $file failed"
+		chattr +a $file || error "chattr +a $file failed"
+
+		$RUNAS dd if=/dev/zero of=$file bs=512 count=1 conv=notrunc \
+			oflag=append || error "append to $mode file failed"
+		[[ $(stat -c %a $file) == 777 ]] ||
+			error "$mode: mode $(stat -c %a $file) after write"
+		(( $(stat -c %s $file) == 512 )) ||
+			error "$mode: size $(stat -c %s $file) after write"
+
+		chattr -a $file || error "chattr -a $file failed"
+		rm -f $file || error "rm $file failed"
+	done
+}
+
+test_52d() {
+	(( RUNAS_ID != UID )) || skip_env "RUNAS_ID = UID = $UID"
+	check_runas_id $RUNAS_ID $RUNAS_GID $RUNAS
+
+	local file
+	local flag
+
+	test_mkdir $DIR/$tdir
+	chmod 777 $DIR/$tdir
+
+	for flag in i a; do
+		file=$DIR/$tdir/$tfile.$flag
+		# DoM-only, so mdd_fix_attr() is the only check of the size
+		$LFS setstripe -E 1M -L mdt $file ||
+			error "setstripe $file failed"
+		echo "protected data" > $file || error "write $file failed"
+		chmod 6777 $file || error "chmod $file failed"
+		stack_trap "chattr -$flag $file 2>/dev/null || true"
+		chattr +$flag $file || error "chattr +$flag $file failed"
+	done
+
+	# hide the flags from the client VFS so the MDS check is reached
+	#define OBD_FAIL_LLITE_HIDE_IMMUTABLE	0x142e
+	$LCTL set_param fail_loc=0x142e
+	cancel_lru_locks mdc
+
+	for flag in i a; do
+		file=$DIR/$tdir/$tfile.$flag
+		stat $file > /dev/null || error "stat $file failed"
+		$RUNAS $TRUNCATE $file 0 &&
+			error "truncate of +$flag file worked"
+	done
+
+	$LCTL set_param fail_loc=0
+	cancel_lru_locks mdc
+
+	for flag in i a; do
+		file=$DIR/$tdir/$tfile.$flag
+		[[ $(stat -c %a $file) == 6777 ]] ||
+			error "+$flag: mode changed to $(stat -c %a $file)"
+		[[ $(cat $file) == "protected data" ]] ||
+			error "+$flag: data changed to '$(cat $file)'"
+		chattr -$flag $file || error "chattr -$flag $file failed"
+	done
+}
