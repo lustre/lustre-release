@@ -26,6 +26,13 @@
  *            mmap_lock for write behind the writer;
  *            reader: pread() into a fresh buffer, which takes an active
  *            PCC I/O and then queues for mmap_lock behind the mapper.
+ *   starve:  readers: pread() in a loop, each paused with an active PCC
+ *            I/O (OBD_FAIL_LLITE_PCC_READ_PAUSE without the once flag)
+ *            and started at different times, so that there is always an
+ *            active PCC I/O on the file;
+ *            main: store into a MAP_SHARED mapping of the file, which has
+ *            to wait for the active PCC I/Os to detach a PCC-RO file and
+ *            must not be starved by the readers.
  *
  * All threads and buffers are set up before the first pause, as creating a
  * thread or allocating memory may need mmap_lock for write as well. The
@@ -45,6 +52,7 @@
 #include <unistd.h>
 
 #define READ_SIZE	(1UL << 20)
+#define NR_STARVE	3
 
 enum {
 	STAGE_SETUP = 0,
@@ -56,6 +64,8 @@ enum {
 static int fd;
 static int stage;
 static int nready;
+static int stop;
+static int nstarted;
 
 static void wait_stage(int s)
 {
@@ -97,6 +107,38 @@ static void *reader(void *arg)
 	return NULL;
 }
 
+static void *starve_reader(void *arg)
+{
+	long idx = (long)arg;
+	char *buf;
+	ssize_t rc;
+
+	/* populated, so that the copy to user space does not fault */
+	buf = malloc(READ_SIZE);
+	if (buf == NULL) {
+		fprintf(stderr, "%s: malloc failed\n", __func__);
+		exit(1);
+	}
+	memset(buf, 0, READ_SIZE);
+
+	__atomic_add_fetch(&nready, 1, __ATOMIC_SEQ_CST);
+	/* started one by one by main */
+	while (__atomic_load_n(&nstarted, __ATOMIC_SEQ_CST) <= idx)
+		usleep(1000);
+
+	while (!__atomic_load_n(&stop, __ATOMIC_SEQ_CST)) {
+		rc = pread(fd, buf, READ_SIZE, 0);
+		if (rc < 0) {
+			fprintf(stderr, "%s: pread: %s\n", __func__,
+				strerror(errno));
+			exit(1);
+		}
+	}
+
+	free(buf);
+	return NULL;
+}
+
 static void *mapper(void *arg)
 {
 	void *p;
@@ -125,7 +167,8 @@ static void *writer(void *arg)
 
 static void usage(const char *prog)
 {
-	fprintf(stderr, "Usage: %s {mmap|mkwrite} <file> [delay_ms]\n", prog);
+	fprintf(stderr, "Usage: %s {mmap|mkwrite|starve} <file> [delay_ms]\n",
+		prog);
 	exit(1);
 }
 
@@ -148,8 +191,9 @@ static void wait_ready(int n)
 int main(int argc, char **argv)
 {
 	unsigned int delay_us = 500000;
-	pthread_t r, w, m;
+	pthread_t r, w, m, rs[NR_STARVE];
 	char *map;
+	int i;
 
 	if (argc < 3)
 		usage(argv[0]);
@@ -213,6 +257,46 @@ int main(int argc, char **argv)
 		pthread_join(w, NULL);
 		pthread_join(m, NULL);
 		pthread_join(r, NULL);
+		munmap(map, 4096);
+	} else if (strcmp(argv[1], "starve") == 0) {
+		fd = open(argv[2], O_RDWR);
+		if (fd < 0) {
+			fprintf(stderr, "open %s: %s\n", argv[2],
+				strerror(errno));
+			return 1;
+		}
+
+		map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+			   fd, 0);
+		if (map == MAP_FAILED) {
+			fprintf(stderr, "mmap %s: %s\n", argv[2],
+				strerror(errno));
+			return 1;
+		}
+		/* populate the page so that the store calls ->page_mkwrite() */
+		__atomic_load_n(map, __ATOMIC_RELAXED);
+
+		for (i = 0; i < NR_STARVE; i++)
+			start(&rs[i], starve_reader, (void *)(long)i);
+		wait_ready(NR_STARVE);
+
+		/*
+		 * Start the readers one by one, @delay_us apart, which should
+		 * be shorter than the pause, so that their active PCC I/Os
+		 * overlap.
+		 */
+		for (i = 0; i < NR_STARVE; i++) {
+			__atomic_add_fetch(&nstarted, 1, __ATOMIC_SEQ_CST);
+			usleep(delay_us);
+		}
+
+		/* has to wait for the active PCC I/Os to detach the file */
+		__atomic_store_n(map, __atomic_load_n(map, __ATOMIC_RELAXED),
+				 __ATOMIC_RELAXED);
+
+		__atomic_store_n(&stop, 1, __ATOMIC_SEQ_CST);
+		for (i = 0; i < NR_STARVE; i++)
+			pthread_join(rs[i], NULL);
 		munmap(map, 4096);
 	} else {
 		usage(argv[0]);

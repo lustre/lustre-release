@@ -220,6 +220,17 @@ struct pcc_inode {
 	 * changed only if there is no active IO.
 	 */
 	atomic_t		 pcci_active_ios;
+	/*
+	 * How many faults are waiting for the active IOs to finish to switch
+	 * the mapping. New IOs wait for them in pcc_io_init().
+	 */
+	atomic_t		 pcci_mmap_waiters;
+	/*
+	 * A store into a mapping of the PCC-RO file is waiting for the active
+	 * IOs to finish to detach the file. New IOs wait for it in
+	 * pcc_io_init().
+	 */
+	bool			 pcci_detach_pending;
 	/* Waitq - wait for PCC I/O completion. */
 	wait_queue_head_t	 pcci_waitq;
 	/* Lustre mapping folio order range while PCC mmap uses it */

@@ -1481,6 +1481,8 @@ static void pcc_inode_init(struct pcc_inode *pcci, struct ll_inode_info *lli)
 	pcci->pcci_type = LU_PCC_NONE;
 	pcci->pcci_layout_gen = CL_LAYOUT_GEN_NONE;
 	atomic_set(&pcci->pcci_active_ios, 0);
+	atomic_set(&pcci->pcci_mmap_waiters, 0);
+	pcci->pcci_detach_pending = false;
 	init_waitqueue_head(&pcci->pcci_waitq);
 }
 
@@ -2442,6 +2444,7 @@ static inline void pcc_inode_detach(struct inode *inode)
 	struct pcc_inode *pcci = ll_i2pcci(inode);
 
 	pcci->pcci_type = LU_PCC_NONE;
+	pcci->pcci_detach_pending = false;
 	pcc_layout_gen_set(pcci, CL_LAYOUT_GEN_NONE);
 	pcc_inode_mapping_reset(inode);
 	ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_PCC_DETACH, 1);
@@ -2546,14 +2549,32 @@ static void pcc_io_init(struct inode *inode, enum pcc_io_type iot,
 	struct pcc_inode *pcci;
 
 	pcc_inode_lock(inode);
+again:
 	pcci = ll_i2pcci(inode);
 	if (pcci && pcc_inode_has_layout(pcci)) {
 		LASSERT(atomic_read(&pcci->pcci_refcount) > 0);
-		if (pcci->pcci_type == LU_PCC_READONLY &&
-		    (iot == PIT_WRITE || iot == PIT_SETATTR)) {
+		if ((pcci->pcci_type == LU_PCC_READONLY &&
+		     (iot == PIT_WRITE || iot == PIT_SETATTR)) ||
+		    (pcci->pcci_detach_pending &&
+		     atomic_read(&pcci->pcci_active_ios) == 0)) {
 			/* Detach from PCC. Fall back to normal I/O path */
 			*cached = false;
 			pcc_inode_detach_put(inode);
+		} else if (pcci->pcci_detach_pending ||
+			   atomic_read(&pcci->pcci_mmap_waiters) > 0) {
+			/*
+			 * A fault is waiting for the active I/Os to finish,
+			 * see pcc_mmap_ios_backoff(). Do not start a new one,
+			 * otherwise the fault may be starved.
+			 */
+			pcc_inode_get(pcci);
+			pcc_inode_unlock(inode);
+			wait_event_idle(pcci->pcci_waitq,
+				atomic_read(&pcci->pcci_active_ios) == 0 &&
+				atomic_read(&pcci->pcci_mmap_waiters) == 0);
+			pcc_inode_lock(inode);
+			pcc_inode_put(pcci);
+			goto again;
 		} else {
 			atomic_inc(&pcci->pcci_active_ios);
 			*cached = true;
@@ -3213,17 +3234,114 @@ static inline void pcc_vma_file_reset(struct inode *inode,
 	}
 }
 
-static void pcc_mmap_vma_reset(struct inode *inode, struct vm_area_struct *vma)
-{
-	pcc_inode_lock(inode);
-	pcc_vma_file_reset(inode, vma);
-	pcc_inode_unlock(inode);
-}
-
 static int pcc_mmap_mapping_set(struct inode *inode, struct inode *pcc_inode);
 
-static void pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
-			     struct vm_area_struct *vma, bool *cached)
+/*
+ * Called in the fault path with mmap_lock held for read and pcc_inode_lock()
+ * held, before detaching the file from PCC or switching the mapping, which
+ * waits for all active I/Os on the PCC copy to finish. That wait may
+ * deadlock:
+ *
+ * P1: PCC read holds an active I/O, faults on its user buffer and
+ *     waits for mmap_lock (read) queued behind P3.
+ * P2: this fault holds mmap_lock (read) and waits for the active I/Os.
+ * P3: mmap()/munmap() waits for mmap_lock (write) held by P2.
+ *
+ * Return 0 with pcc_inode_lock() still held if there is no active I/O.
+ * Otherwise drop pcc_inode_lock() and back off without waiting under
+ * mmap_lock:
+ * - If the fault may be retried, drop mmap_lock as well, wait for the
+ *   active I/Os to finish and return VM_FAULT_RETRY.
+ * - If the fault may be retried but not wait (FAULT_FLAG_RETRY_NOWAIT),
+ *   return VM_FAULT_RETRY with mmap_lock held, as filemap_fault() does.
+ * - Otherwise (e.g. ->page_mkwrite() is called without
+ *   FAULT_FLAG_ALLOW_RETRY), return VM_FAULT_NOPAGE with mmap_lock held,
+ *   so the access faults again. A user space or copy_to_user() fault
+ *   releases mmap_lock before that, but GUP retries with it held, so it
+ *   spins until the active I/Os finish.
+ */
+static int pcc_mmap_ios_backoff(struct inode *inode, struct pcc_inode *pcci,
+				struct vm_fault *vmf, enum pcc_io_type iot)
+{
+	struct pcc_vma *pccv = (struct pcc_vma *)vmf->vma->vm_private_data;
+	struct file *file;
+
+	if (atomic_read(&pcci->pcci_active_ios) == 0)
+		return 0;
+
+	CDEBUG(D_CACHE, DFID" back off fault flags %#x for active IOs: %d\n",
+	       PFID(ll_inode2fid(inode)), (unsigned int)vmf->flags,
+	       atomic_read(&pcci->pcci_active_ios));
+
+	if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
+	    (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)) {
+		pcc_inode_unlock(inode);
+		return VM_FAULT_RETRY;
+	}
+
+	if (!(vmf->flags & FAULT_FLAG_ALLOW_RETRY)) {
+		/*
+		 * For a store into a mapping of the PCC-RO file, make new I/Os
+		 * wait in pcc_io_init(), so that the active I/Os drain and the
+		 * file is detached there or when the access faults again.
+		 */
+		if (pcci->pcci_type == LU_PCC_READONLY &&
+		    iot == PIT_PAGE_MKWRITE)
+			pcci->pcci_detach_pending = true;
+		pcc_inode_unlock(inode);
+		cond_resched();
+		return VM_FAULT_NOPAGE;
+	}
+
+	pcc_inode_get(pcci);
+	/* Make new I/Os wait in pcc_io_init() so that this is not starved. */
+	atomic_inc(&pcci->pcci_mmap_waiters);
+	pcc_inode_unlock(inode);
+	/*
+	 * Pin the Lustre file, and so the inode, as the vma may go away once
+	 * mmap_lock is dropped, in the same way as filemap_fault() does.
+	 */
+	file = get_file(pccv->pccv_file);
+	mmap_read_unlock(vmf->vma->vm_mm);
+
+	pcc_inode_lock(inode);
+	while (atomic_read(&pcci->pcci_active_ios) > 0) {
+		pcc_inode_unlock(inode);
+		wait_event_idle(pcci->pcci_waitq,
+				atomic_read(&pcci->pcci_active_ios) == 0);
+		pcc_inode_lock(inode);
+	}
+
+	/*
+	 * Detach or switch the mapping now while new I/Os wait, so that the
+	 * retried fault does not back off again.
+	 */
+	if (ll_i2pcci(inode) == pcci && pcc_inode_has_layout(pcci)) {
+		struct inode *pcc_inode = pcci->pcci_path.dentry->d_inode;
+
+		if (pcci->pcci_detach_pending ||
+		    (pcc_inode->i_mapping == &pcc_inode->i_data &&
+		     (atomic_read(&ll_i2info(inode)->lli_pcc_mapneg) > 0 ||
+		      pcc_mmap_mapping_set(inode, pcc_inode) != 0)))
+			pcc_inode_detach_put(inode);
+	}
+
+	if (atomic_dec_and_test(&pcci->pcci_mmap_waiters))
+		wake_up_all(&pcci->pcci_waitq);
+	pcc_inode_put(pcci);
+	pcc_inode_unlock(inode);
+	fput(file);
+
+	return VM_FAULT_RETRY;
+}
+
+/*
+ * Return 0, or VM_FAULT_RETRY / VM_FAULT_NOPAGE from pcc_mmap_ios_backoff()
+ * which the caller should return from the fault handler.
+ */
+static int pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
+			    struct vm_area_struct *vma, struct vm_fault *vmf,
+			    bool *cached)
 {
 	struct pcc_vma *pccv = (struct pcc_vma *)vma->vm_private_data;
 	struct ll_inode_info *lli = ll_i2info(inode);
@@ -3239,6 +3357,21 @@ static void pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 		struct inode *pcc_inode = pcci->pcci_path.dentry->d_inode;
 
 		LASSERT(atomic_read(&pcci->pcci_refcount) > 0);
+
+		/*
+		 * Detaching from PCC or switching the mapping below waits for
+		 * all active I/Os on the PCC copy to finish.
+		 */
+		if ((pcci->pcci_type == LU_PCC_READONLY &&
+		     iot == PIT_PAGE_MKWRITE) ||
+		    pcc_inode->i_mapping == &pcc_inode->i_data) {
+			int rc = pcc_mmap_ios_backoff(inode, pcci, vmf, iot);
+
+			if (rc) {
+				*cached = true;
+				return rc;
+			}
+		}
 
 		if (pcci->pcci_type == LU_PCC_READONLY &&
 		    iot == PIT_PAGE_MKWRITE) {
@@ -3276,6 +3409,8 @@ static void pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 		pcc_file_fallback_set(lli, pccf);
 
 	pcc_inode_unlock(inode);
+
+	return 0;
 }
 
 static int pcc_mmap_pages_convert(struct inode *inode,
@@ -3567,6 +3702,31 @@ void pcc_vm_close(struct vm_area_struct *vma)
 	EXIT;
 }
 
+/*
+ * Detach the file from PCC after the fault failed on the PCC copy, so that
+ * the access is retried on the normal Lustre I/O path.
+ *
+ * pcc_ioctl_detach() waits for all active I/Os on the PCC copy to finish,
+ * which may deadlock with mmap_lock held, see pcc_mmap_ios_backoff(). Drop
+ * mmap_lock before detaching, and pin the Lustre file as the vma may go away
+ * meanwhile. The vma is reset in pcc_mmap_io_init() when the access faults
+ * again.
+ */
+static int pcc_mmap_detach_retry(struct inode *inode,
+				 struct vm_area_struct *vma)
+{
+	struct pcc_vma *pccv = (struct pcc_vma *)vma->vm_private_data;
+	__u32 flags = PCC_DETACH_FL_UNCACHE;
+	struct file *file;
+
+	file = get_file(pccv->pccv_file);
+	mmap_read_unlock(vma->vm_mm);
+	(void) pcc_ioctl_detach(inode, &flags);
+	fput(file);
+
+	return VM_FAULT_RETRY | VM_FAULT_NOPAGE;
+}
+
 int pcc_page_mkwrite(struct vm_area_struct *vma, struct vm_fault *vmf,
 		     bool *cached)
 {
@@ -3583,21 +3743,20 @@ int pcc_page_mkwrite(struct vm_area_struct *vma, struct vm_fault *vmf,
 
 	inode = file_inode(pccv->pccv_file);
 	if (!pccv->pccv_vm_ops->page_mkwrite) {
-		__u32 flags = PCC_DETACH_FL_UNCACHE;
-
 		CDEBUG(D_MMAP,
 		       "%s: PCC backend fs not support ->page_mkwrite()\n",
 		       ll_i2sbi(inode)->ll_fsname);
-		(void) pcc_ioctl_detach(inode, &flags);
-		pcc_mmap_vma_reset(inode, vma);
-		mmap_read_unlock(mm);
 		*cached = true;
-		RETURN(VM_FAULT_RETRY | VM_FAULT_NOPAGE);
+		RETURN(pcc_mmap_detach_retry(inode, vma));
 	}
 	/* Pause to allow for a race with concurrent detach */
 	CFS_FAIL_TIMEOUT(OBD_FAIL_LLITE_PCC_MKWRITE_PAUSE, cfs_fail_val);
 
-	pcc_mmap_io_init(inode, PIT_PAGE_MKWRITE, vma, cached);
+	rc = pcc_mmap_io_init(inode, PIT_PAGE_MKWRITE, vma, vmf, cached);
+	/* backed off for active I/Os, the access will fault again */
+	if (rc)
+		RETURN(rc);
+
 	if (!*cached) {
 		/* This happens when the file is detached from PCC after got
 		 * the fault page via ->fault() on the inode of the PCC copy.
@@ -3640,14 +3799,8 @@ out:
 	 * -EIO, -ENOSPC or -EDQUOT. Thus we can retry this IO from the normal
 	 * Lustre I/O path.
 	 */
-	if (rc & VM_FAULT_SIGBUS) {
-		__u32 flags = PCC_DETACH_FL_UNCACHE;
-
-		(void) pcc_ioctl_detach(inode, &flags);
-		pcc_mmap_vma_reset(inode, vma);
-		mmap_read_unlock(mm);
-		RETURN(VM_FAULT_RETRY | VM_FAULT_NOPAGE);
-	}
+	if (rc & VM_FAULT_SIGBUS)
+		RETURN(pcc_mmap_detach_retry(inode, vma));
 	RETURN(rc);
 }
 
@@ -3670,7 +3823,11 @@ int pcc_fault(struct vm_area_struct *vma, struct vm_fault *vmf,
 		RETURN(0);
 	}
 
-	pcc_mmap_io_init(inode, PIT_FAULT, vma, cached);
+	rc = pcc_mmap_io_init(inode, PIT_FAULT, vma, vmf, cached);
+	/* backed off for active I/Os, the fault will be retried */
+	if (rc)
+		RETURN(rc);
+
 	if (!*cached)
 		RETURN(0);
 
@@ -3683,12 +3840,24 @@ out:
 	pcc_io_fini(inode, PIT_FAULT, rc, cached);
 
 	if ((rc & VM_FAULT_SIGBUS) && !(rc & VM_FAULT_OOM)) {
-		__u32 flags = PCC_DETACH_FL_UNCACHE;
-
 		CDEBUG(D_CACHE, "PCC fault failed: fid = "DFID" rc = %d\n",
 		       PFID(ll_inode2fid(inode)), rc);
-		(void) pcc_ioctl_detach(inode, &flags);
-		pcc_mmap_vma_reset(inode, vma);
+		/*
+		 * Detaching needs to drop mmap_lock, see
+		 * pcc_mmap_detach_retry(), and the vma is still set up for the
+		 * PCC copy, so do not fall back to the normal Lustre I/O path
+		 * in this fault, but retry it after the detach. If mmap_lock
+		 * cannot be dropped, return VM_FAULT_RETRY with it held so that
+		 * the caller retries the fault later, as filemap_fault() does.
+		 * If the fault may not be retried at all, fail it and leave the
+		 * file attached, a later fault will detach it.
+		 */
+		*cached = true;
+		if (vmf->flags & FAULT_FLAG_ALLOW_RETRY) {
+			if (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)
+				RETURN(VM_FAULT_RETRY);
+			RETURN(pcc_mmap_detach_retry(inode, vma));
+		}
 	}
 
 	RETURN(rc);
