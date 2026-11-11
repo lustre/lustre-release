@@ -644,6 +644,10 @@ struct lov_io {
 	 * RAID0|PARITY stores the unique stripe.
 	 */
 	int *lis_trunc_stripe_index;
+	/* CIT_EC_RD: reference on the import of an OST that recovery needs,
+	 * waited for and put by lov_io_iter_fini() before the IO is restarted
+	 */
+	struct obd_import	*lis_ec_wait_imp;
 
 	/* starting position within a file, for the current io loop iteration
 	 * (stripe), used by ci_io_loop().

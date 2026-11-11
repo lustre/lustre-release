@@ -11071,6 +11071,63 @@ test_56a() {
 }
 run_test 56a "test EC recovery of an encrypted file"
 
+test_56b() {
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs for 2+1"
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+
+	# remount with a dummy key, which encrypts every new directory
+	stack_trap "umount_client $MOUNT; mount_client $MOUNT $MOUNT_OPTS"
+	umount_client $MOUNT || error "umount $MOUNT failed"
+	mount_client $MOUNT $MOUNT_OPTS,test_dummy_encryption ||
+		error "mount with test_dummy_encryption failed"
+	enable_ec
+
+	local tf=$DIR/$tdir/$tfile
+	local out=$TMP/$tfile.md5
+
+	mkdir $DIR/$tdir || error "mkdir $tdir failed"
+	stack_trap "rm -rf $DIR/$tdir $out"
+	$LFS setstripe -E eof -S 1M -c 2 --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 failed"
+	lsattr $tf | grep -q "^[^ ]*E" || error "$tf is not encrypted"
+	dd if=/dev/urandom of=$tf bs=1M count=2 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	cancel_lru_locks osc
+
+	local sum=$(md5sum < $tf | awk '{print $1}')
+
+	ec_data_stripe_osts $tf 0 1
+	local ost=$((EC_STRIPE_OSTS[1] + 1))
+
+	ec_deactivate_ost ${EC_STRIPE_OSTS[0]}
+
+	# cache stripe 1, which the recovery of stripe 0 reads again as
+	# stored on the OST, then stop its OST for a while
+	cancel_lru_locks osc
+	dd if=$tf of=/dev/null bs=1M skip=1 || error "read stripe 1 failed"
+	stop ost$ost || error "stop ost$ost failed"
+	stack_trap "facet_up ost$ost || \
+		start ost$ost $(ostdevname $ost) $OST_MOUNT_OPTS"
+	wait_osc_import_state client ost$ost DISCONN ||
+		error "ost$ost import not disconnected"
+
+	# the read returns the data once ost$ost is back
+	timeout 300 md5sum < $tf > $out &
+	local pid=$!
+	stack_trap "kill $pid 2> /dev/null || true"
+
+	sleep 5
+	start ost$ost $(ostdevname $ost) $OST_MOUNT_OPTS ||
+		error "start ost$ost failed"
+	wait $pid || error "read failed while ost$ost was restarted"
+
+	local got=$(awk '{print $1}' $out)
+
+	[[ "$got" == "$sum" ]] || error "read $got != $sum"
+}
+run_test 56b "EC recovery of an encrypted file waits for a cached stripe"
+
 test_58a() {
 	(( OSTCOUNT >= 4 )) || skip "needs >= 4 OSTs for 2+2"
 	enable_ec
