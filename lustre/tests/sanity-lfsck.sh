@@ -1604,12 +1604,12 @@ test_12a() {
 	echo "All the LFSCK targets should be in 'stopped' status."
 	wait_all_targets_blocked layout stopped 11
 
+	# the MDTs do not wait for the OSTs to handle the stop
 	for k in $(seq $OSTCOUNT); do
-		local STATUS=$(do_facet ost${k} $LCTL get_param -n \
-				obdfilter.$(facet_svc ost${k}).lfsck_layout |
-				awk '/^status/ { print $2 }')
-		[ "$STATUS" == "stopped" ] ||
-			error "(12) OST${k} Expect 'stopped', but got '$STATUS'"
+		wait_update_facet ost${k} "$LCTL get_param -n \
+			obdfilter.$(facet_svc ost${k}).lfsck_layout |
+			awk '/^status/ { print \\\$2 }'" "stopped" 60 ||
+			error "(12) OST${k} is not 'stopped'"
 	done
 
 	echo "Re-start layout LFSCK on all targets by single command (-s 0)."

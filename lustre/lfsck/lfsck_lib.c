@@ -2089,7 +2089,12 @@ int lfsck_async_interpret_common(const struct lu_env *env,
 				 */
 				ns->ln_flags |= LF_INCOMPLETE;
 			}
-			break;
+
+			/* An interrupted start may have reached the target,
+			 * keep it linked so that it is told when we exit.
+			 */
+			if (rc != -EINTR)
+				break;
 		}
 
 		spin_lock(&ltds->ltd_lock);
