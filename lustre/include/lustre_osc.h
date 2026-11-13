@@ -212,6 +212,12 @@ enum osc_dap_flags {
 	 * check ast data is present, requested to cancel cb
 	 */
 	OSC_DAP_FL_AST	     = BIT(2),
+	/**
+	 * do not check the security context of the import. Only check that
+	 * page is covered by a lock, ignoring whether the import security
+	 * context can be validated.
+	 */
+	OSC_DAP_FL_SKIP_CTX_CHECK = BIT(3),
 };
 
 /*

@@ -1152,6 +1152,7 @@ enum ldlm_match_flags {
 	LDLM_MATCH_AST_ANY = BIT(2),
 	LDLM_MATCH_GROUP   = BIT(4),
 	LDLM_MATCH_SKIP_UNUSED = BIT(5),
+	LDLM_MATCH_SKIP_CTX_CHECK = BIT(6),
 };
 
 #define extent_last(tree) rb_entry_safe(rb_last(&tree->lit_root.rb_root),\

@@ -1628,13 +1628,17 @@ EXPORT_SYMBOL(ldlm_lock_allow_match);
  * If @match_flags contains LDLM_MATCH_GROUP, then we'd match group lock
  * If @match_flags contains LDLM_MATCH_SKIP_UNUSED, then we don't match any
  *    unused locks
+ * If @match_flags contains LDLM_MATCH_SKIP_CTX_CHECK, then we don't check the
+ *    security context, thus the caller will be able to differentiate the case
+ *    of a missing covering lock vs a failing security context
  *
  * \retval 1 if it finds an already-existing lock that is compatible; in this
  * case, lockh is filled in with a addref()ed lock
  *
  * We also check security context, and if that fails we simply return 0 (to
  * keep caller code unchanged), the context failure will be discovered by
- * caller sometime later.
+ * caller sometime later. Upon 0 return caller can use LDLM_MATCH_SKIP_CTX_CHECK
+ * to confirm a covering lock is present before blindly asserting.
  */
 enum ldlm_mode ldlm_lock_match_with_skip(struct ldlm_namespace *ns,
 					 __u64 flags, __u64 skip_flags,
@@ -1726,7 +1730,8 @@ repeat:
 		}
 
 		/* check user's security context */
-		if (lock->l_conn_export &&
+		if (!(match_flags & LDLM_MATCH_SKIP_CTX_CHECK) &&
+		    lock->l_conn_export &&
 		    sptlrpc_import_check_ctx(
 				class_exp2cliimp(lock->l_conn_export)))
 			GOTO(out_fail_match, matched = 0);

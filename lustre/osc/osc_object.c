@@ -403,13 +403,33 @@ static void osc_req_attr_set(const struct lu_env *env, struct cl_object *obj,
 	 * it and shouldn't note it in the RPC
 	 */
 	if (flags & OBD_MD_FLHANDLE && !opg->ops_srvlock) {
+		enum osc_dap_flags dap_flags = OSC_DAP_FL_TEST_LOCK |
+					       OSC_DAP_FL_CANCELING;
 		struct ldlm_lock *lock;
 
 		lock = osc_dlmlock_at_pgoff(env, cl2osc(obj), osc_index(opg),
-				OSC_DAP_FL_TEST_LOCK | OSC_DAP_FL_CANCELING);
+					    dap_flags);
 		if (lock == NULL) {
 			struct ldlm_resource *res;
 			struct ldlm_res_id *resname;
+
+			/* ldlm_lock_match() also reports no covering lock when
+			 * the security context of the import cannot be
+			 * validated, like when a target is failing over. So
+			 * double-check by skipping security context check.
+			 */
+			lock = osc_dlmlock_at_pgoff(env, cl2osc(obj),
+						    osc_index(opg),
+						    dap_flags |
+						    OSC_DAP_FL_SKIP_CTX_CHECK);
+			if (lock) {
+				CL_PAGE_DEBUG(D_ERROR, env, attr->cra_page,
+					      "covered page, but no valid security context!\n");
+				oa->o_handle = lock->l_remote_handle;
+				oa->o_valid |= OBD_MD_FLHANDLE;
+				ldlm_lock_put(lock);
+				return;
+			}
 
 			CL_PAGE_DEBUG(D_ERROR, env, attr->cra_page,
 				      "uncovered page!\n");

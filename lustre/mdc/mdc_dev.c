@@ -149,6 +149,9 @@ static struct ldlm_lock *mdc_dlmlock_at_pgoff(const struct lu_env *env,
 	if (dap_flags & OSC_DAP_FL_CANCELING)
 		match_flags |= LDLM_MATCH_UNREF;
 
+	if (dap_flags & OSC_DAP_FL_SKIP_CTX_CHECK)
+		match_flags |= LDLM_MATCH_SKIP_CTX_CHECK;
+
 again:
 	/* Next, search for already existing extent locks that will cover us */
 	/* If we're trying to read, we also search for an existing PW lock.  The
@@ -1034,6 +1037,22 @@ static int mdc_get_lock_handle(const struct lu_env *env, struct osc_object *osc,
 		struct ldlm_resource *res;
 		struct ldlm_res_id *resname;
 
+		/* ldlm_lock_match() also reports no covering lock when the
+		 * security context of the import cannot be validated, like when
+		 * a target is failing over. So double-check by skipping
+		 * security context check and return with a distinct error if
+		 * the page is covered finally.
+		 */
+		lock = mdc_dlmlock_at_pgoff(env, osc, index,
+					    OSC_DAP_FL_TEST_LOCK |
+					    OSC_DAP_FL_CANCELING |
+					    OSC_DAP_FL_SKIP_CTX_CHECK);
+		if (lock) {
+			*lh = lock->l_remote_handle;
+			ldlm_lock_put(lock);
+			return -ESTALE;
+		}
+
 		resname = &osc_env_info(env)->oti_resname;
 		fid_build_reg_res_name(lu_object_fid(osc2lu(osc)), resname);
 		res = ldlm_resource_get(osc_export(osc)->
@@ -1465,7 +1484,13 @@ static void mdc_req_attr_set(const struct lu_env *env, struct cl_object *obj,
 			rc = mdc_get_lock_handle(env, cl2osc(obj),
 						 osc_index(opg),
 						 &attr->cra_oa->o_handle);
-			if (rc) {
+			if (rc == -ESTALE) {
+				/* covered page, but the context of the import
+				 * cannot be validated.
+				 */
+				CL_PAGE_DEBUG(D_ERROR, env, attr->cra_page,
+					      "covered page, but no valid security context!\n");
+			} else if (rc) {
 				CL_PAGE_DEBUG(D_ERROR, env, attr->cra_page,
 					      "uncovered page!\n");
 				LBUG();
