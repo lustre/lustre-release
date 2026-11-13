@@ -403,7 +403,9 @@ static int lov_attr_get_dom(const struct lu_env *env, struct lov_object *lov,
 	if (attr->cat_size > lle->lle_extent->e_end)
 		attr->cat_size = lle->lle_extent->e_end;
 
-	attr->cat_kms = attr->cat_size;
+	attr->cat_kms_valid = loi->loi_kms_valid;
+	attr->cat_kms = loi->loi_kms_valid ?
+		min_t(u64, loi->loi_kms, lle->lle_extent->e_end) : 0;
 
 	dom->lo_dom_r0.lo_attr_valid = 1;
 	*lov_attr = attr;
@@ -1130,6 +1132,7 @@ static int lov_attr_get_composite(const struct lu_env *env,
 	attr->cat_blocks = 0;
 	attr->cat_kms = 0;
 	attr->cat_kms_partial = 0;
+	attr->cat_kms_valid = 0;
 
 	lov_foreach_layout_entry(lov, entry) {
 		struct cl_attr *lov_attr = NULL;
@@ -1395,6 +1398,7 @@ static int lov_layout_change(const struct lu_env *unused,
 	const struct lov_layout_operations *old_ops;
 	const struct lov_layout_operations *new_ops;
 	struct lov_device *lov_dev = lov_object_dev(lov);
+	struct cl_attr attr = { .cat_kms_old = LLONG_MAX };
 	struct lu_env *env;
 	__u16 refcheck;
 	int rc;
@@ -1416,9 +1420,12 @@ static int lov_layout_change(const struct lu_env *unused,
 	old_ops = &lov_dispatch[lov->lo_type];
 	new_ops = &lov_dispatch[llt];
 
+	set_bit(LO_LAYOUT_CHANGING, &lov->lo_obj_flags);
+
 	rc = cl_object_prune(env, &lov->lo_cl);
 	if (rc != 0)
 		GOTO(out, rc);
+	set_bit(LO_LAYOUT_PRUNED, &lov->lo_obj_flags);
 
 	rc = old_ops->llo_delete(env, lov, &lov->u);
 	if (rc != 0)
@@ -1446,10 +1453,25 @@ static int lov_layout_change(const struct lu_env *unused,
 		new_ops->llo_fini(env, lov, state);
 		/* this file becomes an EMPTY file. */
 		lov->lo_type = LLT_EMPTY;
-		GOTO(out, rc);
 	}
 
+	/* A new or empty layout is instantiated, no old stripe is left. */
+	clear_bit(LO_LAYOUT_CHANGING, &lov->lo_obj_flags);
+	clear_bit(LO_LAYOUT_PRUNED, &lov->lo_obj_flags);
+
 out:
+	cl_object_attr_lock(&lov->lo_cl);
+	/* If pruned but not deleted, keep the flags: detached stripes may
+	 * keep stale KMS.  If the prune failed, the old layout is kept, so
+	 * merge the skipped KMS updates.
+	 */
+	if (test_bit(LO_LAYOUT_CHANGING, &lov->lo_obj_flags) &&
+	    !test_bit(LO_LAYOUT_PRUNED, &lov->lo_obj_flags)) {
+		clear_bit(LO_LAYOUT_CHANGING, &lov->lo_obj_flags);
+		cl_object_attr_update(env, cl_object_top(&lov->lo_cl), &attr,
+				      CAT_KMS);
+	}
+	cl_object_attr_unlock(&lov->lo_cl);
 	cl_env_put(env, &refcheck);
 	RETURN(rc);
 }

@@ -88,16 +88,69 @@ static int lovsub_object_print(const struct lu_env *env, void *cookie,
 	return (*p)(env, cookie, "[%d]", los->lso_index);
 }
 
+/**
+ * lovsub_kms_to_file() - Converts stripe KMS to file coordinates.
+ * @los: stripe object
+ * @kms: stripe KMS
+ *
+ * Return: The stripe's KMS contribution in file coordinates.
+ */
+static loff_t lovsub_kms_to_file(const struct lovsub_object *los, loff_t kms)
+{
+	struct lov_object *lov = los->lso_super;
+	int index = lov_comp_entry(los->lso_index);
+	struct lov_layout_entry *entry = lov_entry(lov, index);
+
+	if (lsme_is_dom(entry->lle_lsme))
+		return min_t(loff_t, kms, entry->lle_extent->e_end);
+
+	return lov_stripe_size(lov->lo_lsm, index, kms,
+			       lov_comp_stripe(los->lso_index));
+}
+
+/**
+ * lovsub_attr_update() - Invalidates cached attributes and propagates KMS.
+ * @env: execution environment
+ * @obj: stripe object
+ * @attr: updated stripe attributes
+ * @valid: attributes being updated
+ *
+ * Return: %0 on success or a negative error code.
+ */
 static int lovsub_attr_update(const struct lu_env *env, struct cl_object *obj,
 			      const struct cl_attr *attr,
 			      enum cl_attr_valid valid)
 {
 	struct lovsub_object *los = cl2lovsub(obj);
-	struct lov_object *lov = cl2lovsub(obj)->lso_super;
+	struct lov_object *lov = los->lso_super;
+	struct lov_stripe_md_entry *lsme;
+	struct lov_layout_entry *entry;
+	struct cl_attr kms_attr;
+	int index = lov_comp_entry(los->lso_index);
 
 	ENTRY;
-	lov_r0(lov, lov_comp_entry(los->lso_index))->lo_attr_valid = 0;
-	RETURN(0);
+	lov_r0(lov, index)->lo_attr_valid = 0;
+	if (!(valid & CAT_KMS))
+		RETURN(0);
+	if (test_bit(LO_LAYOUT_PRUNED, &lov->lo_obj_flags))
+		RETURN(0);
+
+	entry = lov_entry(lov, index);
+	lsme = entry->lle_lsme;
+	if (!entry->lle_valid || lsme_is_parity(lsme))
+		RETURN(0);
+
+	kms_attr = *attr;
+	kms_attr.cat_kms_old = los->lso_kms;
+	kms_attr.cat_kms = lovsub_kms_to_file(los, attr->cat_kms);
+	los->lso_kms = kms_attr.cat_kms;
+
+	/* Keep lso_kms current, a failed prune merges the old layout. */
+	if (test_bit(LO_LAYOUT_CHANGING, &lov->lo_obj_flags))
+		RETURN(0);
+
+	RETURN(cl_object_attr_update(env, cl_object_top(&lov->lo_cl),
+				     &kms_attr, CAT_KMS));
 }
 
 static int lovsub_object_glimpse(const struct lu_env *env,

@@ -510,6 +510,7 @@ test_16d() {
 	dd if=/dev/zero of=$file1 bs=$stripe_size count=$OSTCOUNT oflag=sync
 	dd if=/dev/zero of=$file2 bs=$stripe_size count=$OSTCOUNT oflag=sync
 	rm -f $file1
+	wait_delete_completed $((TIMEOUT * 7))
 
 	$LFS setstripe -c -1 $file1 # b=10919
 	$LCTL set_param ldlm.namespaces.*.lru_size=clear
@@ -519,6 +520,7 @@ test_16d() {
 	dd if=$file2 of=$tmpfile iflag=direct bs=1M
 	diff $file1 $tmpfile || error "file different(1)"
 	rm -f $file1
+	wait_delete_completed $((TIMEOUT * 7))
 
 	# buffer write on one client, but direct read from another
 	dd if=$tmpfile of=$file1 bs=1M count=100
@@ -526,6 +528,8 @@ test_16d() {
 	diff $file3 $tmpfile || error "file different(2)"
 
 	rm -f $file3 $file2 $file1
+	wait_delete_completed $((TIMEOUT * 7))
+
 	# direct write on one client
 	dd if=$tmpfile of=$file1 bs=1M count=100 oflag=direct
 	# buffer read from another client
@@ -666,11 +670,55 @@ test_16h() {
 }
 run_test 16h "mmap read after truncate file"
 
+# Write a 3MB file on mount 1, read it on mount 2, truncate it on mount 1
+# and check that mount 2 stops the next read at the new end of file.
+# $1 path on mount 1, $2 the same path on mount 2, $3 the size to truncate to,
+# $4 resync the mirrors of $1 after writing it
+truncate_read_eof() {
+	local tf=$1
+	local tf2=$2
+	local newsize=$3
+	local resync=${4:-false}
+	local off
+
+	dd if=/dev/zero of=$tf bs=1M count=3 || error "dd write failed"
+
+	# a write leaves every other mirror stale, and a stale mirror is
+	# left out of the merged size, so bring them all up to date
+	$resync && { $LFS mirror resync $tf || error "resync failed"; }
+
+	# mount 2 reads the whole file, so every object reports its size
+	# and i_size becomes 3M
+	cat $tf2 > /dev/null || error "read on mount 2 failed"
+
+	# the truncate cancels every lock mount 2 holds on the file, which
+	# discards its cached pages and lowers KMS, but leaves the size the
+	# objects last reported alone
+	$TRUNCATE $tf $newsize || error "truncate file"
+
+	# Read the last 100 bytes of the file, which enqueues a lock on the
+	# one object holding them, then read again from the new end of
+	# file. The second read is served from the page the first one
+	# cached and is bounded by i_size alone, so it must return nothing
+	# and leave the file offset where it was. Do not stat the file on
+	# mount 2 in between: a glimpse refreshes every object and hides
+	# the stale size.
+	off=$($MULTIOP $tf2 oz$((newsize - 100))r100z${newsize}r4096Z0pc) ||
+		error "read on mount 2 failed"
+
+	(( off == newsize )) ||
+		error "$tf: read $((off - newsize)) bytes past EOF $newsize"
+}
+
 test_16i() {
 	local tf=$DIR/$tdir/$tfile
 	local tf2=$DIR2/$tdir/$tfile
 
 	test_mkdir $DIR/$tdir
+
+	# one stripe: the object whose size the file size comes from is
+	# the one the reader holds a lock on
+	$LFS setstripe -c 1 $tf || error "setstripe failed"
 
 	# create file and populate data
 	cp /etc/passwd $tf || error "cp failed"
@@ -708,6 +756,38 @@ test_16i() {
 		error "content mismatch after truncate"
 	fi
 	echo $c2
+
+	# The file size is the maximum over the objects, but cancelling a
+	# lock only lowers that object's KMS. An object which is not
+	# enqueued again keeps the lvb_size it was last told, so the merged
+	# size still describes the file as it was before the truncate and
+	# is not an upper bound for i_size. Truncate into the middle of the
+	# layout, so an object below and an object above the new end of
+	# file are both left stale.
+	local ssize=$((1024 * 1024))
+	local newsize=$((ssize + ssize / 2 + 100))
+
+	if (( $OSTCOUNT >= 2 )); then
+		# 3 stripe-sized chunks over 2 stripes: stripe 0 holds the
+		# file ranges [0, 1M) and [2M, 3M), stripe 1 holds [1M, 2M)
+		$LFS setstripe -c 2 -S $ssize $tf.striped ||
+			error "setstripe failed"
+		truncate_read_eof $tf.striped $tf2.striped $newsize
+	fi
+
+	# three components, one object each: [0, 1M), [1M, 2M), [2M, EOF)
+	$LFS setstripe -E $ssize -c 1 -E $((2 * ssize)) -c 1 -E -1 -c 1 \
+		$tf.pfl || error "setstripe failed"
+	truncate_read_eof $tf.pfl $tf2.pfl $newsize
+
+	# the same layout mirrored: a read enqueues a lock on one mirror
+	# only, so the objects of the other one are never told about the
+	# truncate and keep reporting the size the file had before it
+	if (( $OSTCOUNT >= 2 )); then
+		$LFS mirror create -N2 -E $ssize -c 1 -E $((2 * ssize)) -c 1 \
+			-E -1 -c 1 $tf.flr || error "mirror create failed"
+		truncate_read_eof $tf.flr $tf2.flr $newsize true
+	fi
 }
 run_test 16i "read after truncate file"
 
@@ -748,7 +828,7 @@ test_16j()
 	for bs in $bsizes; do
 		$LFS setstripe -c 2 -S $stripe_size $DIR/$tfile.2
 		echo "bs: $bs, file_size $file_size"
-		dd if=$DIR/$tfile.1 bs=$((bs *2 )) of=$DIR/tfile.2 \
+		dd if=$DIR/$tfile.1 bs=$((bs *2 )) of=$DIR/$tfile.2 \
 			conv=notrunc oflag=direct iflag=direct &
 		pid_dio1=$!
 		# Buffered I/O with similar but not the same block size
@@ -775,6 +855,7 @@ test_16j()
 		cmp --verbose $DIR2/$tfile.1 $DIR2/$tfile.2 ||
 			error "files differ, bsize $bs - mount 2"
 		rm -f $DIR/$tfile.2
+		wait_delete_completed $((TIMEOUT * 7))
 	done
 
 	# 2 processes - both DIO and BIO - on each client
@@ -864,6 +945,60 @@ test_16k() {
 }
 run_test 16k "Parallel FSX and drop caches should not panic"
 
+test_16l() {
+	local tf=$DIR/$tdir/$tfile
+	local tf2=$DIR2/$tdir/$tfile
+	local sz=$((2 * 1024 * 1024))
+	local size
+	local elapsed
+	local start
+
+	test_mkdir $DIR/$tdir
+
+	# two components, the file size lives in the second one
+	$LFS setstripe -E 1M -c 1 -E -1 -c 1 $tf || error "setstripe failed"
+	dd if=/dev/zero of=$tf bs=1M count=2 || error "dd failed"
+
+	# mount 2 learns the size by a glimpse, which sets no KMS, then
+	# reads the head of the file so that the only KMS it has comes
+	# from the lock granted on the first component
+	size=$(stat -c %s $tf2)
+	(( size == sz )) || error "wrong size on mount 2: $size != $sz"
+	dd if=$tf2 of=/dev/null bs=4k count=1 ||
+		error "dd read on mount 2 failed"
+
+	$LCTL set_param fail_loc=LLITE_STAT_SIZE_RACE,once ||
+		error "set fail_loc=LLITE_STAT_SIZE_RACE failed"
+	start=$SECONDS
+	# The stat() parks after merging the attributes and before it
+	# samples i_size; the read wakes it only once vvp_prep_size() has
+	# had its say. An i_size forced down to KMS is then what stat()
+	# reports, i.e. the end of the first component instead of the
+	# real file size.
+	#
+	# The racing read must miss the page cache, otherwise
+	# ll_do_fast_read() serves it without entering the cl_io path,
+	# vvp_prep_size() is never called and the stat() just waits out
+	# the cfs_race() timeout. Read a different offset, still inside
+	# the first component and below KMS.
+	size=$(stat -c %s $tf2 &
+	       sleep 1
+	       $MULTIOP $tf2 oz409600r4096c
+	       wait)
+	$LCTL set_param fail_loc=0
+	elapsed=$((SECONDS - start))
+
+	# cfs_race() gives up after 5s. If the stat() waited that long the
+	# read never reached vvp_prep_size() and the race did not happen,
+	# so a PASS here would mean nothing.
+	(( elapsed < 5 )) ||
+		error "read did not reach vvp_prep_size(), waited ${elapsed}s"
+
+	(( size == sz )) ||
+		error "read shrank the size seen by stat: $size != $sz"
+}
+run_test 16l "concurrent read must not shrink i_size to KMS"
+
 test_16m() {
 	local file1=$DIR1/$tfile
 	local file2=$DIR2/$tfile
@@ -892,6 +1027,93 @@ test_16m() {
 		$file1 $file2 || error "(5) fsx with burst:1 failed"
 }
 run_test 16m "dual-mount fsx bursting operations on each mount"
+
+test_16o() {
+	local tf=$DIR/$tfile
+	local tf2=$DIR2/$tfile
+	local mb=$((1024 * 1024))
+	local newsize=$((mb + mb / 2 + 100))
+	local count
+	local start
+	local elapsed
+	local size
+	local pid
+	local off
+	local i
+
+	# One component, one object.  The component added below changes the
+	# layout generation but keeps that object.
+	$LFS setstripe -E 4M -c 1 -i 0 $tf || error "setstripe failed"
+	dd if=/dev/zero of=$tf bs=1M count=3 || error "write 3M failed"
+	cancel_lru_locks osc
+
+	# Mount 2 takes two PR locks on the object, [0, 1M) and [1M, 4M), so
+	# its KMS, and lli_kms, is 3M.
+	$LFS ladvise -a lockahead -m READ -s 0 -e $((mb - 1)) $tf2 ||
+		error "lockahead [0, 1M) failed"
+	$LFS ladvise -a lockahead -m READ -s $mb -e $((4 * mb - 1)) $tf2 ||
+		error "lockahead [1M, 4M) failed"
+	for ((i = 0; i < 100; i++)); do
+		count=$($LCTL get_param -n ldlm.namespaces.*osc*.lock_count |
+			awk '{ n += $1 } END { print n }')
+		(( count == 2 )) && break
+		sleep 0.1
+	done
+	(( count == 2 )) || error "expected 2 locks, have $count"
+
+	# New layout generation: mount 2 loses its layout lock.  The
+	# component-add takes a PR lock on mount 1; drop it, so that the
+	# write below revokes only the lock of mount 2.
+	local inst=$($LFS getname -i $MOUNT)
+
+	$LFS setstripe --component-add -E -1 -c 1 $tf ||
+		error "component-add failed"
+	$LCTL set_param -n ldlm.namespaces.*-osc-$inst.lru_size=clear ||
+		error "clear mount 1 locks failed"
+
+	# A write on mount 1 revokes only the PR lock [0, 1M).  Delay its
+	# cancel on mount 2: the cancel holds the old sub-object, so the
+	# layout change below waits for it, and the KMS update it then makes
+	# (still 3M, kept by the lock [1M, 4M)) comes after vvp_prune().
+	#define OBD_FAIL_OSC_DELAY_CANCEL	0x416
+	$LCTL set_param fail_loc=0x80000416
+	stack_trap "$LCTL set_param fail_loc=0"
+	dd if=/dev/zero of=$tf bs=4k count=1 conv=notrunc &
+	pid=$!
+	sleep 1
+
+	# Refresh the layout on mount 2 without an extent lock: a lock of
+	# the new layout reaching the truncate point would be cancelled by
+	# the truncate below and would lower lli_kms again.
+	start=$SECONDS
+	$LFS data_version -n $tf2 > /dev/null || error "data_version failed"
+	elapsed=$((SECONDS - start))
+	wait $pid || error "write on mount 1 failed"
+	$LCTL set_param fail_loc=0
+
+	# OBD_FAIL_OSC_DELAY_CANCEL sleeps 5s.  If the layout change did not
+	# wait for it, the cancel did not land after vvp_prune() and a PASS
+	# would mean nothing.
+	(( elapsed >= 3 )) ||
+		error "layout change did not wait for the cancel: ${elapsed}s"
+
+	# Mount 2 learns the size 3M.  A glimpse sets no KMS.
+	size=$(stat -c %s $tf2) || error "stat on mount 2 failed"
+	(( size == 3 * mb )) || error "size on mount 2 $size != $((3 * mb))"
+
+	# The truncate cancels the lock [1M, 4M), which no object owns now,
+	# so mount 2 learns nothing and keeps i_size 3M.
+	$TRUNCATE $tf $newsize || error "truncate failed"
+
+	# As in truncate_read_eof(): the first read caches the page holding
+	# the new EOF, the second one, from the new EOF, must return nothing.
+	# A stale lli_kms lets ll_read_from_cache() serve it up to i_size.
+	off=$($MULTIOP $tf2 oz$((newsize - 100))r100z${newsize}r4096Z0pc) ||
+		error "read on mount 2 failed"
+	(( off == newsize )) ||
+		error "read $((off - newsize)) bytes past EOF $newsize"
+}
+run_test 16o "layout change does not keep KMS of the old layout"
 
 test_17() { # bug 3513, 3667
 	remote_ost_nodsh && skip "remote OST with nodsh" && return

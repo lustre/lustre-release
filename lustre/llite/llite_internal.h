@@ -240,6 +240,11 @@ struct ll_inode_info {
 		struct {
 			struct range_lock_tree	lli_write_tree;
 			struct mutex		lli_size_mutex;
+			/*
+			 * File KMS bound for fast reads. Updated under the
+			 * cl_object attribute lock, read without it.
+			 */
+			loff_t			lli_kms;
 			char			*lli_symlink_name;
 			struct ll_trunc_sem	lli_trunc_sem;
 			struct mutex		lli_setattr_mutex;

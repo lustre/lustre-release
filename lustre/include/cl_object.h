@@ -138,6 +138,8 @@ struct cl_attr {
 	 * This is only valid when at least one DLM lock is held.
 	 */
 	loff_t cat_kms;
+	/** Previous KMS, used when propagating a CAT_KMS update. */
+	loff_t cat_kms_old;
 	/** Modification time. Measured in seconds since epoch. */
 	time64_t cat_mtime;
 	/** Access time. Measured in seconds since epoch. */
@@ -180,6 +182,8 @@ enum cl_attr_valid {
 	CAT_GID		= BIT(8),
 	CAT_PROJID	= BIT(9),
 	CAT_COMPRESSIBLE= BIT(10),
+	/* Invalidate the cached inode version after losing a data lock. */
+	CAT_VERSION	= BIT(11),
 };
 
 /**

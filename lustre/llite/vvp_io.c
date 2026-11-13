@@ -95,7 +95,7 @@ static void vvp_object_size_unlock(struct cl_object *obj)
  * Helper function that if necessary adjusts file size (inode->i_size), when
  * position at the offset \a pos is accessed. File size can be arbitrary stale
  * on a Lustre client, but client at least knows KMS. If accessed area is
- * inside [0, KMS], set file size to KMS, otherwise glimpse file size.
+ * inside [0, KMS), extend file size to KMS, otherwise glimpse file size.
  *
  * Locking: i_size_lock is used to serialize changes to inode size and to
  * protect consistency between inode size and cl_object
@@ -150,11 +150,11 @@ static int vvp_prep_size(const struct lu_env *env, struct cl_object *obj,
 				return 0;
 			}
 		}
-		if (pos > kms || !attr->cat_kms_valid) {
+		if (pos >= kms || !attr->cat_kms_valid) {
 			/*
 			 * A glimpse is necessary to determine whether we
 			 * return a short read (B) or some zeroes at the end
-			 * of the buffer (C)
+			 * of the buffer (C).
 			 */
 			vvp_object_size_unlock(obj);
 			result = cl_glimpse_lock(env, io, inode, obj, 0);
@@ -174,8 +174,7 @@ static int vvp_prep_size(const struct lu_env *env, struct cl_object *obj,
 				    (((size - 1) >> PAGE_SHIFT) < cur_index))
 					*exceed = 1;
 			}
-
-			return result;
+			goto out_race;
 		}
 		/*
 		 * region is within kms and, hence, within real file
@@ -186,22 +185,36 @@ static int vvp_prep_size(const struct lu_env *env, struct cl_object *obj,
 		 * someone does a read outside of kms - glimpse needed.
 		 * size might to be wrong due lock cancelation in middle.
 		 * b=11081
+		 *
+		 * KMS is a lower bound only: osc_lock_lvb_update() clamps
+		 * it to the end of the granted lock and sub-objects with
+		 * no valid KMS contribute 0.  On a composite layout it may
+		 * end at the component being read, not at the file size,
+		 * so only extend i_size up to it.  i_size is not an upper
+		 * bound for the cached read path either, which is why that
+		 * path stops at KMS rather than here.
 		 */
 		/*
 		 * Parity I/O uses ci_parity_eof, derived from i_size. KMS is
 		 * only a lower bound of the data size, so writing it here
 		 * would shrink ci_parity_eof for later parity I/O.
 		 */
-		if (!io->ci_parity_io) {
+		if (!io->ci_parity_io && i_size_read(inode) < kms) {
 			i_size_write(inode, kms);
 			CDEBUG(D_VFSTRACE,
 			       DFID" updating i_size %llu\n",
-			       PFID(lu_object_fid(&obj->co_lu)),
-			       (__u64)i_size_read(inode));
+			       PFID(lu_object_fid(&obj->co_lu)), (__u64)kms);
 		}
 	}
 
 	vvp_object_size_unlock(obj);
+
+out_race:
+	/* Wake a stat() parked in ll_getattr_dentry(), now that i_size
+	 * has been extended or glimpsed. Lets a test observe the size this
+	 * function publishes rather than the one a later glimpse restores.
+	 */
+	CFS_RACE(CFS_FAIL_NAMED(LLITE_STAT_SIZE_RACE));
 
 	return result;
 }
@@ -978,6 +991,20 @@ static int vvp_io_read_start(const struct lu_env *env,
 	}
 
 	lcc = ll_cl_find(inode);
+
+	/* Before 5.12, generic_file_buffered_read() calls ->readpage() for
+	 * an uncached page before it checks i_size, so a read crossing EOF
+	 * sends an RPC for the page past it.  Stop the read at i_size, which
+	 * vvp_prep_size() refreshed if the read goes past KMS.
+	 */
+	if (!iocb_ki_flags_check(vio->vui_iocb, IOCB_DIRECT) &&
+	    !io->ci_parity_io) {
+		loff_t size = i_size_read(inode);
+
+		if (pos < size && pos + iov_iter_count(&iter) > size)
+			iov_iter_truncate(&iter, size - pos);
+	}
+
 	lcc->lcc_end_index = DIV_ROUND_UP(pos + iter.count, PAGE_SIZE);
 	CDEBUG(D_VFSTRACE, "count:%ld iocb pos:%lld\n", iter.count, pos);
 

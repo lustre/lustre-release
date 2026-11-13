@@ -2806,10 +2806,13 @@ out:
 static ssize_t
 ll_read_from_cache(struct kiocb *iocb, struct iov_iter *iter)
 {
-	struct ll_inode_info *lli = ll_i2info(file_inode(iocb->ki_filp));
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct ll_inode_info *lli = ll_i2info(inode);
+	size_t hidden = 0;
+	loff_t kms;
 	ssize_t result;
 
-	if (!ll_sbi_has_fast_read(ll_i2sbi(file_inode(iocb->ki_filp))))
+	if (!ll_sbi_has_fast_read(ll_i2sbi(inode)))
 		return 0;
 
 	/* NB: we can't do direct IO for fast read because it will need a lock
@@ -2821,7 +2824,29 @@ ll_read_from_cache(struct kiocb *iocb, struct iov_iter *iter)
 	if (ll_layout_version_get(lli) == CL_LAYOUT_GEN_NONE)
 		return 0;
 
+	/* The page cache is good only as far as KMS, the end of the extents
+	 * this client holds locks on.  Above it i_size may still describe
+	 * the file as it was before another client truncated it, and i_size
+	 * is all generic_file_read_iter() has to stop at the end of file, so
+	 * it would return zeroes past the real one (LU-16025).  Hand the
+	 * rest to the full read path, which glimpses outside KMS.
+	 */
+	kms = READ_ONCE(lli->lli_kms);
+	if (iocb->ki_pos >= kms) {
+		/* the full read path counts this in ll_readpage() */
+		ll_ra_stats_inc(inode, RA_STAT_FAILED_FAST_READ);
+		return 0;
+	}
+
+	if (iocb->ki_pos + iov_iter_count(iter) > kms) {
+		hidden = iocb->ki_pos + iov_iter_count(iter) - kms;
+		iov_iter_truncate(iter, kms - iocb->ki_pos);
+	}
+
 	result = generic_file_read_iter(iocb, iter);
+
+	if (hidden)
+		iov_iter_reexpand(iter, iov_iter_count(iter) + hidden);
 
 	/* If the first page is not in cache, generic_file_aio_read() will be
 	 * returned with -ENODATA.  Fall back to full read path.
@@ -2835,11 +2860,11 @@ ll_read_from_cache(struct kiocb *iocb, struct iov_iter *iter)
 		result = 0;
 
 	if (result > 0) {
-		ll_heat_add(file_inode(iocb->ki_filp), CIT_READ, result);
-		ll_stats_ops_tally(ll_i2sbi(file_inode(iocb->ki_filp)),
-				   LPROC_LL_READ_BYTES, result);
-		ll_stats_ops_tally(ll_i2sbi(file_inode(iocb->ki_filp)),
-				   LPROC_LL_CACHED_READ, result);
+		ll_heat_add(inode, CIT_READ, result);
+		ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_READ_BYTES,
+				   result);
+		ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_CACHED_READ,
+				   result);
 	}
 
 	return result;
@@ -7088,6 +7113,12 @@ fill_attr:
 			     OBD_FAIL_LLITE_STAT_RACE2);
 	/* pause to let other stat to do intermediate changes to inode */
 	CFS_RACE(OBD_FAIL_LLITE_STAT_RACE2);
+
+	/* Park here until a concurrent IO thread has passed through
+	 * vvp_prep_size(), so that the size this stat() is about to
+	 * report is the one that function has left behind.
+	 */
+	CFS_RACE(CFS_FAIL_NAMED(LLITE_STAT_SIZE_RACE));
 
 	/*
 	 * ll_merge_attr() (in case of regular files) does not update

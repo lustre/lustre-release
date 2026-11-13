@@ -78,10 +78,20 @@ static int vvp_attr_get(const struct lu_env *env, struct cl_object *obj,
 	return 0; /* layers below have to fill in the rest */
 }
 
+/**
+ * vvp_attr_update() - Updates inode attributes and the fast-read bound.
+ * @env: execution environment
+ * @obj: file object
+ * @attr: updated file attributes
+ * @valid: attributes being updated
+ *
+ * Return: %0 always.
+ */
 static int vvp_attr_update(const struct lu_env *env, struct cl_object *obj,
 			   const struct cl_attr *attr, enum cl_attr_valid valid)
 {
 	struct inode *inode = vvp_object_inode(obj);
+	struct ll_inode_info *lli = ll_i2info(inode);
 
 	if (valid & CAT_UID)
 		inode->i_uid = make_kuid(&init_user_ns, attr->cat_uid);
@@ -94,9 +104,28 @@ static int vvp_attr_update(const struct lu_env *env, struct cl_object *obj,
 	if (valid & CAT_CTIME)
 		inode_set_ctime(inode, attr->cat_ctime, 0);
 	if (valid & CAT_PROJID)
-		ll_i2info(inode)->lli_projid = attr->cat_projid;
-	if (valid & CAT_KMS)
+		lli->lli_projid = attr->cat_projid;
+	if (valid & CAT_VERSION)
 		inode_inc_iversion(inode);
+	if (valid & CAT_KMS) {
+		loff_t kms = lli->lli_kms;
+
+		if (attr->cat_kms >= kms) {
+			WRITE_ONCE(lli->lli_kms, attr->cat_kms);
+		} else if (attr->cat_kms_old >= kms) {
+			struct cl_attr merged = {};
+			int rc;
+
+			/* Only losing a maximum contribution needs a merge.
+			 * On error just disable fast read, the cancel and
+			 * truncate paths must not fail here.
+			 */
+			rc = cl_object_attr_get(env, obj, &merged);
+			WRITE_ONCE(lli->lli_kms,
+				   !rc && merged.cat_kms_valid ?
+				   merged.cat_kms : 0);
+		}
+	}
 	return 0;
 }
 
@@ -150,6 +179,9 @@ static int vvp_prune(const struct lu_env *env, struct cl_object *obj)
 
 	ll_truncate_inode_pages_final(inode);
 	clear_bit(AS_EXITING, &inode->i_mapping->flags);
+	cl_object_attr_lock(obj);
+	WRITE_ONCE(ll_i2info(inode)->lli_kms, 0);
+	cl_object_attr_unlock(obj);
 
 	RETURN(0);
 }

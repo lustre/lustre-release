@@ -20853,6 +20853,86 @@ test_127g() { # LU-20002
 }
 run_test 127g "cached_read_bytes tracks page cache hits"
 
+
+test_127h() {
+	[[ $PARALLEL == yes ]] && skip "skip parallel run"
+
+	local llite_name=$($LFS getname $MOUNT | awk '{print $1}')
+	local param=llite.$llite_name
+	local fast_read=$($LCTL get_param -n $param.fast_read)
+	local layout
+	local size
+	local cached
+	local ns
+
+	[[ -n "$fast_read" ]] || skip "no fast read support"
+	stack_trap "$LCTL set_param -n $param.fast_read=$fast_read"
+	stack_trap "rm -f $DIR/$tfile"
+	$LCTL set_param -n $param.fast_read=1 || error "enable fast read"
+
+	local layouts="single pfl"
+
+	(( OSTCOUNT >= 2 )) && layouts+=" striped"
+	(( MDS1_VERSION >= $(version_code 2.11.55) )) && layouts+=" dom"
+
+	for layout in $layouts; do
+		rm -f $DIR/$tfile || error "remove $layout file"
+		case $layout in
+		single)
+			$LFS setstripe -c 1 $DIR/$tfile ||
+				error "set single stripe"
+			;;
+		striped)
+			$LFS setstripe -c 2 -S 64K $DIR/$tfile ||
+				error "set two stripes"
+			;;
+		pfl)
+			$LFS setstripe -E 1M -c 1 -E -1 -c 1 $DIR/$tfile ||
+				error "set PFL layout"
+			;;
+		dom)
+			$LFS setstripe -E 1M -L mdt -E -1 -c 1 $DIR/$tfile ||
+				error "set DoM layout"
+			;;
+		esac
+
+		# Each extension must publish KMS before a cached read.
+		# 64K + 1 is in the second stripe of the striped layout.
+		for size in $PAGE_SIZE $((PAGE_SIZE + 1)) $((64 * 1024 + 1)) \
+			    $((2 * 1024**2 + 1)); do
+			dd if=/dev/zero of=$DIR/$tfile bs=1 count=1 \
+				seek=$((size - 1)) conv=notrunc status=none ||
+				error "$layout write at $size"
+			$LCTL set_param $param.stats=0 || error "reset stats"
+			dd if=$DIR/$tfile of=/dev/null bs=1 count=1 \
+				skip=$((size - 1)) status=none ||
+				error "$layout read at $size"
+			cached=$($LCTL get_param -n $param.stats |
+				 awk '/^cached_read_bytes/ {print $7}')
+			(( ${cached:-0} == 1 )) ||
+				error "$layout at $size: cached=$cached"
+		done
+
+		[[ $layout == pfl || $layout == dom ]] || continue
+
+		# Reacquire only the first component while i_size is larger.
+		ns=osc
+		[[ $layout == dom ]] && ns=mdc
+		sync $DIR/$tfile || error "sync $layout file"
+		cancel_lru_locks $ns
+		dd if=/dev/zero of=$DIR/$tfile bs=1 count=1 conv=notrunc \
+			status=none || error "overwrite $layout head"
+		$LCTL set_param $param.stats=0 || error "reset $layout stats"
+		dd if=$DIR/$tfile of=/dev/null bs=1 count=1 status=none ||
+			error "read $layout head"
+		cached=$($LCTL get_param -n $param.stats |
+			 awk '/^cached_read_bytes/ {print $7}')
+		(( ${cached:-0} == 1 )) ||
+			error "$layout after cancel: cached=$cached, expected 1"
+	done
+}
+run_test 127h "file extensions publish KMS for fast reads"
+
 test_128() { # bug 15212
 	touch $DIR/$tfile
 	$LFS 2>&1 <<-EOF | tee $TMP/$tfile.log
@@ -33101,8 +33181,6 @@ test_271ba() {
 
 	$LFS setstripe -E 1024K -L mdt -E EOF $dom
 
-	lctl set_param -n mdc.*.stats=clear
-	lctl set_param -n osc.*.stats=clear
 	# Hybrid switches to DIO, so does not hold the required lock to skip
 	# the glimpse, so we disable it here...
 	local hybrid=$($LCTL get_param -n llite.*.hybrid_io)
@@ -33110,7 +33188,13 @@ test_271ba() {
 	stack_trap "$LCTL set_param -n llite.*.hybrid_io=$hybrid" EXIT
 	dd if=/dev/zero of=$dom bs=2048K count=1 || return 1
 	cancel_lru_locks mdc
+	# DoM reports a kms_valid now and
+	# the DoM lock is cancelled, so no lock on this client covers the
+	# DoM component's KMS and the first stat may glimpse.
 	$CHECKSTAT -t file -s 2097152 $dom || error "stat"
+	# The locks are cached now, so the second stat must not glimpse.
+	lctl set_param -n mdc.*.stats=clear
+	lctl set_param -n osc.*.stats=clear
 	# second stat to check size is cached on client
 	$CHECKSTAT -t file -s 2097152 $dom || error "stat"
 	local gls=$(lctl get_param -n mdc.*.stats | grep -c ldlm_glimpse)

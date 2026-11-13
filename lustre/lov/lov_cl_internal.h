@@ -311,6 +311,13 @@ struct lov_mirror_entry {
 enum lov_object_flags {
 	/* Layout is invalid, set when layout lock is lost */
 	LO_LAYOUT_INVALID	= 0x1,
+	/* Layout change in progress, do not pass stripe KMS to the top object.
+	 * Not LO_LAYOUT_INVALID: a same-layout refresh clears it without a
+	 * prune, so KMS updates must still flow while it is set.
+	 */
+	LO_LAYOUT_CHANGING	= 0x2,
+	/* Layout change has pruned the old layout */
+	LO_LAYOUT_PRUNED	= 0x3,
 };
 
 /*
@@ -547,6 +554,8 @@ struct lovsub_object {
 	struct cl_object        lso_cl;
 	struct lov_object      *lso_super;
 	int                     lso_index;
+	/* File-coordinate KMS, protected by the top attribute lock. */
+	loff_t			lso_kms;
 	/* EC read hint shared by every IO on the file, each IO also tracks
 	 * its own stripe failures in lov_io_sub::sub_ec_err
 	 */
