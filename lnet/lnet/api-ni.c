@@ -11712,7 +11712,7 @@ static int lnet_ping(struct lnet_processid *id, struct lnet_nid *src_nid,
 	}
 
 	if (!pd.replied) {
-		rc = pd.rc ?: -EIO;
+		rc = pd.rc < 0 ? pd.rc : -EIO;
 		goto fail_ping_buffer_decref;
 	}
 

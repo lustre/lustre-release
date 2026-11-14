@@ -1950,6 +1950,7 @@ ksocknal_connect(struct ksock_conn_cb *conn_cb)
 		/* After so many retries due to EALREADY assume that
 		 * the peer doesn't support as many connections as we want
 		 */
+		conn_cb->ksnr_retry_count = 0;
 		if (conn_cb->ksnr_blki_conn_count &&
 		    conn_cb->ksnr_blko_conn_count &&
 		    conn_cb->ksnr_ctrl_conn_count) {
@@ -1961,6 +1962,7 @@ ksocknal_connect(struct ksock_conn_cb *conn_cb)
 			/* If don't have at least one connection of each
 			 * type, fail
 			 */
+			rc = rc > 0 ? -rc : rc;
 			goto failed;
 		}
 		retry_later = false;
