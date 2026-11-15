@@ -693,9 +693,8 @@ kefalnd_handle_conn_req_ack(struct kefa_ni *efa_ni,
 		return -EINVAL;
 	}
 
-	spin_unlock_irqrestore(&conn->lock, flags);
-
 	if (ack_msg->status) {
+		spin_unlock_irqrestore(&conn->lock, flags);
 		rc = kefalnd_efa_status_to_errno(ack_msg->status);
 		hstatus = LNET_MSG_STATUS_REMOTE_DROPPED;
 		EFA_DEV_ERR(efa_ni->efa_dev,
@@ -709,11 +708,11 @@ kefalnd_handle_conn_req_ack(struct kefa_ni *efa_ni,
 					(struct kefa_qp_proto *)ack_msg->data_qps,
 					ack_msg->nqps);
 	if (rc) {
+		spin_unlock_irqrestore(&conn->lock, flags);
 		hstatus = LNET_MSG_STATUS_LOCAL_ABORTED;
 		goto cleanup_conn;
 	}
 
-	spin_lock_irqsave(&conn->lock, flags);
 	kefalnd_set_conn_state_locked(conn, KEFA_CONN_ACTIVE);
 
 	/* Post all pending TXs on the connection. */
