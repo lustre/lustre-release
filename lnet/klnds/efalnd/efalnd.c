@@ -1237,7 +1237,7 @@ kefalnd_handle_putr_req(struct kefa_ni *efa_ni, struct kefa_conn *conn,
 			u64 src_cookie, int nob)
 {
 	struct kefa_tx *tx;
-	int rc = 0;
+	int rc;
 
 	if (lntmsg == NULL) {
 		kefalnd_send_completion(efa_ni, conn, EFALND_MSG_PUTR_DONE,
@@ -1255,31 +1255,36 @@ kefalnd_handle_putr_req(struct kefa_ni *efa_ni, struct kefa_conn *conn,
 		return -ENOMEM;
 	}
 
-	if (likely(nob != 0))
-		rc = kefalnd_map_msg_iov(efa_ni, tx, lntmsg->msg_niov,
-					 lntmsg->msg_kiov, lntmsg->msg_offset,
-					 nob, false);
+	if (nob == 0) {
+		/* LNet wants no data from this PUT, so there is nothing to
+		 * read. Complete the PUT here and send PUTR_DONE right away.
+		 */
+		kefalnd_init_comp_message(conn, tx, EFALND_MSG_PUTR_DONE, 0,
+					  src_cookie);
+		lnet_finalize(lntmsg, 0);
+		kefalnd_launch_tx(conn, tx);
+		return 0;
+	}
+
+	rc = kefalnd_map_msg_iov(efa_ni, tx, lntmsg->msg_niov,
+				 lntmsg->msg_kiov, lntmsg->msg_offset,
+				 nob, false);
 	if (unlikely(rc != 0)) {
 		EFA_DEV_ERR(efa_ni->efa_dev,
 			    "can't setup GET src for peer NI[%s]. err[%d]\n",
 			    libcfs_nidstr(&conn->remote_nid), rc);
 
-		kefalnd_tx_done(tx);
-		kefalnd_send_completion(efa_ni, conn, EFALND_MSG_PUTR_DONE, rc,
-					src_cookie);
+		kefalnd_init_comp_message(conn, tx, EFALND_MSG_PUTR_DONE, rc,
+					  src_cookie);
+		kefalnd_launch_tx(conn, tx);
 		return rc;
 	}
 
 	kefalnd_init_tx_rdma_read(conn, tx, EFALND_MSG_PUTR_DONE, src_rd,
 				  src_cookie);
 
-	if (nob == 0) {
-		/* No RDMA: local completion may happen now! */
-		lnet_finalize(lntmsg, 0);
-	} else {
-		/* RDMA: lnet_finalize(lntmsg) when it completes */
-		tx->lntmsg[0] = lntmsg;
-	}
+	/* RDMA: lnet_finalize(lntmsg) when it completes */
+	tx->lntmsg[0] = lntmsg;
 
 	kefalnd_launch_tx(conn, tx);
 	return 0;
@@ -1324,27 +1329,29 @@ kefalnd_handle_getr_req(struct kefa_ni *efa_ni, struct kefa_conn *conn,
 		return -ENOMEM;
 	}
 
-	if (nob != 0)
+	if (nob != 0) {
 		rc = kefalnd_map_msg_iov(efa_ni, tx, lntmsg->msg_niov,
 					 lntmsg->msg_kiov, lntmsg->msg_offset,
 					 nob, true);
-	if (rc != 0) {
-		EFA_DEV_ERR(efa_ni->efa_dev,
-			    "can't setup GET src for peer NI[%s]. err[%d]\n",
-			    libcfs_nidstr(&conn->remote_nid), rc);
+		if (rc != 0) {
+			EFA_DEV_ERR(efa_ni->efa_dev,
+				    "can't setup GET src for peer NI[%s]. err[%d]\n",
+				    libcfs_nidstr(&conn->remote_nid), rc);
 
-		kefalnd_tx_done(tx);
-		kefalnd_send_completion(efa_ni, conn, EFALND_MSG_NACK, rc,
-					sink_cookie);
-		return rc;
-	}
+			kefalnd_init_comp_message(conn, tx, EFALND_MSG_NACK,
+						  rc, sink_cookie);
+			kefalnd_launch_tx(conn, tx);
+			return rc;
+		}
 
-	if (nob == 0) {
-		/* No RDMA: local completion may happen now! */
-		lnet_finalize(lntmsg, 0);
-	} else {
 		/* RDMA: lnet_finalize(lntmsg) when it completes */
 		tx->lntmsg[0] = lntmsg;
+	} else {
+		/* No data to send: clear the RDMA descriptor so the GETR_ACK
+		 * tells the initiator that there is nothing to read.
+		 */
+		memset(&tx->rdma_desc, 0, sizeof(tx->rdma_desc));
+		lnet_finalize(lntmsg, 0);
 	}
 
 	kefalnd_init_tx_protocol_msg(tx, conn, EFALND_MSG_GETR_ACK,
@@ -1633,6 +1640,7 @@ kefalnd_handle_getr_ack(struct kefa_ni *efa_ni,
 {
 	struct kefa_conn *conn;
 	struct kefa_tx *tx;
+	u32 nob;
 
 	tx = kefalnd_finalize_response_get_tx(efa_ni, getr_ack->sink_cookie);
 	if (!tx)
@@ -1640,18 +1648,27 @@ kefalnd_handle_getr_ack(struct kefa_ni *efa_ni,
 
 	conn = tx->conn;
 
-	lnet_set_reply_msg_len(efa_ni->lnet_ni, tx->lntmsg[1],
-			       getr_ack->rdma_desc.nob);
+	nob = getr_ack->rdma_desc.nob;
+	lnet_set_reply_msg_len(efa_ni->lnet_ni, tx->lntmsg[1], nob);
 
-	/* source has mapped his buffers - let's read */
-	kefalnd_init_tx_rdma_read(conn, tx, EFALND_MSG_GETR_DONE,
-				  &getr_ack->rdma_desc, getr_ack->src_cookie);
+	if (nob == 0) {
+		/* The source has no data and sent an empty descriptor that
+		 * can't be read from; complete to the source right away.
+		 */
+		kefalnd_init_comp_message(conn, tx, EFALND_MSG_GETR_DONE, 0,
+					  getr_ack->src_cookie);
+	} else {
+		/* source has mapped his buffers - let's read */
+		kefalnd_init_tx_rdma_read(conn, tx, EFALND_MSG_GETR_DONE,
+					  &getr_ack->rdma_desc,
+					  getr_ack->src_cookie);
+	}
 
 	kefalnd_launch_tx(conn, tx);
 
-	/* remove GETR_{ACK,NACK} reference only after we added RDMA ref_cnt.
+	/* remove GETR_ACK reference only after we added RDMA/comp ref_cnt.
 	 * We check if TX is done here and not only decreasing the refcnt in
-	 * case RDMA is finished before reaching this point.
+	 * case the RDMA/comp is completed before reaching this point.
 	 */
 	if (atomic_dec_and_test(&tx->ref_cnt))
 		kefalnd_tx_done(tx);
