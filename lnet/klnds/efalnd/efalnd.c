@@ -685,6 +685,7 @@ kefalnd_map_tx(struct kefa_ni *efa_ni, struct kefa_tx *tx,
 	struct ib_send_wr *inv_wr;
 	struct ib_reg_wr *reg_wr;
 	u32 nob;
+	int rc;
 
 	tx->dmadir = remote_access_fmr ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
 	sg_nsegs = kefalnd_dma_map_sg(efa_dev, tx->frags, tx->nfrags, tx->dmadir);
@@ -697,15 +698,18 @@ kefalnd_map_tx(struct kefa_ni *efa_ni, struct kefa_tx *tx,
 		nob += sg_dma_len(&tx->frags[i]);
 
 	tx->fmr = kefalnd_get_idle_fmr(efa_ni);
-	if (!tx->fmr)
-		return -ENOMEM;
+	if (!tx->fmr) {
+		rc = -ENOMEM;
+		goto unmap_dma;
+	}
 
 	fmr_nsegs = ib_map_mr_sg(tx->fmr->mr, tx->frags, tx->nfrags, 0,
 				 PAGE_SIZE);
 	if (unlikely(fmr_nsegs != sg_nsegs)) {
 		EFA_DEV_ERR(efa_dev, "Failed to map MR, %d/%d elements\n",
 			    fmr_nsegs, sg_nsegs);
-		return fmr_nsegs < 0 ? fmr_nsegs : -EIO;
+		rc = fmr_nsegs < 0 ? fmr_nsegs : -EIO;
+		goto free_fmr;
 	}
 
 	efa_inc_fast_reg_key_gen(tx->fmr->mr);
@@ -734,6 +738,13 @@ kefalnd_map_tx(struct kefa_ni *efa_ni, struct kefa_tx *tx,
 	rd->key = remote_access_fmr ? tx->fmr->mr->rkey : tx->fmr->mr->lkey;
 
 	return 0;
+
+free_fmr:
+	kefalnd_obj_pool_free(&efa_dev->fmr_pool, &tx->fmr->list_node);
+	tx->fmr = NULL;
+unmap_dma:
+	kefalnd_dma_unmap_sg(efa_dev, tx->frags, tx->nfrags, tx->dmadir);
+	return rc;
 }
 
 static int
@@ -803,18 +814,19 @@ kefalnd_map_msg_iov(struct kefa_ni *efa_ni, struct kefa_tx *tx, int nkiov,
 
 	rc = kefalnd_bio_vec_to_sgl(efa_ni, tx->frags, kiov, nkiov,
 				    offset, nob);
-	if (rc < 0)
-		goto out;
+	if (unlikely(rc < 0))
+		goto failed;
 
 	tx->nfrags = rc;
 
 	/* Map the SGs to our device */
 	rc = kefalnd_map_tx(efa_ni, tx, remote_access_fmr);
+	if (likely(!rc))
+		return 0;
 
-out:
-	if (rc != 0)
-		tx->hstatus = LNET_MSG_STATUS_LOCAL_ERROR;
-
+failed:
+	tx->nfrags = 0;
+	tx->hstatus = LNET_MSG_STATUS_LOCAL_ERROR;
 	return rc;
 }
 
