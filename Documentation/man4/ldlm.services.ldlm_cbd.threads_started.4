@@ -1,0 +1,55 @@
+.TH LDLM.SERVICES.LDLM_CBD.THREADS_STARTED 4 2026-11-15 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+ldlm.services.ldlm_cbd.threads_started, ldlm.services.ldlm_canceld.threads_started, mds.MDS.mdt.threads_started, mds.MDS.mdt_fld.threads_started, mds.MDS.mdt_io.threads_started, mds.MDS.mdt_out.threads_started, mds.MDS.mdt_readpage.threads_started, mds.MDS.mdt_seqm.threads_started, mds.MDS.mdt_seqs.threads_started, mgs.MGS.mgs.threads_started, ost.OSS.ost.threads_started, ost.OSS.ost_create.threads_started, ost.OSS.ost_io.threads_started, ost.OSS.ost_out.threads_started, ost.OSS.ost_seq.threads_started \- number of running service threads
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param " SERVICE .threads_started
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 444 " | " -r--r--r--
+.TP
+.B Scope
+.br
+Per RPC service on the node, e.g.
+.B ost.OSS.ost_io
+for the bulk read and write RPCs of all OSTs on an OSS
+.TP
+.B Config
+.br
+Present while the service runs:
+.B ldlm_cbd
+on every client and server,
+.B ldlm_canceld
+on nodes with the server modules loaded, and the others on servers with
+an MDT, OST or MGT mounted
+.SH DESCRIPTION
+The number of threads of the service running in all CPU partitions,
+normally between
+.B threads_min
+and
+.BR threads_max .
+It grows when the service adds threads under load or
+.B threads_min
+is raised, and shrinks only when
+.B threads_max
+is lowered below it.
+.SH EXAMPLES
+.EX
+.RB oss# " lctl get_param ost.OSS.ost_io.threads_*"
+ost.OSS.ost_io.threads_max=512
+ost.OSS.ost_io.threads_min=6
+ost.OSS.ost_io.threads_started=24
+.EE
+.SH AVAILABILITY
+.B threads_started
+is part of the
+.BR lustre (7)
+filesystem package since release 1.8.1.
+.\" commit v1_8_0_110~120
+.SH SEE ALSO
+.BR ldlm.services.ldlm_cbd.threads_max (4),
+.BR ldlm.services.ldlm_cbd.threads_min (4),
+.BR lctl-get_param (8)

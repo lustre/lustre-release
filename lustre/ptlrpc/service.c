@@ -3639,36 +3639,77 @@ static void ptlrpc_stop_all_threads(struct ptlrpc_service *svc)
 	EXIT;
 }
 
-static int ptlrpc_start_threads(struct ptlrpc_service *svc)
+/* Start threads in @svcpt until it runs threads_min of them, or threads_max
+ * stops it, which is not an error.  Return: 0 or negative errno
+ */
+static int ptlrpc_svcpt_start_threads(struct ptlrpc_service_part *svcpt)
 {
+	struct ptlrpc_service *svc = svcpt->scp_service;
+	int rc = 0;
+
+	while (READ_ONCE(svcpt->scp_nthrs_running) +
+	       READ_ONCE(svcpt->scp_nthrs_starting) <
+	       READ_ONCE(svc->srv_nthrs_cpt_init)) {
+		rc = ptlrpc_start_thread(svcpt, 1);
+		if (rc)
+			break;
+	}
+
+	/* We have enough threads, don't start more. b=15759 */
+	return rc == -EMFILE ? 0 : rc;
+}
+
+/**
+ * ptlrpc_start_threads_min() - Start threads up to a raised threads_min
+ * @svc: running service
+ *
+ * A running service otherwise only adds a thread when one of its threads
+ * wakes up and finds the others busy, so a raised threads_min would not
+ * take effect until the service is restarted.  A partition whose threads
+ * were not started yet is left to ptlrpc_start_threads().
+ *
+ * Return: 0 on success, also when threads_max stops it, or negative errno
+ */
+int ptlrpc_start_threads_min(struct ptlrpc_service *svc)
+{
+	struct ptlrpc_service_part *svcpt;
 	int rc = 0;
 	int i;
-	int j;
+
+	ptlrpc_service_for_each_part(svcpt, i, svc) {
+		if (!svcpt->scp_service || !READ_ONCE(svcpt->scp_nthrs_running))
+			continue;
+		rc = ptlrpc_svcpt_start_threads(svcpt);
+		if (rc)
+			break;
+	}
+
+	return rc;
+}
+
+static int ptlrpc_start_threads(struct ptlrpc_service *svc)
+{
+	struct ptlrpc_service_part *svcpt;
+	int rc;
+	int i;
 
 	ENTRY;
 
 	/* We require 2 threads min, see note in ptlrpc_server_handle_request */
 	LASSERT(svc->srv_nthrs_cpt_init >= PTLRPC_NTHRS_INIT);
 
-	for (i = 0; i < svc->srv_ncpts; i++) {
-		for (j = 0; j < svc->srv_nthrs_cpt_init; j++) {
-			rc = ptlrpc_start_thread(svc->srv_parts[i], 1);
-			if (rc == 0)
-				continue;
-
-			if (rc != -EMFILE)
-				goto failed;
-			/* We have enough threads, don't start more. b=15759 */
-			break;
+	ptlrpc_service_for_each_part(svcpt, i, svc) {
+		rc = ptlrpc_svcpt_start_threads(svcpt);
+		if (rc) {
+			CERROR("%s: cannot start thread %02d_%03d: rc = %d\n",
+			       svc->srv_thread_name, i,
+			       svcpt->scp_nthrs_running, rc);
+			ptlrpc_stop_all_threads(svc);
+			RETURN(rc);
 		}
 	}
 
 	RETURN(0);
- failed:
-	CERROR("cannot start %s thread #%d_%d: rc %d\n",
-	       svc->srv_thread_name, i, j, rc);
-	ptlrpc_stop_all_threads(svc);
-	RETURN(rc);
 }
 
 static int ptlrpc_start_thread(struct ptlrpc_service_part *svcpt, int wait)
@@ -3727,6 +3768,15 @@ static int ptlrpc_start_thread(struct ptlrpc_service_part *svcpt, int wait)
 		CDEBUG(D_INFO, "Creating thread %s #%d race, retry later\n",
 		       svc->srv_thread_name, svcpt->scp_thr_nextid);
 		RETURN(-EAGAIN);
+	}
+
+	/* a thread started from outside the service, e.g. threads_min,
+	 * must not join a partition its threads were already stopped in
+	 */
+	if (unlikely(svc->srv_is_stopping)) {
+		spin_unlock(&svcpt->scp_lock);
+		OBD_FREE_PTR(thread);
+		RETURN(-ESRCH);
 	}
 
 	svcpt->scp_nthrs_starting++;
@@ -4096,6 +4146,9 @@ int ptlrpc_unregister_service(struct ptlrpc_service *service)
 	list_del_init(&service->srv_list);
 	mutex_unlock(&ptlrpc_all_services_mutex);
 
+	/* wait for a threads_min write that may still start a thread */
+	ptlrpc_sysfs_unregister_service(service);
+
 	ptlrpc_service_del_atimer(service);
 	ptlrpc_stop_all_threads(service);
 
@@ -4104,7 +4157,6 @@ int ptlrpc_unregister_service(struct ptlrpc_service *service)
 	ptlrpc_service_nrs_cleanup(service);
 
 	ptlrpc_lprocfs_unregister_service(service);
-	ptlrpc_sysfs_unregister_service(service);
 
 	ptlrpc_service_free(service);
 

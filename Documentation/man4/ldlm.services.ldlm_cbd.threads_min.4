@@ -1,0 +1,100 @@
+.TH LDLM.SERVICES.LDLM_CBD.THREADS_MIN 4 2026-11-15 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+ldlm.services.ldlm_cbd.threads_min, ldlm.services.ldlm_canceld.threads_min, mds.MDS.mdt.threads_min, mds.MDS.mdt_fld.threads_min, mds.MDS.mdt_io.threads_min, mds.MDS.mdt_out.threads_min, mds.MDS.mdt_readpage.threads_min, mds.MDS.mdt_seqm.threads_min, mds.MDS.mdt_seqs.threads_min, mgs.MGS.mgs.threads_min, ost.OSS.ost.threads_min, ost.OSS.ost_create.threads_min, ost.OSS.ost_io.threads_min, ost.OSS.ost_out.threads_min, ost.OSS.ost_seq.threads_min \- minimum number of service threads
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param " SERVICE .threads_min
+.SY
+.BI "lctl set_param " SERVICE .threads_min= COUNT
+.SY
+.BI "lctl get_param " SERVICE .threads_started
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per RPC service on the node, e.g.
+.B ost.OSS.ost_io
+for the bulk read and write RPCs of all OSTs on an OSS
+.TP
+.B Config
+.br
+Present while the service runs:
+.B ldlm_cbd
+on every client and server,
+.B ldlm_canceld
+on nodes with the server modules loaded, and the others on servers with
+an MDT, OST or MGT mounted
+.TP
+.B Default
+.br
+Set by the service, at least 2 threads per CPU partition, more for some
+services or when set by the service's module parameter (see
+.BR ldlm.services.ldlm_cbd.threads_max (4))
+.TP
+.B Valid Range
+.br
+At least 2 threads per CPU partition and at most
+.BR threads_max ,
+rounded down to a multiple of the number of CPU partitions
+.SH DESCRIPTION
+Each RPC service of a Lustre node runs a pool of threads in each CPU
+partition (see
+.BR cpu_partition_table (4)).
+A service starts
+.B threads_min
+threads when it is set up, and adds threads, up to
+.BR threads_max ,
+only when one of its threads wakes up to handle a request and finds the
+others busy.
+Threads are only stopped again while the service runs when
+.B threads_max
+is lowered below the number running.
+.PP
+Writing a value larger than the number of threads running starts the
+missing threads in each CPU partition at once, so that they are ready
+before the load arrives.
+Writing a smaller value stops no threads.
+A written value is not kept when the service is set up again, e.g. when
+the last target of an OSS is unmounted and mounted again; use
+.B lctl set_param -P
+to keep it.
+.B threads_started
+shows how many threads are running.
+.PP
+A service with a high-priority request handler, such as
+.BR ost_io ,
+keeps up to two threads of each CPU partition free for high-priority
+requests, so a CPU partition with
+.I N
+threads may handle only
+.IR N "\-2"
+normal requests at the same time.
+Requests that take long to handle, e.g. reads from slow storage, can
+then queue behind each other until the service has added threads.
+.SH EXAMPLES
+Start 32 threads for bulk RPCs on an OSS with two CPU partitions, 16 in
+each:
+.EX
+.RB oss# " lctl set_param ost.OSS.ost_io.threads_min=32"
+.RB oss# " lctl get_param ost.OSS.ost_io.threads_started"
+ost.OSS.ost_io.threads_started=32
+.EE
+.SH AVAILABILITY
+.B threads_min
+is part of the
+.BR lustre (7)
+filesystem package since release 1.8.1.
+.\" commit v1_8_0_110~120
+Writing it starts the missing threads at once since release 2.18.0;
+before, a new value took effect only when the service was next set up.
+.\" Added in commit 2.17.61-xx
+.SH SEE ALSO
+.BR cpu_partition_table (4),
+.BR ldlm.services.ldlm_cbd.threads_max (4),
+.BR ldlm.services.ldlm_cbd.threads_started (4),
+.BR lctl-set_param (8)

@@ -407,7 +407,9 @@ static ssize_t threads_min_store(struct kobject *kobj, struct attribute *attr,
 
 	spin_unlock(&svc->srv_lock);
 
-	return count;
+	rc = ptlrpc_start_threads_min(svc);
+
+	return rc ?: count;
 }
 LUSTRE_RW_ATTR(threads_min);
 

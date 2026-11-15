@@ -19,8 +19,10 @@ SERVER_MANFILES =				\
 	delayed_free_max.4			\
 	delayed_free_max_large.4		\
 	expected_clients.4			\
+	ldlm.services.ldlm_canceld.%		\
 	lod.%					\
 	mdd.%					\
+	mds.%					\
 	mdt.%					\
 	mgs.%					\
 	nodemap.%				\

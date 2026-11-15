@@ -5372,6 +5372,19 @@ thread_sanity() {
 	lassert 25 "$msg" '(($tmin2 == ($tmin + $nthrs) &&
 			    $tmax2 == ($tmax - $nthrs)))' || return $?
 
+	# a threads_min raised above the running threads starts them at once
+	tstarted=$(do_facet $facet \
+		   "$LCTL get_param -n ${paramp}.threads_started")
+	tmin2=$((tstarted + ncpts))
+	if (( $(lustre_version_code $facet) >= $(version_code 2.17.62) &&
+	      tmin2 <= tmax2 )); then
+		do_facet $facet "$LCTL set_param ${paramp}.threads_min=$tmin2"
+		tstarted=$(do_facet $facet \
+			   "$LCTL get_param -n ${paramp}.threads_started")
+		lassert 25 "$msg: $tstarted started" \
+			'(($tstarted >= $tmin2))' || return $?
+	fi
+
 	# Check that we can set min/max to the same value
 	tmin=$(do_facet $facet "$LCTL get_param -n ${paramp}.threads_min" ||
 	       echo 0)

@@ -1,0 +1,78 @@
+.TH LDLM.SERVICES.LDLM_CBD.THREADS_MAX 4 2026-11-15 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+ldlm.services.ldlm_cbd.threads_max, ldlm.services.ldlm_canceld.threads_max, mds.MDS.mdt.threads_max, mds.MDS.mdt_fld.threads_max, mds.MDS.mdt_io.threads_max, mds.MDS.mdt_out.threads_max, mds.MDS.mdt_readpage.threads_max, mds.MDS.mdt_seqm.threads_max, mds.MDS.mdt_seqs.threads_max, mgs.MGS.mgs.threads_max, ost.OSS.ost.threads_max, ost.OSS.ost_create.threads_max, ost.OSS.ost_io.threads_max, ost.OSS.ost_out.threads_max, ost.OSS.ost_seq.threads_max \- maximum number of service threads
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param " SERVICE .threads_max
+.SY
+.BI "lctl set_param " SERVICE .threads_max= COUNT
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per RPC service on the node, e.g.
+.B ost.OSS.ost_io
+for the bulk read and write RPCs of all OSTs on an OSS
+.TP
+.B Config
+.br
+Present while the service runs:
+.B ldlm_cbd
+on every client and server,
+.B ldlm_canceld
+on nodes with the server modules loaded, and the others on servers with
+an MDT, OST or MGT mounted
+.TP
+.B Default
+.br
+Set by the service from the number of CPU cores, or by its module
+parameter, e.g.
+.BR oss_num_threads ,
+.B mds_num_threads
+or
+.BR ldlm_num_threads ,
+which sets both the initial and the maximum number of threads
+.TP
+.B Valid Range
+.br
+At least
+.B threads_min
+and 2 threads per CPU partition, rounded down to a multiple of the
+number of CPU partitions
+.SH DESCRIPTION
+Each RPC service of a Lustre node runs a pool of threads in each CPU
+partition (see
+.BR cpu_partition_table (4)).
+A service adds threads, up to
+.B threads_max
+in all, when one of its threads wakes up to handle a request and finds
+the others busy.
+Raising
+.B threads_max
+starts no threads; it lets the service add more under load.
+.PP
+Lowering it below the number of threads running makes the threads with
+the highest numbers in each CPU partition stop, each after it has
+handled its current request, so the remaining threads keep contiguous
+numbers.
+.SH EXAMPLES
+Let an OSS run up to 512 threads for bulk RPCs:
+.EX
+.RB oss# " lctl set_param ost.OSS.ost_io.threads_max=512"
+.EE
+.SH AVAILABILITY
+.B threads_max
+is part of the
+.BR lustre (7)
+filesystem package since release 1.8.1.
+.\" commit v1_8_0_110~120
+.SH SEE ALSO
+.BR cpu_partition_table (4),
+.BR ldlm.services.ldlm_cbd.threads_min (4),
+.BR ldlm.services.ldlm_cbd.threads_started (4),
+.BR lctl-set_param (8)
