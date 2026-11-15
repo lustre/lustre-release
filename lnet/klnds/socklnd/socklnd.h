@@ -354,6 +354,16 @@ struct ksock_conn {
 #define SOCKNAL_CONN_COUNT_MAX_BITS	8	/* max conn count bits */
 #define SOCKNAL_MAX_RETRIES		3
 
+/* Who got through first while we connect to a peer with a lower NID: our
+ * TCP connect, or the peer's incoming connection.  Reset to OPEN before
+ * each connect attempt.  Protected by ksnd_global_lock.
+ */
+enum ksock_race {
+	SOCKNAL_RACE_OPEN	= 0,
+	SOCKNAL_RACE_OURS	= 1,
+	SOCKNAL_RACE_PEER	= 2,
+};
+
 struct ksock_conn_cb {
 	struct list_head	ksnr_connd_list;/* chain on ksnr_connd_routes */
 	struct ksock_peer_ni   *ksnr_peer;	/* owning peer_ni */
@@ -377,6 +387,7 @@ struct ksock_conn_cb {
 	unsigned int		ksnr_retry_count;/* counts retry attempts
 						  * due to EALREADY rc
 						  */
+	enum ksock_race		ksnr_race;	/* who connected first */
 };
 
 #define SOCKNAL_KEEPALIVE_PING          1       /* cookie for keepalive ping */

@@ -846,13 +846,28 @@ ksocknal_nl_set(int cmd, struct nlattr *attr, int type, void *data)
 	return rc;
 }
 
-static int
-ksocknal_connecting(struct ksock_conn_cb *conn_cb, struct sockaddr *sa)
+/* An incoming connection from a peer with a lower NID races with our own
+ * connect to it, if one is in progress.  Refuse it only if our TCP connect
+ * got through first.  Otherwise the peer wins: its connection goes on, and
+ * ksocknal_connect() drops ours if it gets through later.  So a connect
+ * whose SYN nobody answers (e.g. a firewall drops it) can't lock the peer
+ * out, and the two connects can't each refuse the other as a duplicate.
+ * Called with ksnd_global_lock held for write.
+ */
+static bool
+ksocknal_resolve_race(struct ksock_conn_cb *conn_cb,
+		      struct sockaddr_storage *peeraddr)
 {
-	if (conn_cb &&
-	    rpc_cmp_addr((struct sockaddr *)&conn_cb->ksnr_addr, sa))
-		return conn_cb->ksnr_connecting;
-	return 0;
+	if (!conn_cb || !conn_cb->ksnr_connecting ||
+	    !rpc_cmp_addr((struct sockaddr *)&conn_cb->ksnr_addr,
+			  (struct sockaddr *)peeraddr))
+		return false;
+
+	if (conn_cb->ksnr_race == SOCKNAL_RACE_OURS)
+		return true;
+
+	conn_cb->ksnr_race = SOCKNAL_RACE_PEER;
+	return false;
 }
 
 int
@@ -1009,11 +1024,11 @@ ksocknal_create_conn(struct lnet_ni *ni, struct ksock_conn_cb *conn_cb,
 		peer_ni->ksnp_accepting++;
 
 		/* Am I already connecting to this guy?  Resolve in
-		 * favour of higher NID...
+		 * favour of higher NID, unless my connect is not through yet
 		 */
 		if (memcmp(&peerid.nid, &ni->ni_nid, sizeof(peerid.nid)) < 0 &&
-		    ksocknal_connecting(peer_ni->ksnp_conn_cb,
-					((struct sockaddr *) &conn->ksnc_peeraddr))) {
+		    ksocknal_resolve_race(peer_ni->ksnp_conn_cb,
+					  &conn->ksnc_peeraddr)) {
 			rc = EALREADY;
 			warn = "connection race resolution";
 			goto failed_2;

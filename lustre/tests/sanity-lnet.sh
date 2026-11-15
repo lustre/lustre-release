@@ -5970,6 +5970,99 @@ test_238() {
 }
 run_test 238 "Check MR forwarding feature skipped for non-MR source"
 
+test_239() {
+	[[ ${NETTYPE} == tcp* ]] || skip "Need tcp NETTYPE"
+	! $FORCE_LARGE_NID || skip "Need IPv4 NIDs"
+	type -P iptables &> /dev/null || skip_env "need iptables"
+	type -P ss &> /dev/null || skip_env "need ss"
+
+	local net=${NETTYPE}239
+	local ip_lo=10.1.2.2	# lower NID: loses the NID tie-break
+	local ip_hi=$FAKE_IP	# 10.1.2.3, higher NID
+	local nid_lo=$ip_lo@$net
+	local nid_hi=$ip_hi@$net
+	local syn_retries=$(sysctl -n net.ipv4.tcp_syn_retries)
+	local syn_sent="ss -Htn state syn-sent dst $ip_lo | wc -l"
+
+	# Two NIs on one node, on the two ends of a veth pair.  One conn per
+	# type, so that a second connection of a type is a duplicate.
+	reinit_dlc || return $?
+	local port=$(< /sys/module/lnet/parameters/accept_port)
+	local rule="INPUT -p tcp --syn -s $ip_hi -d $ip_lo --dport $port"
+	cleanup_fakeif
+	setup_fakeif || error "Failed to add fake IF"
+	stack_trap cleanup_fakeif
+	ip addr add $ip_lo/31 dev test1pl || error "add $ip_lo failed"
+	do_lnetctl net add --net $net --if test1pl --conns-per-peer 1 ||
+		error "add $net on test1pl failed"
+	do_lnetctl net add --net $net --if $FAKE_IF --conns-per-peer 1 ||
+		error "add $net on $FAKE_IF failed"
+	stack_trap "$LNETCTL net del --net $net"
+	$LCTL list_nids | grep -qx $nid_lo || error "no NID $nid_lo"
+	$LCTL list_nids | grep -qx $nid_hi || error "no NID $nid_hi"
+
+	# Drop SYNs from the high NID to the low NID's LNet port, like a
+	# firewall that lets only clients connect to servers.  With 5 SYN
+	# retries the high side's last SYN goes out at 31 s (1+2+4+8+16) and
+	# its connect gives up at 63 s, so it does not outlive the test.
+	sysctl -qw net.ipv4.tcp_syn_retries=5 ||
+		error "set tcp_syn_retries=5 failed"
+	stack_trap "sysctl -qw net.ipv4.tcp_syn_retries=$syn_retries"
+	iptables -w -I $rule -j DROP || error "iptables -I $rule failed"
+	stack_trap "iptables -w -D $rule -j DROP 2> /dev/null || true"
+
+	# The high side dials the low side and gets stuck in SYN retries.
+	# lnetctl ping does not return until the stuck message is finalized,
+	# so run it in the background.  The timeout must outlast the low
+	# side's connects below, or the ping is aborted before it can go out
+	# over them.
+	$LNETCTL ping --source $nid_hi --timeout 5 $nid_lo &> /dev/null &
+	local pid=$!
+	stack_trap "kill $pid 2> /dev/null || true"
+	wait_update_cond $HOSTNAME "$syn_sent" "!=" 0 10 ||
+		error "$nid_hi never started connecting to $nid_lo"
+
+	# The low side's connects used to be rejected as "connection race
+	# resolution" for as long as the high side's connect was stuck,
+	# so this ping failed.  It must get through right away.
+	do_lnetctl ping --source $nid_lo --timeout 10 $nid_hi ||
+		error "ping $nid_lo -> $nid_hi failed while peer connect stuck"
+
+	# The high side's ping, queued behind its stuck connect, goes out on
+	# the low side's connections and completes while the connect is
+	# still stuck
+	local i
+	for ((i = 0; i < 100; i++)); do
+		kill -0 $pid 2> /dev/null || break
+		sleep 0.1
+	done
+	(( i < 100 )) || error "ping $nid_hi -> $nid_lo did not complete"
+	wait $pid || error "ping $nid_hi -> $nid_lo failed: rc=$?"
+	(( $(eval $syn_sent) > 0 )) ||
+		error "$nid_hi connect got through while its SYNs were dropped"
+
+	# Let the high side's connect through at its next SYN (by 31 s).  It
+	# must give way to the connections the low side has opened instead
+	# of competing with them: afterwards the three connections the low
+	# side opened are the only ones (counted by the side that opened
+	# them, i.e. by which end dialed the LNet port).
+	iptables -w -D $rule -j DROP || error "iptables -D $rule failed"
+	wait_update $HOSTNAME "$syn_sent" 0 40 ||
+		error "$nid_hi still connecting to $nid_lo"
+	local opened="ss -Htn state established dport = :$port"
+	ss -Htn state established "( dst $ip_lo or dst $ip_hi )"
+	(( $(eval $opened src $ip_lo dst $ip_hi | wc -l) == 3 )) ||
+		error "$nid_lo does not hold 3 connections to $nid_hi"
+	(( $(eval $opened src $ip_hi dst $ip_lo | wc -l) == 0 )) ||
+		error "$nid_hi kept a connection it opened to $nid_lo"
+
+	do_lnetctl ping --source $nid_hi --timeout 10 $nid_lo ||
+		error "ping $nid_hi -> $nid_lo failed"
+	do_lnetctl ping --source $nid_lo --timeout 10 $nid_hi ||
+		error "ping $nid_lo -> $nid_hi failed"
+}
+run_test 239 "socklnd: a stuck connect does not lock the peer out"
+
 test_241() {
 	reinit_dlc || return $?
 

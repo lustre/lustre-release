@@ -1879,6 +1879,7 @@ ksocknal_connect(struct ksock_conn_cb *conn_cb)
 			type = SOCKLND_CONN_BULK_OUT;
 		}
 
+		conn_cb->ksnr_race = SOCKNAL_RACE_OPEN;
 		write_unlock_bh(&ksocknal_data.ksnd_global_lock);
 
 		if (ktime_get_seconds() >= deadline) {
@@ -1899,6 +1900,23 @@ ksocknal_connect(struct ksock_conn_cb *conn_cb)
 			rc = PTR_ERR(sock);
 			goto failed_nolock;
 		}
+
+		/* The peer got its connection in while mine was pending: it
+		 * won, so drop mine before HELLO rather than have both sides
+		 * refuse the other's as a duplicate, and see what is still
+		 * wanted.
+		 */
+		write_lock_bh(&ksocknal_data.ksnd_global_lock);
+		if (conn_cb->ksnr_race == SOCKNAL_RACE_PEER) {
+			CDEBUG(D_NET, "peer_ni %s connected first, drop own conn\n",
+			       libcfs_nidstr(&peer_ni->ksnp_id.nid));
+			write_unlock_bh(&ksocknal_data.ksnd_global_lock);
+			sock_release(sock);
+			write_lock_bh(&ksocknal_data.ksnd_global_lock);
+			continue;
+		}
+		conn_cb->ksnr_race = SOCKNAL_RACE_OURS;
+		write_unlock_bh(&ksocknal_data.ksnd_global_lock);
 
 		rc = ksocknal_create_conn(peer_ni->ksnp_ni, conn_cb, sock,
 					  type);
