@@ -1381,16 +1381,14 @@ kefalnd_handle_getr_req_v2(struct kefa_ni *efa_ni,
 }
 
 static int
-kefalnd_refill_rx(struct kefa_qp *qp, u32 budget)
+kefalnd_refill_rx_locked(struct kefa_qp *qp, u32 budget)
+__must_hold(&qp->rq_lock)
 {
-	struct kefa_rx *rx, *tmp;
-	struct ib_recv_wr *prev_wrq = NULL;
 	struct ib_recv_wr *first_wrq = NULL;
+	struct ib_recv_wr *prev_wrq = NULL;
 	struct ib_recv_wr *bad_wrq = NULL;
-	unsigned long flags;
-	int rc = 0, wr_cnt = 0;
-
-	spin_lock_irqsave(&qp->rq_lock, flags);
+	struct kefa_rx *rx, *tmp;
+	int rc, wr_cnt = 0;
 
 	budget = min(budget, qp->rq_space);
 
@@ -1416,15 +1414,12 @@ kefalnd_refill_rx(struct kefa_qp *qp, u32 budget)
 		budget--;
 	}
 
-	if (unlikely(wr_cnt == 0)) {
-		spin_unlock_irqrestore(&qp->rq_lock, flags);
+	if (unlikely(wr_cnt == 0))
 		return 0;
-	}
 
 	rc = ib_post_recv(qp->ib_qp, first_wrq,
 			  (const struct ib_recv_wr **)&bad_wrq);
 	if (unlikely(rc != 0)) {
-		spin_unlock_irqrestore(&qp->rq_lock, flags);
 		EFA_DEV_ERR(qp->efa_dev,
 			    "QP[%u] failed to post RX. err[%d], bad_wrq[%p]\n",
 			    qp->ib_qp->qp_num, rc, bad_wrq);
@@ -1434,7 +1429,19 @@ kefalnd_refill_rx(struct kefa_qp *qp, u32 budget)
 
 	qp->rq_space -= wr_cnt;
 
+	return 0;
+}
+
+static int
+kefalnd_refill_rx(struct kefa_qp *qp, u32 budget)
+{
+	unsigned long flags;
+	int rc;
+
+	spin_lock_irqsave(&qp->rq_lock, flags);
+	rc = kefalnd_refill_rx_locked(qp, budget);
 	spin_unlock_irqrestore(&qp->rq_lock, flags);
+
 	return rc;
 }
 
@@ -1449,6 +1456,8 @@ kefalnd_free_rx(struct kefa_rx *rx)
 	spin_lock_irqsave(&qp->rq_lock, flags);
 	qp->rq_space++;
 	list_move_tail(&rx->list_node, &qp->free_rx);
+
+	kefalnd_refill_rx_locked(qp, 1);
 	spin_unlock_irqrestore(&qp->rq_lock, flags);
 
 	return 0;
@@ -1778,8 +1787,6 @@ kefalnd_handle_rx(struct kefa_ni *efa_ni, struct kefa_rx *rx)
 
 		kefalnd_free_rx(rx);
 	}
-
-	kefalnd_refill_rx(rx->qp, 1);
 }
 
 static int
@@ -1966,7 +1973,6 @@ kefalnd_rx_complete(struct kefa_ni *efa_ni, struct ib_wc *wc)
 
 failed:
 	kefalnd_free_rx(rx);
-	kefalnd_refill_rx(rx->qp, 1);
 }
 
 static void
