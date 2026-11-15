@@ -1020,30 +1020,41 @@ kefalnd_handle_conn_probe(struct kefa_ni *efa_ni,
 				goto cleanup_conn;
 			}
 
+			/* The lookup may return a peer NI created from an
+			 * earlier incarnation of the peer; the probe carries
+			 * its current GID and CM QP, so apply them.
+			 */
+			kefalnd_update_peer_ni(peer_ni, &gid,
+					       probe_msg->cm_qp.qp_num,
+					       probe_msg->cm_qp.qkey);
 			conn->peer_ni = peer_ni;
 		}
 
 		break;
 
 	case KEFA_CONN_PROBE_EFA_PASSIVE:
-		/* KEFA_CONN_PROBE_EFA_PASSIVE - This side received probe
-		 * already and returned with an error that caused the initiator
-		 * to retry.
-		 */
-		spin_unlock_irqrestore(&conn->lock, flags);
-		goto proto_check;
-
 	case KEFA_CONN_ACTIVE:
-		/* If there is an active connection to the peer and the epochs
-		 * are the same we can keep using the same connection.
+		/* A passive connection is probed again when the initiator
+		 * retries, e.g. after an error response. From the same
+		 * incarnation of the peer, the connection, its AH and peer NI
+		 * data are still valid: answer it again on the same
+		 * connection.
 		 */
 		if (conn->remote_epoch == probe_msg->src_epoch) {
+			bool active = conn->state == KEFA_CONN_ACTIVE;
+
 			spin_unlock_irqrestore(&conn->lock, flags);
+			if (!active)
+				goto proto_check;
+
 			kefalnd_send_conn_probe_resp(conn, 0);
 			kefalnd_conn_decref(conn);
 			return 0;
 		}
 
+		/* The peer restarted: replace the connection, which rebuilds
+		 * the AH and refreshes the peer NI from the probe.
+		 */
 		spin_unlock_irqrestore(&conn->lock, flags);
 		rc = kefalnd_refresh_connection(efa_ni, &conn, srcnid, &gid,
 						probe_msg->cm_qp.qp_num,
