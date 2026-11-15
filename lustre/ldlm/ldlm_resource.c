@@ -826,15 +826,13 @@ static void ldlm_namespace_debugfs_unregister(struct ldlm_namespace *ns)
 		       ldlm_ns_name(ns));
 	else
 		debugfs_remove_recursive(ns->ns_debugfs_entry);
-
-	if (ns->ns_stats != NULL)
-		lprocfs_stats_free(&ns->ns_stats);
 }
 
 static void ldlm_namespace_sysfs_unregister(struct ldlm_namespace *ns)
 {
 	kobject_put(&ns->ns_kobj);
 	wait_for_completion(&ns->ns_kobj_unregister);
+	lprocfs_stats_free(&ns->ns_stats);
 }
 
 static int ldlm_namespace_sysfs_register(struct ldlm_namespace *ns)
