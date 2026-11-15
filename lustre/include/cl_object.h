@@ -2132,6 +2132,8 @@ struct cl_io {
 			     ci_p2pdma_unsupported:1,
 	/* Switch to CIT_EC_RD */
 			     ci_switch_ec_io:1,
+	/* cannot restart as CIT_EC_RD, see ll_file_io_generic() */
+			     ci_no_ec_switch:1,
 	/* no soft deadline: no other mirror can serve the read, or it reads
 	 * part of a raid set whose reconstruction would add to the load
 	 */
@@ -2580,6 +2582,12 @@ int   cl_dio_submit_rw    (const struct lu_env *env, struct cl_io *io,
 			   enum cl_req_type iot, struct cl_dio_pages *cdp);
 int   cl_io_submit_rw(const struct lu_env *env, struct cl_io *io,
 		      enum cl_req_type iot, struct cl_2queue *queue);
+int   cl_io_submit_start(const struct lu_env *env, struct cl_io *io,
+			 enum cl_req_type iot, struct cl_2queue *queue,
+			 struct cl_sync_io *anchor);
+int   cl_io_submit_finish(const struct lu_env *env, struct cl_io *io,
+			  struct cl_2queue *queue, struct cl_sync_io *anchor,
+			  long timeout);
 int   cl_io_submit_sync(const struct lu_env *env, struct cl_io *io,
 			enum cl_req_type iot, struct cl_2queue *queue,
 			long timeout);
@@ -2784,6 +2792,40 @@ struct cl_dio_pages {
 	unsigned int		cdp_pgno_count;
 };
 
+/* One data stripe of an EC raid set read by a direct read */
+struct cl_ec_slot {
+	struct ptlrpc_request	**ecs_reqs;	/* its read RPCs in flight */
+	unsigned int		ecs_pages;	/* pages the read covers */
+	unsigned int		ecs_pages_read;	/* pages read successfully */
+	unsigned short		ecs_nreqs;	/* size of ecs_reqs[] */
+	unsigned short		ecs_failed:1,	/* an RPC of it failed */
+				ecs_done:1;	/* all pages read */
+};
+
+/* An EC raid set read by a direct read.  Once all but as many of its data
+ * stripes as the parity can stand in for are read, the other stripes'
+ * reads get a soft deadline relative to how long that took.
+ */
+struct cl_ec_set {
+	struct list_head	ect_link;	/* on cl_ec_hedge::ech_sets */
+	loff_t			ect_start_off;	/* file offset of the set */
+	ktime_t			ect_start;	/* first read RPC built */
+	unsigned int		ect_comp;	/* lov component index */
+	unsigned short		ect_k;		/* data stripes */
+	unsigned short		ect_quorum_nr;	/* stripes to read first */
+	unsigned short		ect_present;	/* stripes the read covers */
+	unsigned short		ect_done;	/* stripes read successfully */
+	ktime_t			ect_quorum;	/* when they were, or 0 */
+	unsigned int		ect_quorum_pages; /* most pages of one */
+	struct cl_ec_slot	ect_slots[];
+};
+
+/* EC raid sets of one direct read, see cl_ec_set */
+struct cl_ec_hedge {
+	spinlock_t		ech_lock;
+	struct list_head	ech_sets;
+};
+
 /* Top level struct used for AIO and DIO */
 struct cl_dio_aio {
 	struct cl_sync_io	cda_sync;
@@ -2791,10 +2833,17 @@ struct cl_dio_aio {
 	struct kiocb		*cda_iocb;
 	ssize_t			cda_bytes;
 	struct mm_struct	*cda_mm;
+	/* EC raid sets of a synchronous direct read, or NULL */
+	struct cl_ec_hedge	*cda_ec_hedge;
 	unsigned		cda_no_aio_complete:1,
 				cda_creator_free:1,
 				cda_is_aio:1;
 };
+
+struct cl_ec_set *cl_ec_set_get(struct cl_dio_aio *aio, unsigned int comp,
+				loff_t start_off, unsigned short k,
+				unsigned short quorum);
+void cl_dio_aio_ec_reset(struct cl_dio_aio *aio);
 
 struct cl_iter_dup {
 	void		*id_vec;             /* dup'd vec (iov/bvec/kvec) */
@@ -2814,6 +2863,9 @@ struct cl_sub_dio {
 	wait_queue_head_t	csd_write_waitq;
 	spinlock_t		csd_write_lock;
 	ssize_t			csd_write_status;
+	/* EC raid set and data stripe this sub-dio reads, or NULL */
+	struct cl_ec_set	*csd_ec_set;
+	unsigned short		csd_ec_slot;
 	unsigned		csd_creator_free:1,
 				csd_write:1,
 				csd_unaligned:1,

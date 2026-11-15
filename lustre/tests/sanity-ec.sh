@@ -10158,19 +10158,26 @@ ec_54_stop_ost() {
 # 4M file, 2+1 EC with 1M stripes: byte 0 is data stripe 0 and byte 1M
 # is data stripe 1, chunks alternate.  Parity resynced.  Sets tf,
 # data_osts[] and parity_osts[] in the caller and leaves the cache cold.
+# $1 is optional setstripe options for one 1-stripe component before
+# the EC one.
 ec_54_setup() {
 	(( OSTCOUNT >= 4 )) || skip "need >= 4 OSTs"
 	enable_ec
 
 	tf=$DIR/$tfile
 	stack_trap "rm -f $tf"
-	$LFS setstripe -E -1 -S 1M -c 2 --ec 2+1 $tf ||
+	$LFS setstripe $1 -E -1 -S ${2:-1M} -c 2 --ec 2+1 $tf ||
 		error "setstripe failed"
 	dd if=/dev/urandom of=$tf bs=1M count=4 || error "write failed"
 	$LFS mirror resync $tf || error "resync failed"
 	verify_flr_state $tf "ro"
 
 	ec_classify_osts $tf
+	# leave out the first component and its parity, listed first
+	if [[ -n "$1" ]]; then
+		data_osts=("${data_osts[@]:1}")
+		parity_osts=("${parity_osts[@]:1}")
+	fi
 	(( ${#data_osts[@]} == 2 && ${#parity_osts[@]} == 1 )) ||
 		error "layout: data=${data_osts[*]} parity=${parity_osts[*]}"
 	(( parity_osts[0] != data_osts[0] &&
@@ -11147,6 +11154,282 @@ test_54k() {
 	cmp $want $got || error "read after the OSTs returned wrong data"
 }
 run_test 54k "read waits when one of its raid sets cannot be rebuilt"
+
+# Read the 2M raid set at offset $1 MiB (even) of a file made by
+# ec_54_setup in one direct read with its stripe 0 slow, and check that its
+# peer gives it a soft deadline of slow_read_pct $2 (default 300) percent.
+# With smaller stripes, stripe 0 is read by several RPCs, and as many may
+# be abandoned.
+ec_54_hedge() {
+	local off=$1
+	local pct=${2:-300}
+	local want=$TMP/$tfile.want
+	local got=$TMP/$tfile.got
+	local ost=${data_osts[0]}
+	# only the slow OST gets a low floor: another one without a latency
+	# estimate yet would abandon its own first read at that floor
+	local param=osc.$FSNAME-OST$(printf %04x $ost)-osc-[^M][^D][^T]*
+	local ms n t0 old
+
+	param+=.slow_read_min_ms
+	stack_trap "rm -f $want $got"
+	stack_trap "ec_ost_fail_loc 0 0"
+	old=$($LCTL get_param -n $param | head -1)
+	stack_trap "$LCTL set_param $param=$old > /dev/null"
+	$LCTL set_param $param=50 > /dev/null || error "cannot set $param"
+	dd if=$tf of=$want bs=2M count=1 skip=$((off / 2)) iflag=direct ||
+		error "read of raid set at ${off}M failed"
+
+	# every read of stripe 0 takes 1s longer, so its own latency
+	# estimate gives it a soft deadline well over that
+	ec_slow_read_pct 0
+#define OBD_FAIL_OST_BRW_PAUSE_READ_IDX	0x257
+	ec_ost_fail_loc_on $ost 0x257 $((ost + 1))
+	for n in 1 2 3 4; do
+		dd if=$tf of=/dev/null bs=1M count=1 skip=$off iflag=direct ||
+			error "read $n of stripe 0 failed"
+	done
+	echo "OST $ost 1M latency $(ec_slow_read_stat $ost 1024K)us"
+
+	# a direct read of the whole raid set reads stripe 1 in a few ms,
+	# which gives stripe 0 a soft deadline of slow_read_min_ms, so the
+	# read is reconstructed instead of waiting for stripe 0
+	ec_slow_read_pct $pct
+	t0=$(ec_slow_read_stat $ost soft_timeouts)
+	n=$(ec_ms_now)
+	dd if=$tf of=$got bs=2M count=1 skip=$((off / 2)) iflag=direct ||
+		error "read of raid set at ${off}M with stripe 0 slow failed"
+	ms=$(( $(ec_ms_now) - n ))
+	ec_ost_fail_loc_on $ost 0 0
+	cmp $want $got || error "read with stripe 0 slow returned wrong data"
+	echo "raid set read with stripe 0 1s slower: ${ms}ms"
+	(( ms < 800 )) || error "read took ${ms}ms, did not hedge stripe 0"
+	n=$(ec_slow_read_stat $ost soft_timeouts)
+	if [[ -z "$2" ]]; then
+		(( n == t0 + 1 )) ||
+			error "OST $ost soft_timeouts=$n != $((t0 + 1))"
+	else
+		(( n > t0 )) || error "OST $ost soft_timeouts=$n <= $t0"
+	fi
+}
+
+test_54l() {
+	local tf data_osts parity_osts
+
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+
+	ec_54_setup
+	ec_54_hedge 0
+}
+run_test 54l "raid set read gives a slow stripe a deadline from its peers"
+
+# Deactivate the client OSC of OST $1 for the rest of the test.
+ec_54_deactivate() {
+	local ost=$1
+	local name=$(printf OST%04x $ost)
+	local osc=$($LCTL dl | awk "/$name-osc-[^M]/ { print \$4 }")
+
+	[[ -n $osc ]] || error "no client OSC device for OST $ost"
+	$LCTL --device $osc deactivate || error "deactivate $osc failed"
+	stack_trap "$LCTL --device $osc activate"
+}
+
+test_54m() {
+	local tf data_osts parity_osts
+	local want=$TMP/$tfile.want
+	local got=$TMP/$tfile.got
+	local ra ost peer n0 n1
+
+	ec_54_setup
+	stack_trap "rm -f $want $got"
+	ost=${data_osts[0]}
+	peer=${data_osts[1]}
+	ec_54_read_block $tf 5 $want
+	sync; echo 3 > /proc/sys/vm/drop_caches
+
+	ra=$($LCTL get_param -n llite.*.max_read_ahead_mb | head -1)
+	stack_trap "$LCTL set_param llite.*.max_read_ahead_mb=$ra > /dev/null"
+	$LCTL set_param llite.*.max_read_ahead_mb=64 > /dev/null
+
+	# a sequential read of stripe 1 reads ahead the rest of it
+	n0=$(ec_osc_read_bytes $peer)
+	dd if=$tf of=/dev/null bs=4k count=4 skip=256 2> /dev/null ||
+		error "sequential read of stripe 1 failed"
+	n1=$(ec_osc_read_bytes $peer)
+	echo "OST $peer read $((n1 - n0)) bytes for a 16K read"
+	(( n1 - n0 > 32768 )) || error "no readahead of stripe 1"
+
+	# reconstructing block 5 of stripe 0 needs block 261 of stripe 1,
+	# which readahead read but no reader used yet; it is not read again
+	$LCTL set_param llite.*.max_read_ahead_mb=0 > /dev/null
+	ec_54_deactivate $ost
+	n0=$(ec_ost_read_rpcs $peer)
+	ec_54_read_block $tf 5 $got
+	n1=$(ec_ost_read_rpcs $peer)
+	cmp $want $got || error "reconstructed block 5 wrong data"
+	echo "reconstruction of block 5 read $((n1 - n0)) RPCs from OST $peer"
+	(( n1 == n0 )) || error "OST $peer read $((n1 - n0)) RPCs, expected 0"
+}
+run_test 54m "reconstruction uses survivor pages read ahead"
+
+test_54n() {
+	local tf=$DIR/$tfile
+	local want=$TMP/$tfile.want
+	local got=$TMP/$tfile.got
+	local data_osts parity_osts mask ms
+	local param=ost.OSS.ost_io.threads_min
+	local node ncpt tmin
+
+	(( OSTCOUNT >= 4 )) || skip "need >= 4 OSTs"
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+	enable_ec
+
+	stack_trap "rm -f $tf $want $got"
+	$LFS setstripe -E -1 -S 1M -c 3 --ec 3+1 $tf ||
+		error "setstripe failed"
+	dd if=/dev/urandom of=$tf bs=1M count=6 || error "write failed"
+	$LFS mirror resync $tf || error "resync failed"
+	ec_classify_osts $tf
+	(( ${#data_osts[@]} == 3 )) || error "layout: data=${data_osts[*]}"
+	(( data_osts[1] < 16 && data_osts[2] < 16 )) ||
+		skip "OST ${data_osts[1]}/${data_osts[2]} not in fail_val mask"
+	ec_readahead_off
+	ec_54_read_block $tf 0 $want
+	sync; echo 3 > /proc/sys/vm/drop_caches
+
+	# with stripe 0 out of service, block 0 is rebuilt from stripes 1
+	# and 2, each delayed 1s, which are read in parallel
+	ec_54_deactivate ${data_osts[0]}
+	stack_trap "ec_ost_fail_loc 0 0"
+	mask=$(( 0x10000 | (1 << data_osts[1]) | (1 << data_osts[2]) ))
+#define OBD_FAIL_OST_BRW_PAUSE_READ_IDX	0x257
+	ec_ost_fail_loc 0x257 $mask
+	# an OSS keeps two ost_io threads of each CPU partition for other
+	# requests, so it needs four to serve both delayed reads at once
+	for node in $(osts_nodes | tr ',' ' '); do
+		ncpt=$(do_node $node $LCTL get_param -n cpu_partition_table |
+		       wc -l)
+		tmin=$(do_node $node $LCTL get_param -n $param)
+		(( tmin < 4 * ncpt )) || continue
+		stack_trap "do_node $node $LCTL set_param $param=$tmin"
+		do_node $node $LCTL set_param $param=$((4 * ncpt)) ||
+			error "cannot set $param=$((4 * ncpt)) on $node"
+		(( $(do_node $node $LCTL get_param -n ${param%_min}_started) >=
+		   4 * ncpt )) || error "$param did not start threads on $node"
+	done
+	ec_54_read_block $tf 0 $got
+	ms=$EC_READ_MS
+	ec_ost_fail_loc 0 0
+	cmp $want $got || error "reconstructed block 0 wrong data"
+	echo "reconstruction with two survivors 1s slow: ${ms}ms"
+	(( ms >= 900 && ms < 1800 )) ||
+		error "read took ${ms}ms, expected about 1000ms"
+}
+run_test 54n "reconstruction reads survivor stripes in parallel"
+
+test_54o() {
+	local tf data_osts parity_osts
+	local param
+	local ost old n t0
+
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+
+	ec_54_setup
+	ost=${data_osts[1]}
+	# only the slow OST gets a low floor, as in ec_54_hedge()
+	param=osc.$FSNAME-OST$(printf %04x $ost)-osc-[^M][^D][^T]*
+	param+=.slow_read_min_ms
+	stack_trap "ec_ost_fail_loc 0 0"
+	old=$($LCTL get_param -n $param | head -1)
+	stack_trap "$LCTL set_param $param=$old > /dev/null"
+	$LCTL set_param $param=50 > /dev/null || error "cannot set $param"
+
+	# every read of stripe 1 takes 1s longer, so its own latency
+	# estimate gives it a soft deadline well over that
+	ec_slow_read_pct 0
+#define OBD_FAIL_OST_BRW_PAUSE_READ_IDX	0x257
+	ec_ost_fail_loc_on $ost 0x257 $((ost + 1))
+	for n in 1 2 3 4; do
+		dd if=$tf of=/dev/null bs=1M count=1 skip=1 iflag=direct ||
+			error "read $n of stripe 1 failed"
+	done
+
+	# a direct read of the last page of stripe 0 and all of stripe 1
+	# reaches the quorum with that one page, which takes a few ms: the
+	# deadline of the 1M read of stripe 1 scales with its 256 pages, so
+	# it is not abandoned after 30 times those few ms
+	ec_slow_read_pct 3000
+	t0=$(ec_slow_read_stat $ost soft_timeouts)
+	$MULTIOP $tf oO_RDONLY:O_DIRECT:z1044480r1052672c ||
+		error "read of [1M-4K, 2M) failed"
+	ec_ost_fail_loc_on $ost 0 0
+	n=$(ec_slow_read_stat $ost soft_timeouts)
+	(( n == t0 )) ||
+		error "OST $ost soft_timeouts $t0 -> $n, stripe 1 abandoned"
+}
+run_test 54o "raid set deadline scales with the pages of each stripe"
+
+test_54p() {
+	local tf data_osts parity_osts
+
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+
+	# the EC component starts at 1M, in the middle of a stripe row: its
+	# raid sets still start at stripe 0 of rows counted from offset 0
+	ec_54_setup "-E 1M -c 1"
+	ec_54_hedge 2
+}
+run_test 54p "raid set peer deadline in a component not at offset 0"
+
+# Start enough I/O threads on the OSS of each data stripe for a read RPC
+# to every OST of the raid sets at once.  Each read of the slow OST holds
+# a thread for its delay, and a raid set whose peer RPC waits behind them
+# on the same OSS reaches no quorum, so its slow RPC gets no deadline.
+ec_54_oss_threads() {
+	local param=ost.OSS.ost_io.threads_min
+	local mrif=$($LCTL get_param -n \
+		osc.*OST*-osc-[^M][^D][^T]*.max_rpcs_in_flight |
+		sort -n | tail -1)
+	local facet ncpts old max want ost
+
+	for ost in "${data_osts[@]}"; do
+		facet=ost$((ost + 1))
+		ncpts=$(check_cpt_number $facet)
+		old=$(do_facet $facet $LCTL get_param -n $param)
+		max=$(do_facet $facet $LCTL get_param -n \
+		      ost.OSS.ost_io.threads_max)
+		want=$((2 * (mrif + 1) * ncpts))
+		(( want <= max )) || {
+			echo "$facet: threads_min capped at threads_max=$max"
+			want=$max; }
+		(( want > old )) || continue
+		stack_trap "do_facet $facet $LCTL set_param $param=$old \
+			    > /dev/null"
+		do_facet $facet $LCTL set_param $param=$want > /dev/null ||
+			error "cannot set $param=$want on $facet"
+	done
+}
+
+test_54q() {
+	local tf data_osts parity_osts
+
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+
+	# with 64KiB stripes, the 2MiB read of ec_54_hedge() covers 16 raid
+	# sets, whose rows of each stripe may go in one RPC: the slow stripe's
+	# RPC is no larger than its peer's, so its deadline is not scaled up
+	# by the number of rows, which a large slow_read_pct would make longer
+	# than the delay of the slow stripe
+	ec_54_setup "" 64K
+	ec_54_oss_threads
+	ec_54_hedge 0 3000
+}
+run_test 54q "raid set peer deadline for RPCs of several raid sets"
 
 test_55a() {
 	(( OSTCOUNT >= 8 )) || skip_env "needs >= 8 OSTs"

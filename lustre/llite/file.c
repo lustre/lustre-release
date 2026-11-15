@@ -2481,6 +2481,9 @@ restart:
 	}
 	io = vvp_env_new_io(env);
 	ll_io_init(io, file, iot, args);
+	/* buffered CIT_EC_RD would decrypt an O_CIPHERTEXT read */
+	io->ci_no_ec_switch = ll_dio_ciphertext(file) &&
+			      ll_has_encryption_key(inode);
 	/* parity cannot rebuild the data: wait for the stripes' OSTs */
 	if (ec_wait && iot == CIT_READ)
 		io->ci_ndelay = 0;
@@ -2718,6 +2721,9 @@ out:
 			retried = 0;
 		}
 		dio_lock = io->ci_dio_lock;
+		/* every RPC of this attempt has completed */
+		if (ci_dio_aio && !is_aio)
+			cl_dio_aio_ec_reset(ci_dio_aio);
 		goto restart;
 	}
 

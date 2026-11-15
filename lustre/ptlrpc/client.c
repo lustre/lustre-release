@@ -2163,6 +2163,14 @@ int ptlrpc_check_set(const struct lu_env *env, struct ptlrpc_request_set *set)
 			ptlrpc_rqphase_move(req, req->rq_next_phase);
 		}
 
+		/* a soft deadline brought forward needs the timer rearmed */
+		if (unlikely(req->rq_soft_reset)) {
+			spin_lock(&req->rq_lock);
+			req->rq_soft_reset = 0;
+			spin_unlock(&req->rq_lock);
+			force_timer_recalc = 1;
+		}
+
 		/* past its soft deadline: the next pass finishes the unlink
 		 * and interprets it
 		 */

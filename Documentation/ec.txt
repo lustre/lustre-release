@@ -786,8 +786,22 @@ holds the median) and above an eighth of slow_read_min_ms, as the extra
 reads would add to the load that likely made the stripe slow.  An
 unreachable stripe is reconstructed regardless.
 
+A synchronous parallel direct read that reads from every data stripe
+of a raid set also compares those stripes with each other: once all
+but as many of them as the raid set's parity can stand in for are read,
+the others get a soft deadline of slow_read_pct percent of the time
+that took, at least slow_read_min_ms, measured from when the first
+read of the raid set was sent.  A stripe with more pages to read than
+any of those gets proportionally longer, as for a read that starts near
+the end of one stripe.  This catches an OST that is persistently slower
+than its peers, whose own latency estimate has grown to match it.
+A reconstruction reads the surviving data stripes of a raid set in
+parallel, and uses pages of them that readahead already read.
+
 Reads issued by the reconstruction itself never get a soft deadline: a
 survivor has no alternative.  Nor does an asynchronous direct read: it
 completes after the system call has returned and cannot be restarted.
+Nor does an O_CIPHERTEXT direct read with the encryption key loaded,
+which a parity rebuild would decrypt.
 osc.*.slow_read_stats shows the estimates, the mark, the backoff and the
 count of abandoned reads.

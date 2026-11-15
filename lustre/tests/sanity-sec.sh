@@ -14212,6 +14212,124 @@ test_201() {
 }
 run_test 201 "per-network sptlrpc flavor rule overrides default"
 
+test_202() {
+	local testfile=$DIR/$tdir/$tfile
+	local raw=$TMP/$tfile.raw
+	local param=osc.*OST*-osc-[^M][^D][^T]*.slow_read_min_ms
+	local ec_enable old ost
+
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs for EC 2+1"
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+	$LCTL get_param -n $param > /dev/null 2>&1 ||
+		skip "client has no slow_read_min_ms"
+
+	stack_trap "cleanup_for_enc_tests $raw $raw.slow"
+	setup_for_enc_tests
+	ec_enable=$($LCTL get_param -n llite.*.enable_erasure_coding | head -1)
+	$LCTL set_param llite.*.enable_erasure_coding=1
+	stack_trap "$LCTL set_param llite.*.enable_erasure_coding=$ec_enable"
+	export LFS_EC_OK=yes
+	stack_trap "unset LFS_EC_OK"
+
+	$LFS setstripe -E eof -S 1M -c 2 --ec 2+1 $testfile ||
+		error "setstripe --ec 2+1 $testfile failed"
+	dd if=/dev/urandom of=$testfile bs=1M count=2 conv=fsync ||
+		error "dd $testfile failed"
+	$LFS mirror resync $testfile || error "mirror resync failed"
+	dd if=$testfile of=$raw bs=2M iflag=direct,dsync,nonblock,noctty ||
+		error "ciphertext read of $testfile failed"
+	ost=$($LFS getstripe $testfile | awk '/l_ost_idx:/ { print $5; exit }')
+	ost=${ost%,}
+
+	# an O_CIPHERTEXT direct read with the key cannot be rebuilt from
+	# parity, so it waits for a slow OST rather than abandon its read
+	old=$($LCTL get_param -n $param | head -1)
+	stack_trap "$LCTL set_param $param=$old > /dev/null"
+	$LCTL set_param $param=50 > /dev/null || error "cannot set $param"
+	stack_trap "do_facet ost$((ost + 1)) $LCTL set_param fail_loc=0"
+#define OBD_FAIL_OST_BRW_PAUSE_READ_IDX	0x257
+	do_facet ost$((ost + 1)) $LCTL set_param fail_loc=0x257 \
+		fail_val=$((ost + 1))
+	# a clear text read rebuilds the slow stripe and marks its OST slow
+	dd if=$testfile of=/dev/null bs=2M iflag=direct ||
+		error "read with OST $ost slow failed"
+	cancel_lru_locks osc
+	dd if=$testfile of=$raw.slow bs=2M iflag=direct,dsync,nonblock,noctty ||
+		error "ciphertext read with OST $ost slow failed"
+	do_facet ost$((ost + 1)) $LCTL set_param fail_loc=0 fail_val=0
+	cmp $raw $raw.slow || error "ciphertext read with OST $ost slow differs"
+}
+run_test 202 "O_CIPHERTEXT direct read of EC file waits for a slow OST"
+
+test_203() {
+	local testfile=$DIR/$tdir/$tfile
+	local raw=$TMP/$tfile.raw
+	local param=osc.*OST*-osc-[^M][^D][^T]*.slow_read_min_ms
+	local ec_enable old osts ost plain t0 ms
+
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+	(( OSTCOUNT >= 4 )) || skip_env "needs >= 4 OSTs"
+	(( OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for per-OST read delay"
+	$LCTL get_param -n $param > /dev/null 2>&1 ||
+		skip "client has no slow_read_min_ms"
+
+	stack_trap "cleanup_for_enc_tests $raw $raw.slow"
+	setup_for_enc_tests
+	ec_enable=$($LCTL get_param -n llite.*.enable_erasure_coding | head -1)
+	$LCTL set_param llite.*.enable_erasure_coding=1
+	stack_trap "$LCTL set_param llite.*.enable_erasure_coding=$ec_enable"
+	export LFS_EC_OK=yes
+	stack_trap "unset LFS_EC_OK"
+
+	# a preferred EC data mirror, its parity, and a plain data mirror
+	$LFS setstripe -N -E eof -S 1M -c 2 --flags=prefer --ec 2+1 \
+		-N -E eof -S 1M -c 1 $testfile ||
+		error "setstripe $testfile failed"
+	dd if=/dev/urandom of=$testfile bs=1M count=2 conv=fsync ||
+		error "dd $testfile failed"
+	$LFS mirror resync $testfile || error "mirror resync failed"
+	dd if=$testfile of=$raw bs=2M iflag=direct,dsync,nonblock,noctty ||
+		error "ciphertext read of $testfile failed"
+	osts=($($LFS getstripe $testfile | awk '/l_ost_idx:/ { print $5 }'))
+	ost=${osts[0]%,}
+	plain=${osts[-1]%,}
+	(( ost != plain )) || skip "EC and plain mirror share OST $ost"
+	(( ost != ${osts[2]%,} )) || skip "data and parity share OST $ost"
+
+	# a clear text read abandons the 1s slow stripe after 500ms and
+	# marks its OST slow for 2s
+	old=$($LCTL get_param -n $param | head -1)
+	stack_trap "$LCTL set_param $param=$old > /dev/null"
+	$LCTL set_param $param=500 > /dev/null || error "cannot set $param"
+	stack_trap "do_facet ost$((ost + 1)) $LCTL set_param fail_loc=0"
+#define OBD_FAIL_OST_BRW_PAUSE_READ_IDX	0x257
+	do_facet ost$((ost + 1)) $LCTL set_param fail_loc=0x257 \
+		fail_val=$((ost + 1))
+	dd if=$testfile of=/dev/null bs=2M iflag=direct ||
+		error "read with OST $ost slow failed"
+
+	# an O_CIPHERTEXT direct read with the key cannot be rebuilt from
+	# parity, so it reads the intact plain mirror instead of waiting
+	t0=$(date +%s%N)
+	dd if=$testfile of=$raw.slow bs=2M iflag=direct,dsync,nonblock,noctty ||
+		error "ciphertext read with OST $ost slow failed"
+	ms=$((($(date +%s%N) - t0) / 1000000))
+	do_facet ost$((ost + 1)) $LCTL set_param fail_loc=0
+	cmp $raw $raw.slow || error "ciphertext read with OST $ost slow differs"
+	echo "ciphertext read with OST $ost slow took ${ms}ms"
+	(( ms < 800 )) || error "ciphertext read waited ${ms}ms for OST $ost"
+}
+run_test 203 "O_CIPHERTEXT direct read of EC file uses an intact mirror"
+
 test_300() {
 	local principal="mock_iam_test"
 	local mount_opts=$(csa_add "$MOUNT_OPTS" "" "user_principal=$principal")

@@ -767,27 +767,24 @@ int cl_io_submit_rw(const struct lu_env *env, struct cl_io *io,
 EXPORT_SYMBOL(cl_io_submit_rw);
 
 /**
- * cl_io_submit_sync() - submit a sync_io and wait for the IO to be finished,
- * or error happens. If @timeout is zero, it means to wait for the IO
- * unconditionally.
+ * cl_io_submit_start() - submit pages for synchronous IO, without waiting
  * @env: execution environment
  * @io: pointer to a cl_io struct
  * @iot: Requested transfer type (READ / WRITE)
  * @queue: pointer to a cl_2queue struct (pages in IO operation)
- * @timeout: Time in seconds to wait for IO completion.
+ * @anchor: sync IO anchor the pages complete on
  *
- * This is used for synchronous submission of an async IO, so the waiting is
- * done here in this function and the IO is done when this function returns.
+ * Lets a caller have several queues in flight at once, each waited for
+ * with cl_io_submit_finish().
  *
  * Return:
- * * %0: Success
- * * %-ERRNO: Failure
+ * * %0: Success, cl_io_submit_finish() must be called
+ * * %-ERRNO: Failure, nothing was submitted
  */
-int cl_io_submit_sync(const struct lu_env *env, struct cl_io *io,
-		      enum cl_req_type iot, struct cl_2queue *queue,
-		      long timeout)
+int cl_io_submit_start(const struct lu_env *env, struct cl_io *io,
+		       enum cl_req_type iot, struct cl_2queue *queue,
+		       struct cl_sync_io *anchor)
 {
-	struct cl_sync_io *anchor = &cl_env_info(env)->clt_anchor;
 	struct cl_page *pg;
 	int rc;
 
@@ -815,15 +812,69 @@ int cl_io_submit_sync(const struct lu_env *env, struct cl_io *io,
 			pg->cp_sync_io = NULL;
 			cl_sync_io_note(env, anchor, 1);
 		}
-
-		/* wait for the IO to be finished. */
-		rc = cl_sync_io_wait(env, anchor, timeout);
-		cl_page_list_assume(env, io, &queue->c2_qout);
 	} else {
 		LASSERT(list_empty(&queue->c2_qout.pl_pages));
 		cl_page_list_for_each(pg, &queue->c2_qin)
 			pg->cp_sync_io = NULL;
 	}
+	RETURN(rc);
+}
+EXPORT_SYMBOL(cl_io_submit_start);
+
+/**
+ * cl_io_submit_finish() - wait for pages from cl_io_submit_start()
+ * @env: execution environment
+ * @io: pointer to a cl_io struct
+ * @queue: queue passed to cl_io_submit_start()
+ * @anchor: anchor passed to cl_io_submit_start()
+ * @timeout: Time in seconds to wait for IO completion, 0 for no limit.
+ *
+ * Return:
+ * * %0: Success
+ * * %-ERRNO: Failure
+ */
+int cl_io_submit_finish(const struct lu_env *env, struct cl_io *io,
+			struct cl_2queue *queue, struct cl_sync_io *anchor,
+			long timeout)
+{
+	int rc;
+
+	rc = cl_sync_io_wait(env, anchor, timeout);
+	cl_page_list_assume(env, io, &queue->c2_qout);
+
+	return rc;
+}
+EXPORT_SYMBOL(cl_io_submit_finish);
+
+/**
+ * cl_io_submit_sync() - submit a sync_io and wait for the IO to be finished,
+ * or error happens. If @timeout is zero, it means to wait for the IO
+ * unconditionally.
+ * @env: execution environment
+ * @io: pointer to a cl_io struct
+ * @iot: Requested transfer type (READ / WRITE)
+ * @queue: pointer to a cl_2queue struct (pages in IO operation)
+ * @timeout: Time in seconds to wait for IO completion.
+ *
+ * This is used for synchronous submission of an async IO, so the waiting is
+ * done here in this function and the IO is done when this function returns.
+ *
+ * Return:
+ * * %0: Success
+ * * %-ERRNO: Failure
+ */
+int cl_io_submit_sync(const struct lu_env *env, struct cl_io *io,
+		      enum cl_req_type iot, struct cl_2queue *queue,
+		      long timeout)
+{
+	struct cl_sync_io *anchor = &cl_env_info(env)->clt_anchor;
+	int rc;
+
+	ENTRY;
+
+	rc = cl_io_submit_start(env, io, iot, queue, anchor);
+	if (rc == 0)
+		rc = cl_io_submit_finish(env, io, queue, anchor, timeout);
 	RETURN(rc);
 }
 EXPORT_SYMBOL(cl_io_submit_sync);
@@ -1470,9 +1521,107 @@ out:
 }
 EXPORT_SYMBOL(cl_sub_dio_alloc);
 
+static inline size_t cl_ec_set_size(unsigned short k)
+{
+	return sizeof(struct cl_ec_set) + k * sizeof(struct cl_ec_slot);
+}
+
+/**
+ * cl_ec_set_get() - Find or add the tracker of an EC raid set of a read
+ * @aio: synchronous direct read
+ * @comp: lov component index of the raid set
+ * @start_off: file offset where the raid set starts
+ * @k: data stripes in the raid set
+ * @quorum: data stripes to read before the others get a soft deadline
+ *
+ * Context: the reading thread, before this stripe's RPCs are built.
+ *
+ * Return: the raid set, or NULL if it cannot be allocated
+ */
+struct cl_ec_set *cl_ec_set_get(struct cl_dio_aio *aio, unsigned int comp,
+				loff_t start_off, unsigned short k,
+				unsigned short quorum)
+{
+	struct cl_ec_hedge *hedge = aio->cda_ec_hedge;
+	struct cl_ec_set *set;
+
+	if (!hedge) {
+		OBD_ALLOC_PTR(hedge);
+		if (!hedge)
+			return NULL;
+		spin_lock_init(&hedge->ech_lock);
+		INIT_LIST_HEAD(&hedge->ech_sets);
+		aio->cda_ec_hedge = hedge;
+	}
+
+	/* the reading thread is the only one adding sets, in file order,
+	 * so a new raid set stops the walk at the previous set of its
+	 * component rather than walking every set of a large read
+	 */
+	list_for_each_entry_reverse(set, &hedge->ech_sets, ect_link) {
+		if (set->ect_comp != comp)
+			continue;
+		if (set->ect_start_off == start_off)
+			return set;
+		if (set->ect_start_off < start_off)
+			break;
+	}
+
+	OBD_ALLOC(set, cl_ec_set_size(k));
+	if (!set)
+		return NULL;
+	set->ect_comp = comp;
+	set->ect_start_off = start_off;
+	set->ect_k = k;
+	set->ect_quorum_nr = quorum;
+	spin_lock(&hedge->ech_lock);
+	list_add_tail(&set->ect_link, &hedge->ech_sets);
+	spin_unlock(&hedge->ech_lock);
+
+	return set;
+}
+EXPORT_SYMBOL(cl_ec_set_get);
+
+static void cl_ec_hedge_free(struct cl_ec_hedge *hedge)
+{
+	struct cl_ec_set *set;
+	struct cl_ec_set *tmp;
+
+	list_for_each_entry_safe(set, tmp, &hedge->ech_sets, ect_link) {
+		int i;
+
+		list_del(&set->ect_link);
+		for (i = 0; i < set->ect_k; i++)
+			OBD_FREE(set->ect_slots[i].ecs_reqs,
+				 set->ect_slots[i].ecs_nreqs *
+				 sizeof(struct ptlrpc_request *));
+		OBD_FREE(set, cl_ec_set_size(set->ect_k));
+	}
+	OBD_FREE_PTR(hedge);
+}
+
+/**
+ * cl_dio_aio_ec_reset() - Drop the EC raid sets of a restarted direct read
+ * @aio: synchronous direct read whose RPCs have all completed
+ *
+ * The restarted read times its raid sets afresh, so the quorum, start
+ * and page counts of the earlier attempt do not apply to it.
+ */
+void cl_dio_aio_ec_reset(struct cl_dio_aio *aio)
+{
+	if (aio->cda_ec_hedge) {
+		cl_ec_hedge_free(aio->cda_ec_hedge);
+		aio->cda_ec_hedge = NULL;
+	}
+}
+EXPORT_SYMBOL(cl_dio_aio_ec_reset);
+
 void cl_dio_aio_free(const struct lu_env *env, struct cl_dio_aio *aio)
 {
 	if (aio) {
+		/* every RPC has completed, so no request is referenced */
+		if (aio->cda_ec_hedge)
+			cl_ec_hedge_free(aio->cda_ec_hedge);
 		if (aio->cda_mm)
 			mmput(aio->cda_mm);
 		cl_object_put(env, aio->cda_obj);

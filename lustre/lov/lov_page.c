@@ -51,6 +51,81 @@ static int lov_page_stripe_offset(struct lov_io *lio, struct lov_stripe_md *lsm,
 }
 
 /**
+ * lov_dio_ec_set_attach() - Track the EC raid set a direct read sub-dio reads
+ * @lio: LOV IO of the read
+ * @loo: LOV object
+ * @entry: layout component index
+ * @stripe: data stripe the sub-dio reads
+ * @offset: file offset of its first page
+ * @cdp: DIO pages of the sub-dio
+ *
+ * A synchronous parallel direct read has every data stripe of a raid set
+ * in flight at once, so once most have been read, the time they took
+ * bounds how long the others should take (see cl_ec_set).  Only reads
+ * that may be abandoned at a soft deadline are tracked.
+ */
+static void lov_dio_ec_set_attach(struct lov_io *lio, struct lov_object *loo,
+				  int entry, int stripe, loff_t offset,
+				  struct cl_dio_pages *cdp)
+{
+	struct cl_sub_dio *sdio = container_of(cdp, struct cl_sub_dio,
+					       csd_dio_pages);
+	struct lov_stripe_md_entry *lsme = lov_lse(loo, entry);
+	struct lu_extent ext = { .e_start = offset, .e_end = offset + 1 };
+	struct cl_io *io = lio->lis_cl.cis_io;
+	struct cl_dio_aio *aio = io->ci_dio_aio;
+	struct cl_ec_hedge *hedge;
+	struct cl_ec_slot *slot;
+	struct cl_ec_set *set;
+	loff_t row_size;
+	loff_t start;
+	int budget;
+	int first;
+	int last;
+
+	if (io->ci_type != CIT_READ || !io->ci_cross_ec || !io->ci_ndelay ||
+	    io->ci_no_soft_tmo || !io->ci_parallel_dio || !aio ||
+	    aio->cda_is_aio || !lsme->lsme_dstripe_count ||
+	    lov_pattern(lsme->lsme_pattern) & LOV_PATTERN_PARITY)
+		return;
+
+	lov_ec_raid_set(lsme, stripe, &first, &last);
+	budget = lov_ec_set_parity_budget(lio, lio->lis_mirror_index, entry,
+					  first, &ext);
+	if (budget <= 0)
+		return;
+
+	/* the raid set starts at stripe @first of the row holding @offset;
+	 * stripe rows count from file offset 0, not from e_start
+	 */
+	row_size = (loff_t)lsme->lsme_stripe_count * lsme->lsme_stripe_size;
+	start = div64_u64(offset, row_size) * row_size +
+		(loff_t)first * lsme->lsme_stripe_size;
+
+	set = cl_ec_set_get(aio, entry, start, last - first,
+			    max(last - first - budget, 1));
+	if (!set)
+		return;
+
+	hedge = aio->cda_ec_hedge;
+	slot = &set->ect_slots[stripe - first];
+	spin_lock(&hedge->ech_lock);
+	if (!slot->ecs_pages)
+		set->ect_present++;
+	/* a stripe may take several sub-dios, e.g. one per iovec segment, and
+	 * the RPCs of an earlier one may have read it all by now
+	 */
+	if (slot->ecs_done) {
+		slot->ecs_done = 0;
+		set->ect_done--;
+	}
+	slot->ecs_pages += cdp->cdp_page_count;
+	spin_unlock(&hedge->ech_lock);
+	sdio->csd_ec_set = set;
+	sdio->csd_ec_slot = stripe - first;
+}
+
+/**
  * Lov page operations.
  */
 int lov_dio_pages_init_composite(const struct lu_env *env,
@@ -97,6 +172,7 @@ int lov_dio_pages_init_composite(const struct lu_env *env,
 
 	cdp->cdp_lov_index = lov_comp_index(entry, stripe);
 	LASSERT(cdp->cdp_lov_index != CP_LOV_INDEX_EMPTY);
+	lov_dio_ec_set_attach(lio, loo, entry, stripe, offset, cdp);
 
 	sub = lov_sub_get(env, lio, cdp->cdp_lov_index);
 	if (IS_ERR(sub))

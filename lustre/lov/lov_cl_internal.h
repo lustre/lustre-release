@@ -730,6 +730,10 @@ int   lov_io_init_released(const struct lu_env *env, struct cl_object *obj,
 struct lov_io_sub *lov_sub_get(const struct lu_env *env, struct lov_io *lio,
 			       int stripe);
 struct lov_io_sub *lov_sub_lookup(struct lov_io *lio, int index);
+int lov_ec_set_parity_budget(struct lov_io *lio, int mirror_index,
+			     int index, int first, struct lu_extent *ext);
+void lov_ec_raid_set(struct lov_stripe_md_entry *lsme, int stripe,
+		     int *first, int *last);
 struct cl_object *lov_sub_find(const struct lu_env *env, struct cl_device *dev,
 			       const struct lu_fid *fid,
 			       const struct cl_object_conf *conf);

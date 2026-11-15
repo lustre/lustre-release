@@ -1321,14 +1321,18 @@ int ptl_send_rpc(struct ptlrpc_request *request, int noreply)
 
 	CFS_FAIL_TIMEOUT(OBD_FAIL_PTLRPC_DELAY_SEND, request->rq_timeout + 5);
 
-	request->rq_sent_ns = ktime_get_real();
-	request->rq_sent = ktime_get_real_seconds();
 	/* the soft deadline counts from the send, not from waiting for a
-	 * reconnect or security context beforehand
+	 * reconnect or security context beforehand.  Under rq_lock, as
+	 * osc_ec_req_deadline() shortens the budget, and after the send also
+	 * the deadline.
 	 */
+	spin_lock(&request->rq_lock);
+	request->rq_sent_ns = ktime_get_real();
 	if (request->rq_soft_budget_us)
 		request->rq_soft_deadline =
 			ktime_add_us(ktime_get(), request->rq_soft_budget_us);
+	spin_unlock(&request->rq_lock);
+	request->rq_sent = ktime_get_real_seconds();
 	/* We give the server rq_timeout secs to process the req, and
 	 * add the network latency for our local timeout.
 	 */

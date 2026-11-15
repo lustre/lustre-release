@@ -2721,8 +2721,11 @@ static void osc_read_rtt_update(struct client_obd *cli, u32 page_count,
  * @now: its completion time
  *
  * EC reads avoid the import (lov_sub_unavailable()) for four times the
- * soft deadline of the abandoned read (at least slow_read_min_ms), or
- * until a read on it succeeds.
+ * soft deadline that the OST's own latency gave @req (at least
+ * slow_read_min_ms), or until a read on it succeeds, also if @req was
+ * abandoned at the shorter deadline of its raid set peers
+ * (osc_ec_req_deadline()), so an OST persistently slower than its peers
+ * backs off too.
  * Each further soft timeout before a successful read doubles both the
  * deadline and the hold, up to the hard timeout, so a false positive
  * under a short load spike costs little while an OST that stays slow is
@@ -2733,10 +2736,12 @@ static void osc_read_slow_mark(struct client_obd *cli,
 			       struct ptlrpc_request *req, ktime_t now)
 {
 	s64 hard_us = (req->rq_deadline - req->rq_sent) * USEC_PER_SEC;
-	s64 hold_us = 4 * max_t(s64, req->rq_soft_budget_us,
+	u32 own_us = req->rq_soft_own_us;
+	s64 hold_us = 4 * max_t(s64, own_us,
 				(s64)osc_slow_read_min_ms(cli) * USEC_PER_MSEC);
 
-	if (hard_us > 0 && hold_us > hard_us)
+	/* backed off to the hard timeout: avoid the OST that long */
+	if (hard_us > 0 && (!own_us || hold_us > hard_us))
 		hold_us = hard_us;
 	/* RPCs in flight together time out together: back off once */
 	if (!ktime_after(cli->cl_read_slow_until, now) &&
@@ -2789,6 +2794,215 @@ static u32 osc_read_soft_budget(struct client_obd *cli,
 		return 0;
 
 	return us;
+}
+
+/* Soft deadline of @req of @slot for @set, relative to the start of its
+ * read: the slow_read_pct and slow_read_min_ms of its own OSC applied to
+ * the time the quorum of the raid set took, scaled up if @slot has more
+ * pages to read than any stripe of the quorum, or 0 if its OSC has them off
+ */
+static u64 osc_ec_req_budget(struct ptlrpc_request *req, struct cl_ec_set *set,
+			     struct cl_ec_slot *slot)
+{
+	struct client_obd *cli = &req->rq_import->imp_obd->u.cli;
+	unsigned int pct = READ_ONCE(cli->cl_slow_read_pct);
+	u64 us;
+
+	if (!pct)
+		return 0;
+
+	us = ktime_us_delta(set->ect_quorum, set->ect_start) * pct / 100;
+	/* e.g. a read starting near the end of one stripe of the set.  Not
+	 * the pages of @req: the reads queued to a slow OST merge into larger
+	 * RPCs because it is slow, so that would put off its deadline.
+	 */
+	if (set->ect_quorum_pages && slot->ecs_pages > set->ect_quorum_pages)
+		us = div_u64(us * slot->ecs_pages, set->ect_quorum_pages);
+	return max_t(u64, us, (u64)osc_slow_read_min_ms(cli) * USEC_PER_MSEC);
+}
+
+/**
+ * osc_ec_req_deadline() - Bring a read's soft deadline forward
+ * @req: read RPC of a stripe of an EC raid set
+ * @set: raid set whose quorum was reached
+ * @slot: stripe of @set that @req reads
+ * @late: @req was built after the quorum was reached
+ *
+ * A request sent before the quorum gets the deadline of the raid set,
+ * with ptlrpcd woken to rearm its timer.  One not sent yet gets the time
+ * left as its budget, and one built after the quorum, e.g. queued behind
+ * others to the same OST, gets as long as its peers had, from its send.
+ *
+ * Context: cl_ec_hedge::ech_lock held
+ */
+static void osc_ec_req_deadline(struct ptlrpc_request *req,
+				struct cl_ec_set *set, struct cl_ec_slot *slot,
+				bool late)
+{
+	struct ptlrpc_request_set *rqset = NULL;
+	u64 budget = osc_ec_req_budget(req, set, slot);
+	ktime_t deadline = ktime_add_us(set->ect_start, budget);
+	s64 left_us;
+
+	if (!budget)
+		return;
+
+	left_us = late ? budget : ktime_us_delta(deadline, ktime_get());
+	/* not sent by the deadline, e.g. waiting for a security context:
+	 * count its budget from its own send, as for a late one
+	 */
+	if (left_us <= 0)
+		left_us = budget;
+	left_us = clamp_t(s64, left_us, 1, U32_MAX);
+
+	spin_lock(&req->rq_lock);
+	if (!ktime_to_ns(req->rq_sent_ns)) {
+		/* ptl_send_rpc() arms the deadline from the budget */
+		if (!req->rq_soft_budget_us ||
+		    left_us < req->rq_soft_budget_us)
+			req->rq_soft_budget_us = left_us;
+	} else if (req->rq_phase == RQ_PHASE_RPC && !req->rq_replied &&
+		   (!req->rq_soft_deadline ||
+		    ktime_before(deadline, req->rq_soft_deadline))) {
+		req->rq_soft_deadline = deadline;
+		req->rq_soft_reset = 1;
+		rqset = READ_ONCE(req->rq_set);
+	}
+	spin_unlock(&req->rq_lock);
+
+	if (rqset)
+		wake_up(&rqset->set_waitq);
+}
+
+/**
+ * osc_ec_set_check() - Give a raid set's slow stripes a soft deadline
+ * @set: EC raid set of a direct read
+ *
+ * Once every data stripe of the raid set is part of the read and enough
+ * of them were read that the parity can stand in for the rest, the rest
+ * should not take much longer than those did: they get a soft deadline of
+ * slow_read_pct percent of the time the read of the raid set has taken,
+ * at least slow_read_min_ms.  This catches an OST that is persistently
+ * slower than its peers, which its own latency estimate does not.
+ *
+ * Context: cl_ec_hedge::ech_lock held
+ */
+static void osc_ec_set_check(struct cl_ec_set *set)
+{
+	int i;
+	int j;
+
+	if (ktime_to_ns(set->ect_quorum) || set->ect_present < set->ect_k ||
+	    set->ect_done < set->ect_quorum_nr || set->ect_done == set->ect_k)
+		return;
+
+	set->ect_quorum = ktime_get();
+	for (i = 0; i < set->ect_k; i++) {
+		struct cl_ec_slot *slot = &set->ect_slots[i];
+
+		if (slot->ecs_done && slot->ecs_pages > set->ect_quorum_pages)
+			set->ect_quorum_pages = slot->ecs_pages;
+	}
+	CDEBUG(D_INODE, "EC raid set at %llu: %u/%u stripes read in %lldus\n",
+	       set->ect_start_off, set->ect_done, set->ect_k,
+	       ktime_us_delta(set->ect_quorum, set->ect_start));
+
+	for (i = 0; i < set->ect_k; i++) {
+		struct cl_ec_slot *slot = &set->ect_slots[i];
+
+		if (slot->ecs_done)
+			continue;
+		for (j = 0; j < slot->ecs_nreqs; j++)
+			if (slot->ecs_reqs[j])
+				osc_ec_req_deadline(slot->ecs_reqs[j], set,
+						    slot, false);
+	}
+}
+
+/* Track @req, a read RPC built with pages of @sdio of an EC raid set */
+static void osc_ec_set_register(struct cl_sub_dio *sdio,
+				struct ptlrpc_request *req)
+{
+	struct cl_ec_hedge *hedge = sdio->csd_ll_aio->cda_ec_hedge;
+	struct cl_ec_set *set = sdio->csd_ec_set;
+	struct cl_ec_slot *slot = &set->ect_slots[sdio->csd_ec_slot];
+	int i;
+
+	spin_lock(&hedge->ech_lock);
+	if (!ktime_to_ns(set->ect_start))
+		set->ect_start = ktime_get();
+	osc_ec_set_check(set);
+	for (i = 0; i < slot->ecs_nreqs; i++)
+		if (!slot->ecs_reqs[i])
+			break;
+	if (i == slot->ecs_nreqs) {
+		struct ptlrpc_request **reqs;
+		int nr = max(2 * slot->ecs_nreqs, 4);
+
+		/* a stripe may need more RPCs than were expected */
+		OBD_ALLOC_GFP(reqs, nr * sizeof(*reqs), GFP_ATOMIC);
+		if (reqs) {
+			if (slot->ecs_nreqs) {
+				memcpy(reqs, slot->ecs_reqs,
+				       slot->ecs_nreqs * sizeof(*reqs));
+				OBD_FREE(slot->ecs_reqs,
+					 slot->ecs_nreqs * sizeof(*reqs));
+			}
+			slot->ecs_reqs = reqs;
+			slot->ecs_nreqs = nr;
+		}
+	}
+	/* an untracked RPC only misses an earlier deadline */
+	if (i < slot->ecs_nreqs)
+		slot->ecs_reqs[i] = ptlrpc_request_addref(req);
+	/* built once its peers reached the quorum */
+	if (ktime_to_ns(set->ect_quorum))
+		osc_ec_req_deadline(req, set, slot, true);
+	spin_unlock(&hedge->ech_lock);
+}
+
+/**
+ * osc_ec_set_complete() - Account a read RPC of an EC raid set's stripe
+ * @sdio: sub-dio the pages belong to
+ * @req: the read RPC
+ * @pages: pages of @sdio it read
+ * @rc: its result
+ * @last: last call for @req and @sdio, drop its reference
+ *
+ * A stripe is read when all of its pages are, by any of its RPCs.
+ */
+static void osc_ec_set_complete(struct cl_sub_dio *sdio,
+				struct ptlrpc_request *req, u32 pages,
+				int rc, bool last)
+{
+	struct cl_ec_hedge *hedge = sdio->csd_ll_aio->cda_ec_hedge;
+	struct cl_ec_set *set = sdio->csd_ec_set;
+	struct cl_ec_slot *slot = &set->ect_slots[sdio->csd_ec_slot];
+	bool put = false;
+	int i;
+
+	spin_lock(&hedge->ech_lock);
+	for (i = 0; last && i < slot->ecs_nreqs; i++) {
+		if (slot->ecs_reqs[i] == req) {
+			slot->ecs_reqs[i] = NULL;
+			put = true;
+			break;
+		}
+	}
+	if (rc)
+		slot->ecs_failed = 1;
+	else
+		slot->ecs_pages_read += pages;
+	if (!slot->ecs_failed && !slot->ecs_done &&
+	    slot->ecs_pages_read >= slot->ecs_pages) {
+		slot->ecs_done = 1;
+		set->ect_done++;
+		osc_ec_set_check(set);
+	}
+	spin_unlock(&hedge->ech_lock);
+
+	if (put)
+		ptlrpc_req_put(req);
 }
 
 static int brw_interpret(const struct lu_env *env,
@@ -2940,6 +3154,23 @@ static int brw_interpret(const struct lu_env *env,
 			spin_unlock(&cli->cl_loi_list_lock);
 		}
 	}
+	/* before the extents finish and their sub-dios may be freed; the
+	 * extents of one sub-dio are next to each other in the RPC
+	 */
+	list_for_each_entry(ext, &aa->aa_exts, oe_link) {
+		struct osc_extent *next;
+
+		if (!ext->oe_csd || !ext->oe_csd->csd_ec_set ||
+		    !ext->oe_soft_tmo)
+			continue;
+		next = ext->oe_link.next == &aa->aa_exts ? NULL :
+		       list_next_entry(ext, oe_link);
+		/* a direct I/O extent has one page at each index */
+		osc_ec_set_complete(ext->oe_csd, req,
+				    ext->oe_end - ext->oe_start + 1, rc,
+				    !next || next->oe_csd != ext->oe_csd);
+	}
+
 	list_for_each_entry_safe(ext, tmp, &aa->aa_exts, oe_link) {
 		list_del_init(&ext->oe_link);
 		osc_extent_finish(env, ext, 1,
@@ -3247,6 +3478,19 @@ int osc_build_rpc(const struct lu_env *env, struct client_obd *cli,
 	}
 	CFS_FAIL_TIMEOUT(OBD_FAIL_OSC_DELAY_IO, cfs_fail_val);
 
+	/* the budget from its own latency estimate, kept for the slow hold
+	 * when a raid set's peer deadline lowers rq_soft_budget_us
+	 */
+	req->rq_soft_own_us = req->rq_soft_budget_us;
+	/* track the RPC for each EC raid set stripe it reads */
+	list_for_each_entry(ext, &aa->aa_exts, oe_link) {
+		struct cl_sub_dio *sdio = ext->oe_csd;
+
+		if (sdio && sdio->csd_ec_set && ext->oe_soft_tmo &&
+		    (ext->oe_link.prev == &aa->aa_exts ||
+		     list_prev_entry(ext, oe_link)->oe_csd != sdio))
+			osc_ec_set_register(sdio, req);
+	}
 	ptlrpcd_add_req(req);
 	rc = 0;
 	EXIT;

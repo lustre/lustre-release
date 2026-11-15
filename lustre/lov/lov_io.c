@@ -747,8 +747,8 @@ static bool lov_sub_loaded(struct lovsub_object *los, u32 pages)
 /* The stripes [*@first, *@last) of the raid set that holds @stripe; a
  * component without parity is one set.
  */
-static void lov_ec_raid_set(struct lov_stripe_md_entry *lsme, int stripe,
-			    int *first, int *last)
+void lov_ec_raid_set(struct lov_stripe_md_entry *lsme, int stripe,
+		     int *first, int *last)
 {
 	struct ec_split_comp sc;
 	int base = 0;
@@ -785,8 +785,8 @@ static void lov_ec_raid_set(struct lov_stripe_md_entry *lsme, int stripe,
  * Return: the smallest number of usable parity stripes of the raid set in
  * the rows @ext touches, 0 if it cannot be determined
  */
-static int lov_ec_set_parity_budget(struct lov_io *lio, int mirror_index,
-				    int index, int first, struct lu_extent *ext)
+int lov_ec_set_parity_budget(struct lov_io *lio, int mirror_index,
+			     int index, int first, struct lu_extent *ext)
 {
 	struct lov_object *lov = lio->lis_object;
 	struct lov_stripe_md_entry *lsme = lov_lse(lov, index);
@@ -1074,6 +1074,7 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 	bool skipped_parity = false;
 	bool ec_degraded = false;
 	bool ec_wait = false;
+	int degraded = -1;
 	bool parity_ok;
 	int data_mirrors = 0;
 	int index = -ENOENT;
@@ -1300,13 +1301,18 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 			route = lov_ec_io_route(lio, mirror,
 						lov_io_top_file_size(env, obj),
 						&busy);
-			io->ci_no_soft_tmo = busy;
+			/* a read that cannot switch to CIT_EC_RD gets no
+			 * soft deadline
+			 */
+			io->ci_no_soft_tmo = busy || io->ci_no_ec_switch;
 			if (route == LOV_EC_RECONSTRUCT) {
 				CDEBUG(D_VFSTRACE,
 				       DFID" mirror %d: unavailable stripe in [%llu, %llu)\n",
 				       PFID(lu_object_fid(lov2lu(obj))), mirror,
 				       lio->lis_pos, lio->lis_endpos);
 				ec_degraded = true;
+				if (degraded < 0)
+					degraded = mirror;
 				continue;
 			}
 			ec_wait = route == LOV_EC_WAIT;
@@ -1318,7 +1324,17 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 		}
 	} /* each mirror */
 
-	if (i == comp->lo_mirror_count) {
+	if (i == comp->lo_mirror_count && ec_degraded && io->ci_no_ec_switch) {
+		/* no intact mirror, and CIT_EC_RD would decrypt the data:
+		 * read the first degraded mirror and wait for its stripes
+		 */
+		CDEBUG(D_VFSTRACE, DFID" no intact mirror, wait for mirror %d\n",
+		       PFID(lu_object_fid(lov2lu(obj))), degraded);
+		index = degraded;
+		ec_wait = true;
+		io->ci_no_soft_tmo = 1;
+		io->ci_ndelay = 0;
+	} else if (i == comp->lo_mirror_count) {
 		/* no intact mirror: reconstruct now, without the FLR backoff */
 		if (ec_degraded) {
 			CDEBUG(D_VFSTRACE,
@@ -1415,10 +1431,17 @@ ndelay_retry:
 		    io->ci_cross_ec) {
 			CDEBUG(D_VFSTRACE, DFID " switch to CIT_EC_RD\n",
 			       PFID(lu_object_fid(lov2lu(obj))));
-			io->ci_switch_ec_io = 1;
-			io->ci_need_restart = 1;
-			io->ci_ndelay_tried = 0;
-			RETURN(-ENODATA);
+			/* an O_CIPHERTEXT read with the key loaded cannot be
+			 * rebuilt from parity: stay in the mirror rounds
+			 */
+			if (!io->ci_no_ec_switch) {
+				io->ci_switch_ec_io = 1;
+				io->ci_need_restart = 1;
+				io->ci_ndelay_tried = 0;
+				RETURN(-ENODATA);
+			}
+			CDEBUG(D_VFSTRACE, DFID " cannot switch to CIT_EC_RD\n",
+			       PFID(lu_object_fid(lov2lu(obj))));
 		}
 	}
 	++io->ci_ndelay_tried;
@@ -2756,6 +2779,41 @@ static int lov_ec_decrypt_page(struct cl_page *clpage)
 	return 0;
 }
 
+/* survivor stripe read submitted by lov_ec_read_stripe_pages() */
+struct lov_ec_stripe_rd {
+	struct cl_sync_io	esr_anchor;
+	struct lov_io_sub	*esr_sub;
+	int			esr_stripe;	/* physical stripe index */
+	bool			esr_ciphertext;	/* decrypted after recovery */
+	bool			esr_submitted;
+};
+
+/* the read of a survivor stripe failed: reconstruct its pages instead */
+static void lov_ec_read_stripe_err(const struct lu_env *env, struct cl_io *io,
+				   struct lov_layout_raid0 *r0,
+				   struct lov_ec_stripe_rd *srd, int nfolios,
+				   struct cl_page **out_pages,
+				   enum ec_data_pg_state *out_states)
+{
+	struct lov_thread_info *lti = lov_env_info(srd->esr_sub->sub_env);
+	struct cl_2queue *queue = &lti->lti_cl2q;
+	int j;
+
+	r0->lo_sub[srd->esr_stripe]->lso_status = LSS_READ_ERR;
+	srd->esr_sub->sub_ec_err = true;
+	/* EC_DPG_READ cl_pages read error, move them to ec_page_list */
+	cl_page_list_splice(&queue->c2_qin, &io->u.ci_ec.ec_page_list);
+	cl_page_list_splice(&queue->c2_qout, &io->u.ci_ec.ec_page_list);
+	cl_2queue_fini(env, queue);
+	for (j = 0; j < nfolios; j++) {
+		if (out_states[j] == EC_DPG_READ) {
+			out_pages[j]->cp_ciphertext = 0;
+			out_pages[j]->cp_ec_recovery = 1;
+			out_states[j] = EC_DPG_ERROR;
+		}
+	}
+}
+
 /**
  * lov_ec_readable_sub() - get the sub-IO to read an EC data stripe with
  * @lio: LOV I/O structure
@@ -2784,11 +2842,67 @@ static struct lov_io_sub *lov_ec_readable_sub(struct lov_io *lio, int comp_i,
 }
 
 /**
- * lov_ec_read_stripe_pages() - read all pages for one data stripe across all
- * page positions in a recovery group.
+ * lov_ec_read_stripe_finish() - wait for a survivor stripe read
+ * @env: lu_env context
+ * @lio: LOV I/O structure
+ * @comp_i: composite layout component index
+ * @srd: read submitted by lov_ec_read_stripe_pages()
+ * @nfolios: number of page positions
+ * @out_pages: array[nfolios] of cl_page pointers of the stripe
+ * @out_states: array[nfolios] of page states of the stripe
+ * @dlist: cl_page_list the pages read are moved to
  *
- * Submits all pages for one stripe in a single
- * cl_io_submit_sync call instead of one per page.
+ * All survivor stripes of a recovery group are submitted before any is
+ * waited for, so they are read in parallel.
+ */
+static void lov_ec_read_stripe_finish(const struct lu_env *env,
+				      struct lov_io *lio, int comp_i,
+				      struct lov_ec_stripe_rd *srd, int nfolios,
+				      struct cl_page **out_pages,
+				      enum ec_data_pg_state *out_states,
+				      struct cl_page_list *dlist)
+{
+	struct lov_io_sub *sub = srd->esr_sub;
+	struct cl_io *io = lio->lis_cl.cis_io;
+	struct cl_2queue *queue;
+	int rc;
+	int j;
+
+	if (!srd->esr_submitted)
+		return;
+	srd->esr_submitted = false;
+	queue = &lov_env_info(sub->sub_env)->lti_cl2q;
+
+	rc = cl_io_submit_finish(sub->sub_env, &sub->sub_io, queue,
+				 &srd->esr_anchor, 0);
+	if (rc) {
+		lov_ec_read_stripe_err(env, io, lov_r0(lio->lis_object, comp_i),
+				       srd, nfolios, out_pages, out_states);
+		return;
+	}
+
+	/* Success: pages are in c2_qout, assumed.  Splice to dlist.  The
+	 * pages of an encrypted file become uptodate once decrypted.
+	 */
+	for (j = 0; j < nfolios; j++) {
+		if (out_states[j] != EC_DPG_READ)
+			continue;
+		out_pages[j]->cp_ciphertext = 0;
+		if (!srd->esr_ciphertext)
+			folio_mark_uptodate(out_pages[j]->cp_folio);
+	}
+	cl_page_list_splice(&queue->c2_qin, dlist);
+	cl_page_list_splice(&queue->c2_qout, dlist);
+	cl_2queue_fini(env, queue);
+}
+
+/**
+ * lov_ec_read_stripe_pages() - start reading all pages for one data stripe
+ * across all page positions in a recovery group.
+ *
+ * Submits all pages for one stripe in a single batch, without waiting, so
+ * the stripes of a recovery group are read in parallel and then finished
+ * by lov_ec_read_stripe_finish().
  *
  * @env:        lu_env context
  * @lio:        LOV I/O structure
@@ -2803,11 +2917,11 @@ static struct lov_io_sub *lov_ec_readable_sub(struct lov_io *lio, int comp_i,
  *		the OST, to decrypt them after recovery
  * @out_pages:  array[nfolios] of cl_page pointers (output)
  * @out_states: array[nfolios] of page states (output)
- * @dlist:	cl_page_list for pages that need reading (output)
+ * @srd:	read state of the stripe for lov_ec_read_stripe_finish()
  *
  * Returns 0 on success. Pages in state of EC_DPG_UPTODATE are assumed (owned)
- * in out_pages[], pages in state of EC_DPG_READ are owned in dlist, and pages
- * in state of EC_DPG_ERROR are owned in ec_page_list. Vmpages can be accessed
+ * in out_pages[], pages in state of EC_DPG_READ are being read, and pages in
+ * state of EC_DPG_ERROR are owned in ec_page_list. Vmpages can be accessed
  * via out_pages[]->cp_folio.  Returns -ENODATA, with io->ci_need_restart set,
  * if another reader is recovering a page, which is then referenced in
  * ec_wait_page for vvp_io_ec_rd_iter_fini() to wait on.
@@ -2821,7 +2935,7 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 			 bool need_deferred_decrypt,
 			 struct cl_page **out_pages,
 			 enum ec_data_pg_state *out_states,
-			 struct cl_page_list *dlist)
+			 struct lov_ec_stripe_rd *srd)
 {
 	struct lov_object *lov = lio->lis_object;
 	struct cl_object *obj = lov2cl(lov);
@@ -2902,6 +3016,15 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 		/* drop vmpage refcount added by get_folio_grab() */
 		folio_put(folio);
 
+		/* a readahead page is not marked Uptodate until it is used,
+		 * but its data is good once its read completed, which taking
+		 * the page lock waited for
+		 */
+		if (!folio_test_uptodate(folio) && clpage->cp_defer_uptodate) {
+			clpage->cp_ra_used = 1;
+			folio_mark_uptodate(folio);
+		}
+
 		if (folio_test_uptodate(folio)) {
 			out_states[j] = EC_DPG_UPTODATE;
 		} else if (!sub) {
@@ -2918,7 +3041,9 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 	if (need_read == 0)
 		RETURN(0);
 
-	/* Phase 2: submit all READ pages in one batch */
+	/* Phase 2: submit all READ pages in one batch, completed by
+	 * lov_ec_read_stripe_finish() once every stripe is submitted
+	 */
 	queue = &lov_env_info(sub->sub_env)->lti_cl2q;
 	cl_2queue_init(queue);
 	for (j = 0; j < nfolios; j++) {
@@ -2932,38 +3057,17 @@ lov_ec_read_stripe_pages(const struct lu_env *env, struct lov_io *lio,
 		if (out_states[j] == EC_DPG_READ)
 			out_pages[j]->cp_ciphertext = need_deferred_decrypt;
 
-	rc = cl_io_submit_sync(sub->sub_env, &sub->sub_io,
-			       CRT_READ, queue, 0);
-	for (j = 0; j < nfolios; j++)
-		if (out_states[j] == EC_DPG_READ)
-			out_pages[j]->cp_ciphertext = 0;
-
+	srd->esr_sub = sub;
+	srd->esr_stripe = stripe;
+	srd->esr_ciphertext = need_deferred_decrypt;
+	rc = cl_io_submit_start(sub->sub_env, &sub->sub_io, CRT_READ, queue,
+				&srd->esr_anchor);
 	if (rc) {
-		r0->lo_sub[stripe]->lso_status = LSS_READ_ERR;
-		sub->sub_ec_err = true;
-		/* EC_DPG_READ cl_pages read error, move them to ec_page_list */
-		cl_page_list_splice(&queue->c2_qin, &io->u.ci_ec.ec_page_list);
-		cl_page_list_splice(&queue->c2_qout, &io->u.ci_ec.ec_page_list);
-		cl_2queue_fini(env, queue);
-		for (j = 0; j < nfolios; j++) {
-			if (out_states[j] == EC_DPG_READ) {
-				out_pages[j]->cp_ec_recovery = 1;
-				out_states[j] = EC_DPG_ERROR;
-			}
-		}
+		lov_ec_read_stripe_err(env, io, r0, srd, nfolios, out_pages,
+				       out_states);
 		RETURN(0); /* not fatal, can try parity */
 	}
-
-	/* Success: pages are in c2_qout, assumed.  Splice to dlist and NULL
-	 * out_pages
-	 */
-	for (j = 0; j < nfolios; j++) {
-		if (out_states[j] == EC_DPG_READ && !need_deferred_decrypt)
-			folio_mark_uptodate(out_pages[j]->cp_folio);
-	}
-	cl_page_list_splice(&queue->c2_qin, dlist);
-	cl_page_list_splice(&queue->c2_qout, dlist);
-	cl_2queue_fini(env, queue);
+	srd->esr_submitted = true;
 
 	RETURN(0);
 
@@ -3972,6 +4076,8 @@ static int lov_io_ec_rd_start(const struct lu_env *env,
 
 	int err_nr = 0;				/* # of missing data chunks */
 
+	struct lov_ec_stripe_rd *srds = NULL;
+	unsigned int srds_count = 0;
 	struct cl_page **all_pages = NULL;
 	enum ec_data_pg_state *all_states = NULL;
 	unsigned int array_count = 0;
@@ -4168,11 +4274,13 @@ static int lov_io_ec_rd_start(const struct lu_env *env,
 		array_count = nfolios * dcount;
 		OBD_ALLOC_PTR_ARRAY_LARGE(all_pages, array_count);
 		OBD_ALLOC_PTR_ARRAY_LARGE(all_states, array_count);
-		if (!all_pages || !all_states)
+		OBD_ALLOC_PTR_ARRAY(srds, dcount);
+		srds_count = dcount;
+		if (!all_pages || !all_states || !srds)
 			GOTO(out_err, rc = -ENOMEM);
 
-		/* Read all pages per stripe: one cl_io_submit_sync per
-		 * stripe with all nfolios pages.  Arrays indexed as
+		/* Read all pages of all stripes, submitted together and
+		 * then waited for.  Arrays indexed as
 		 * [stripe * nfolios + page_pos].
 		 */
 		for (k = 0; k < dcount; k++) {
@@ -4182,7 +4290,7 @@ static int lov_io_ec_rd_start(const struct lu_env *env,
 					need_deferred_decrypt,
 					&all_pages[k * nfolios],
 					&all_states[k * nfolios],
-					&dlist);
+					&srds[k]);
 			if (rc) {
 				/* -EAGAIN/-ENODATA: the IO is restarted */
 				if (rc != -EAGAIN && rc != -ENODATA)
@@ -4191,9 +4299,18 @@ static int lov_io_ec_rd_start(const struct lu_env *env,
 					      PFID(lu_object_fid(lov2lu(lov))),
 					      k, rc);
 				io->u.ci_ec.ec_recovery_failed = true;
-				GOTO(rg_cleanup, rc);
+				break;
 			}
 		}
+		/* wait for every stripe submitted, even after an error */
+		for (k = 0; k < dcount; k++)
+			lov_ec_read_stripe_finish(env, lio, index, &srds[k],
+						  nfolios,
+						  &all_pages[k * nfolios],
+						  &all_states[k * nfolios],
+						  &dlist);
+		if (rc)
+			GOTO(rg_cleanup, rc);
 
 		/* Populate err_array from batch read states.  A stripe with
 		 * any ERROR page is unavailable.
@@ -4450,12 +4567,15 @@ rg_cleanup:
 		all_states = NULL;
 		OBD_FREE_PTR_ARRAY_LARGE(all_pages, array_count);
 		all_pages = NULL;
+		OBD_FREE_PTR_ARRAY(srds, srds_count);
+		srds = NULL;
 		/* batch scope */
 	} /* for each recovery group */
 
 out_err:
 	OBD_FREE_PTR_ARRAY_LARGE(all_states, array_count);
 	OBD_FREE_PTR_ARRAY_LARGE(all_pages, array_count);
+	OBD_FREE_PTR_ARRAY(srds, srds_count);
 	/* If bail out in the middle of recovery, we need to cleanup everything,
 	 * including kunmap data and parity pages, release them.
 	 *

@@ -72,6 +72,20 @@ meanwhile.
 Each further abandoned read before a successful one doubles both the
 deadline and the time the OST is avoided, up to the adaptive timeout, so
 an OST that stays slow is probed less and less often.
+.PP
+A synchronous parallel direct read that covers every data stripe of an
+EC raid set also compares the stripes with each other.
+Once enough of them are read that the parity can stand in for the rest,
+the reads of the rest get a soft deadline of
+.I PERCENT
+percent of the time those took since the first read of the raid set
+was sent, at least
+.BR slow_read_min_ms ,
+so an OST that is persistently slower than its peers is read around even
+though its own latency estimate has grown to match it.
+An OST whose read misses this deadline is avoided as when it misses its
+own: for four times the soft deadline of its own latency estimate.
+This deadline does not double.
 An OST that is down is disconnected by the client, and reads are routed
 around it at once whatever the value of this parameter.
 .PP
@@ -91,8 +105,12 @@ bucket that holds the median.
 .PP
 Reads issued by a reconstruction itself are never abandoned, and neither
 are reads whose error could not be retried: an asynchronous direct read,
-or a direct read of a plain mirrored file, including a buffered read that
-hybrid I/O makes direct.
+a direct read of a plain mirrored file, including a buffered read that
+hybrid I/O makes direct, or an
+.B O_CIPHERTEXT
+direct read of an EC file with the encryption key loaded, which cannot
+be rebuilt from parity without decrypting it.
+The read of a page fault is not abandoned either.
 A slow OST is skipped only when the parity can stand in for every
 unavailable stripe of its raid set; otherwise the read waits for it.
 A read that no in-sync parity covers is served like a plain mirror's, and
