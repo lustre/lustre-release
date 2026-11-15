@@ -703,7 +703,7 @@ kefalnd_map_tx(struct kefa_ni *efa_ni, struct kefa_tx *tx,
 		goto unmap_dma;
 	}
 
-	fmr_nsegs = ib_map_mr_sg(tx->fmr->mr, tx->frags, tx->nfrags, 0,
+	fmr_nsegs = ib_map_mr_sg(tx->fmr->mr, tx->frags, sg_nsegs, NULL,
 				 PAGE_SIZE);
 	if (unlikely(fmr_nsegs != sg_nsegs)) {
 		EFA_DEV_ERR(efa_dev, "Failed to map MR, %d/%d elements\n",
