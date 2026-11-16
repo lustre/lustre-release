@@ -2681,6 +2681,7 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 	}
 
 	if (ext == NULL) {
+restart_find:
 		tmp = (1 << cli->cl_chunkbits) + cli->cl_grant_extent_tax;
 
 		/* try to find new extent to cover this page */
@@ -2703,7 +2704,6 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 				grants = tmp;
 		}
 
-restart_find:
 		tmp = grants;
 		if (rc == 0) {
 			ext = osc_extent_find(env, osc, index, &tmp);
@@ -2727,28 +2727,33 @@ restart_find:
 		LASSERT((oap->oap_brw_flags & OBD_BRW_FROM_GRANT) != 0);
 
 		osc_object_lock(osc);
-		if (ext->oe_state != OES_ACTIVE) {
-			if (ext->oe_state == OES_CACHE) {
-				osc_extent_state_set(ext, OES_ACTIVE);
-				osc_update_pending(osc, OBD_BRW_WRITE,
-						   -ext->oe_nr_pages);
-				list_del_init(&ext->oe_link);
-			} else {
-				osc_object_unlock(osc);
-				osc_extent_get(ext);
-				osc_extent_release(env, ext, IO_PRIO_NORMAL);
-				oio->oi_active = NULL;
+		if (ext->oe_state == OES_CACHE) {
+			osc_extent_state_set(ext, OES_ACTIVE);
+			osc_update_pending(osc, OBD_BRW_WRITE,
+					   -ext->oe_nr_pages);
+			list_del_init(&ext->oe_link);
+		}
+		if ((CFS_FAIL_CHECK(OBD_FAIL_OSC_EXTENT_RESTART) &&
+		     ext->oe_nr_pages > 0) ||
+		    ext->oe_state != OES_ACTIVE) {
+			osc_object_unlock(osc);
+			osc_extent_get(ext);
+			osc_extent_release(env, ext, IO_PRIO_NORMAL);
+			oio->oi_active = NULL;
 
-				/* Waiting for IO finished.  */
-				rc = osc_extent_wait(env, ext, OES_INV, true);
-				osc_extent_put(env, ext);
-				if (rc < 0) {
-					osc_exit_cache(cli, oap);
-					RETURN(rc);
-				}
+			/* @ext cannot be written while we hold its pages */
+			osc_io_commit_batch(env, io, osc, PAGE_SIZE, cb);
 
-				GOTO(restart_find, rc);
-			}
+			/* Waiting for IO finished.  */
+			rc = osc_extent_wait(env, ext, OES_INV, true);
+			osc_extent_put(env, ext);
+			osc_exit_cache(cli, oap);
+			if (rc < 0)
+				RETURN(rc);
+
+			grants = 0;
+			ext = NULL;
+			GOTO(restart_find, rc);
 		}
 
 		if (ext->oe_nr_pages == 0)

@@ -454,6 +454,7 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_OSC_MARK_COMPRESSED		0x419
 #define OBD_FAIL_OSC_NO_FLUSH			0x41a
 #define OBD_FAIL_OSC_MAINT_NO_DRAINED		0x41b
+#define OBD_FAIL_OSC_EXTENT_RESTART		0x41d
 
 #define OBD_FAIL_PTLRPC                  0x500
 #define OBD_FAIL_PTLRPC_ACK              0x501

@@ -13605,6 +13605,30 @@ test_64k() {
 }
 run_test 64k "grant of writes the OST refuses before preparing them"
 
+test_64l() {
+	[[ $PARALLEL == "yes" ]] && skip "skip parallel run"
+
+	local pgsz=$(get_page_size client)
+	local fl
+
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
+
+	# The second page joins the extent the first page started, so it
+	# reserves no grant; force that extent to be restarted.  Skip the
+	# first page, which holds a new extent with no pages yet.
+	#define OBD_FAIL_OSC_EXTENT_RESTART 0x41d
+	#define CFS_FAIL_SKIP               0x20000000
+	$LCTL set_param fail_loc=0xa000041d fail_val=1
+	stack_trap "$LCTL set_param fail_loc=0"
+	dd if=/dev/zero of=$DIR/$tfile bs=$((pgsz * 2)) count=1 ||
+		error "write failed"
+
+	fl=$($LCTL get_param -n fail_loc)
+	(( (fl & 0x40000000) != 0 )) ||
+		error "extent restart was not forced (fail_loc=$fl)"
+}
+run_test 64l "extent restart reserves grant again"
+
 # bug 1414 - set/get directories' stripe info
 test_65a() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
