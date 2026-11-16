@@ -26,7 +26,14 @@ ALWAYS_EXCEPT+="                14b     21b"
 [ "$SLOW" = "no" ] && EXCEPT_SLOW="21b "
 
 build_test_filter
+
+# A lost client can hold recovery past 9 * RECOVERY_TIMEOUT, and the hard
+# limit then evicts the clients still replaying
+HARD_OPT=recovery_time_hard=$((TIMEOUT * 9))
+MDS_MOUNT_OPTS=$(csa_add "$MDS_MOUNT_OPTS" -o $HARD_OPT)
+OST_MOUNT_OPTS=$(csa_add "$OST_MOUNT_OPTS" -o $HARD_OPT)
 check_and_setup_lustre
+set_recovery_timeout
 
 MOUNTED=$(mounted_lustre_filesystems)
 if ! $(echo $MOUNTED' ' | grep -w -q $MOUNT2' '); then
