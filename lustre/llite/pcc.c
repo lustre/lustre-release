@@ -1483,6 +1483,7 @@ static void pcc_inode_init(struct pcc_inode *pcci, struct ll_inode_info *lli)
 	atomic_set(&pcci->pcci_active_ios, 0);
 	atomic_set(&pcci->pcci_mmap_waiters, 0);
 	pcci->pcci_detach_pending = false;
+	pcci->pcci_detaching = false;
 	init_waitqueue_head(&pcci->pcci_waitq);
 }
 
@@ -2459,15 +2460,72 @@ static inline void pcc_inode_detach_put(struct inode *inode)
 	pcc_inode_put(pcci);
 }
 
+/*
+ * Wait for all active I/Os on the PCC copy to finish before detaching the
+ * file from PCC. Called with pcc_inode_lock() held.
+ *
+ * Do not wait with pcc_inode_lock() held. pcc_file_mmap() and pcc_vm_close()
+ * take it with mmap_lock held for write, so that wait may deadlock:
+ *
+ * P1: PCC read holds an active I/O, faults on its user buffer and
+ *     waits for mmap_lock (read) queued behind P2.
+ * P2: mmap() holds mmap_lock (write) and waits for pcc_inode_lock().
+ * P3: this detach holds pcc_inode_lock() and waits for the active I/Os.
+ *
+ * Set @pcci_detaching so that no new I/O is started on the PCC copy, and
+ * wait without pcc_inode_lock(). If another thread is already waiting to
+ * detach the file, wait for it to finish instead.
+ *
+ * Return false if there is no active I/O and no other thread is waiting to
+ * detach the file, with pcc_inode_lock() held all the time. Otherwise return
+ * true after the wait with pcc_inode_lock() held again, and the caller should
+ * check the PCC state again, as it may have changed meanwhile.
+ */
+static bool pcc_inode_detach_wait(struct inode *inode, struct pcc_inode *pcci)
+{
+	bool detaching = pcci->pcci_detaching;
+
+	if (!detaching && atomic_read(&pcci->pcci_active_ios) == 0)
+		return false;
+
+	CDEBUG(D_CACHE, DFID" wait to detach for active IOs: %d detaching: %d\n",
+	       PFID(ll_inode2fid(inode)), atomic_read(&pcci->pcci_active_ios),
+	       detaching);
+
+	WRITE_ONCE(pcci->pcci_detaching, true);
+	pcc_inode_get(pcci);
+	pcc_inode_unlock(inode);
+
+	if (detaching)
+		wait_event_idle(pcci->pcci_waitq,
+				!READ_ONCE(pcci->pcci_detaching));
+	else
+		wait_event_idle(pcci->pcci_waitq,
+				atomic_read(&pcci->pcci_active_ios) == 0);
+
+	pcc_inode_lock(inode);
+	if (!detaching) {
+		WRITE_ONCE(pcci->pcci_detaching, false);
+		wake_up_all(&pcci->pcci_waitq);
+	}
+	pcc_inode_put(pcci);
+
+	return true;
+}
+
 void pcc_layout_invalidate(struct inode *inode)
 {
 	struct pcc_inode *pcci;
 
 	ENTRY;
 	pcc_inode_lock(inode);
+again:
 	pcci = ll_i2pcci(inode);
 	if (pcci && pcc_inode_has_layout(pcci)) {
 		LASSERT(atomic_read(&pcci->pcci_refcount) > 0);
+
+		if (pcc_inode_detach_wait(inode, pcci))
+			goto again;
 
 		CDEBUG(D_CACHE, "Invalidate "DFID" layout gen %d\n",
 		       PFID(&ll_i2info(inode)->lli_fid), pcci->pcci_layout_gen);
@@ -2557,21 +2615,25 @@ again:
 		     (iot == PIT_WRITE || iot == PIT_SETATTR)) ||
 		    (pcci->pcci_detach_pending &&
 		     atomic_read(&pcci->pcci_active_ios) == 0)) {
+			if (pcc_inode_detach_wait(inode, pcci))
+				goto again;
 			/* Detach from PCC. Fall back to normal I/O path */
 			*cached = false;
 			pcc_inode_detach_put(inode);
-		} else if (pcci->pcci_detach_pending ||
+		} else if (pcci->pcci_detach_pending || pcci->pcci_detaching ||
 			   atomic_read(&pcci->pcci_mmap_waiters) > 0) {
 			/*
-			 * A fault is waiting for the active I/Os to finish,
-			 * see pcc_mmap_ios_backoff(). Do not start a new one,
-			 * otherwise the fault may be starved.
+			 * A fault or a detach is waiting for the active I/Os to
+			 * finish, see pcc_mmap_ios_backoff() and
+			 * pcc_inode_detach_wait(). Do not start a new one,
+			 * otherwise it may be starved.
 			 */
 			pcc_inode_get(pcci);
 			pcc_inode_unlock(inode);
 			wait_event_idle(pcci->pcci_waitq,
 				atomic_read(&pcci->pcci_active_ios) == 0 &&
-				atomic_read(&pcci->pcci_mmap_waiters) == 0);
+				atomic_read(&pcci->pcci_mmap_waiters) == 0 &&
+				!READ_ONCE(pcci->pcci_detaching));
 			pcc_inode_lock(inode);
 			pcc_inode_put(pcci);
 			goto again;
@@ -3266,12 +3328,13 @@ static int pcc_mmap_ios_backoff(struct inode *inode, struct pcc_inode *pcci,
 	struct pcc_vma *pccv = (struct pcc_vma *)vmf->vma->vm_private_data;
 	struct file *file;
 
-	if (atomic_read(&pcci->pcci_active_ios) == 0)
+	if (atomic_read(&pcci->pcci_active_ios) == 0 && !pcci->pcci_detaching)
 		return 0;
 
-	CDEBUG(D_CACHE, DFID" back off fault flags %#x for active IOs: %d\n",
+	CDEBUG(D_CACHE,
+	       DFID" back off fault %#x for active IOs: %d detaching: %d\n",
 	       PFID(ll_inode2fid(inode)), (unsigned int)vmf->flags,
-	       atomic_read(&pcci->pcci_active_ios));
+	       atomic_read(&pcci->pcci_active_ios), pcci->pcci_detaching);
 
 	if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
 	    (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)) {
@@ -3305,10 +3368,12 @@ static int pcc_mmap_ios_backoff(struct inode *inode, struct pcc_inode *pcci,
 	mmap_read_unlock(vmf->vma->vm_mm);
 
 	pcc_inode_lock(inode);
-	while (atomic_read(&pcci->pcci_active_ios) > 0) {
+	while (atomic_read(&pcci->pcci_active_ios) > 0 ||
+	       pcci->pcci_detaching) {
 		pcc_inode_unlock(inode);
 		wait_event_idle(pcci->pcci_waitq,
-				atomic_read(&pcci->pcci_active_ios) == 0);
+				atomic_read(&pcci->pcci_active_ios) == 0 &&
+				!READ_ONCE(pcci->pcci_detaching));
 		pcc_inode_lock(inode);
 	}
 
@@ -3364,7 +3429,8 @@ static int pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 		 */
 		if ((pcci->pcci_type == LU_PCC_READONLY &&
 		     iot == PIT_PAGE_MKWRITE) ||
-		    pcc_inode->i_mapping == &pcc_inode->i_data) {
+		    pcc_inode->i_mapping == &pcc_inode->i_data ||
+		    pcci->pcci_detaching) {
 			int rc = pcc_mmap_ios_backoff(inode, pcci, vmf, iot);
 
 			if (rc) {
@@ -3582,12 +3648,14 @@ int pcc_file_mmap(struct file *file, struct vm_area_struct *vma,
 		/*
 		 * To avoid the possible deadlock, we forbid to switch mapping
 		 * between Lustre file and PCC copy when there are active I/Os
-		 * on the PCC copy.
+		 * on the PCC copy, or a thread is waiting for them to finish to
+		 * detach the file, see pcc_inode_detach_wait().
 		 * TODO: However, we can also allocate a private @pccv for this
 		 * vma and switch the mapping later when there is no active I/O
 		 * on the PCC copy.
 		 */
-		if (atomic_read(&pcci->pcci_active_ios) > 0 &&
+		if ((atomic_read(&pcci->pcci_active_ios) > 0 ||
+		     pcci->pcci_detaching) &&
 		    pcc_inode->i_mapping != inode->i_mapping) {
 			pcc_file_fallback_set(lli, pccf);
 			GOTO(out, rc = -EBUSY);
@@ -5151,6 +5219,7 @@ int pcc_ioctl_detach(struct inode *inode, __u32 *flags)
 
 repeat:
 	pcc_inode_lock(inode);
+again:
 	pcci = ll_i2pcci(inode);
 	if (lli->lli_pcc_state & PCC_STATE_FL_ATTACHING) {
 		if (*flags & PCC_DETACH_FL_ATTACHING_WAIT) {
@@ -5168,6 +5237,9 @@ repeat:
 
 	if (!pcci || !pcc_inode_has_layout(pcci))
 		GOTO(out_unlock, rc = 0);
+
+	if (pcc_inode_detach_wait(inode, pcci))
+		goto again;
 
 	LASSERT(atomic_read(&pcci->pcci_refcount) > 0);
 
@@ -5236,6 +5308,7 @@ int pcc_ioctl_state(struct file *file, struct inode *inode,
 		RETURN(-ENOMEM);
 
 	pcc_inode_lock(inode);
+again:
 	pcci = ll_i2pcci(inode);
 	if (pcci == NULL) {
 		state->pccs_type = LU_PCC_NONE;
@@ -5270,6 +5343,8 @@ int pcc_ioctl_state(struct file *file, struct inode *inode,
 
 	if (!pcci->pcci_path.dentry->d_inode ||
 	    pcci->pcci_path.dentry->d_inode->i_nlink == 0) {
+		if (pcc_inode_detach_wait(inode, pcci))
+			goto again;
 		state->pccs_flags |= PCC_STATE_FL_UNLINKED;
 		pcc_inode_detach_put(inode);
 	}

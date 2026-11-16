@@ -33,6 +33,12 @@
  *            main: store into a MAP_SHARED mapping of the file, which has
  *            to wait for the active PCC I/Os to detach a PCC-RO file and
  *            must not be starved by the readers.
+ *   detach:  reader: pread() into a fresh buffer, paused with an active
+ *            PCC I/O (OBD_FAIL_LLITE_PCC_READ_PAUSE);
+ *            detacher: write() to the file, which detaches a PCC-RO file
+ *            and has to wait for the active PCC I/O of the reader;
+ *            main: mmap() the file, which holds mmap_lock for write and
+ *            takes pcc_inode_lock().
  *
  * All threads and buffers are set up before the first pause, as creating a
  * thread or allocating memory may need mmap_lock for write as well. The
@@ -59,9 +65,11 @@ enum {
 	STAGE_WRITE,
 	STAGE_MAP,
 	STAGE_READ,
+	STAGE_DETACH,
 };
 
 static int fd;
+static int wfd;
 static int stage;
 static int nready;
 static int stop;
@@ -139,6 +147,21 @@ static void *starve_reader(void *arg)
 	return NULL;
 }
 
+static void *detacher(void *arg)
+{
+	char c = 0;
+	ssize_t rc;
+
+	wait_stage(STAGE_DETACH);
+	rc = pwrite(wfd, &c, 1, 0);
+	if (rc < 0) {
+		fprintf(stderr, "%s: pwrite: %s\n", __func__, strerror(errno));
+		exit(1);
+	}
+
+	return NULL;
+}
+
 static void *mapper(void *arg)
 {
 	void *p;
@@ -167,7 +190,8 @@ static void *writer(void *arg)
 
 static void usage(const char *prog)
 {
-	fprintf(stderr, "Usage: %s {mmap|mkwrite|starve} <file> [delay_ms]\n",
+	fprintf(stderr,
+		"Usage: %s {mmap|mkwrite|starve|detach} <file> [delay_ms]\n",
 		prog);
 	exit(1);
 }
@@ -191,7 +215,7 @@ static void wait_ready(int n)
 int main(int argc, char **argv)
 {
 	unsigned int delay_us = 500000;
-	pthread_t r, w, m, rs[NR_STARVE];
+	pthread_t r, w, m, d, rs[NR_STARVE];
 	char *map;
 	int i;
 
@@ -298,6 +322,41 @@ int main(int argc, char **argv)
 		for (i = 0; i < NR_STARVE; i++)
 			pthread_join(rs[i], NULL);
 		munmap(map, 4096);
+	} else if (strcmp(argv[1], "detach") == 0) {
+		fd = open(argv[2], O_RDONLY);
+		if (fd < 0) {
+			fprintf(stderr, "open %s: %s\n", argv[2],
+				strerror(errno));
+			return 1;
+		}
+		wfd = open(argv[2], O_WRONLY);
+		if (wfd < 0) {
+			fprintf(stderr, "open %s: %s\n", argv[2],
+				strerror(errno));
+			return 1;
+		}
+
+		start(&r, reader, NULL);
+		start(&d, detacher, NULL);
+		wait_ready(2);
+
+		/* the reader is paused with an active PCC I/O held */
+		set_stage(STAGE_READ, delay_us);
+		/* waits for the active PCC I/O to detach the file */
+		set_stage(STAGE_DETACH, delay_us);
+
+		map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+		if (map == MAP_FAILED) {
+			fprintf(stderr, "mmap %s: %s\n", argv[2],
+				strerror(errno));
+			return 1;
+		}
+		__atomic_load_n(map, __ATOMIC_RELAXED);
+
+		pthread_join(r, NULL);
+		pthread_join(d, NULL);
+		munmap(map, 4096);
+		close(wfd);
 	} else {
 		usage(argv[0]);
 	}

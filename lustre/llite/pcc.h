@@ -231,6 +231,12 @@ struct pcc_inode {
 	 * pcc_io_init().
 	 */
 	bool			 pcci_detach_pending;
+	/*
+	 * A thread is waiting for the active IOs to finish to detach the
+	 * file, see pcc_inode_detach_wait(). New IOs wait for it in
+	 * pcc_io_init().
+	 */
+	bool			 pcci_detaching;
 	/* Waitq - wait for PCC I/O completion. */
 	wait_queue_head_t	 pcci_waitq;
 	/* Lustre mapping folio order range while PCC mmap uses it */
