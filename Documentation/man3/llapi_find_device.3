@@ -16,9 +16,9 @@ applies the search in
 .I param
 to the objects of the MDT or OST named by
 .IR target ,
-which
-.BR llapi_scan_device (3)
-reads directly, and prints what matches.  The predicates are
+which it reads directly, as an LFU Object Stream from
+.BR llapi_scan_open (3),
+and prints what matches.  The predicates are
 .BR lfs-find (1)'s,
 and it is what
 .B lfs find --device
@@ -64,6 +64,15 @@ in
 .I param
 chooses the separator (a NUL rather than a newline) as it does for
 a walk.
+.LP
+The target is read as an LFU Object Stream, many objects a read (see
+.BR llapi_scan_open (3)).
+Every object the search can see is sent, directories included, so
+pathnames are composed
+from the chunks, and an object without a FID comes with its inode number
+on the target, which
+.B -printf %i
+prints. A read that meets an error still delivers the objects before it.
 .LP
 .I sp
 is the parameter block
@@ -421,5 +430,6 @@ user application interface library since release 2.18.0.
 .BR lfs-find (1),
 .BR llapi_scan_device (3),
 .BR llapi_scan_namespace (3),
+.BR llapi_scan_open (3),
 .BR llapi_scan_rec_path (3),
 .BR lustreapi (7)

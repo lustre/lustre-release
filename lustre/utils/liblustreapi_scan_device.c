@@ -973,6 +973,79 @@ static int scan_sink_prefilter(void *ctx, const struct llapi_scan_obj *obj)
 	return 0;
 }
 
+/*
+ * The record of an object the scan keeps: its own attributes, then what its
+ * xattrs say.  @w holds the buffers the record's pointers point into.
+ */
+static void scan_rec_build(const struct scan_dev *dev, struct scan_worker *w,
+			   const struct llapi_scan_obj *obj,
+			   const struct lustre_mdt_attrs *lma, bool have_lma,
+			   enum llapi_scan_class cls,
+			   struct llapi_scan_rec *rec)
+{
+	size_t len = 0;
+	const void *val;
+
+	scan_rec_obj(dev, obj, rec);
+
+	rec->lfsr_class = cls;
+	rec->lfsr_valid |= LLAPI_SCAN_CLASS;
+	if (have_lma) {
+		rec->lfsr_lma_compat = lma->lma_compat;
+		rec->lfsr_lma_incompat = lma->lma_incompat;
+		rec->lfsr_valid |= LLAPI_SCAN_LMA;
+		/* the OSD keeps encryption in the LMA, not in the inode */
+		rec->lfsr_stx.stx_attributes_mask |= STATX_ATTR_ENCRYPTED;
+		if (lma->lma_incompat & LMAI_ENCRYPT)
+			rec->lfsr_stx.stx_attributes |= STATX_ATTR_ENCRYPTED;
+		rec->lfsr_valid |= LLAPI_SCAN_ATTRS;
+	}
+	if (scan_obj_fid(dev, obj, lma, have_lma, &rec->lfsr_fid))
+		rec->lfsr_valid |= LLAPI_SCAN_FID;
+
+	/* Raw, as on disk: llapi_layout_get_by_xattr() swabs it. */
+	val = scan_xattr(obj, LLAPI_SCAN_XA_LOV, &len);
+	if (val != NULL) {
+		rec->lfsr_lmm = val;
+		rec->lfsr_lmmsize = len;
+		rec->lfsr_valid |= LLAPI_SCAN_LAYOUT;
+	}
+	val = scan_xattr(obj, LLAPI_SCAN_XA_LMV, &len);
+	if (val != NULL) {
+		__u32 ulen = scan_lmv_to_user(val, len, w->sw_lmv.sl_buf,
+					      sizeof(w->sw_lmv.sl_buf));
+
+		if (ulen != 0) {
+			const struct lmv_user_md *lmv = &w->sw_lmv.sl_user;
+
+			rec->lfsr_lmv = lmv;
+			rec->lfsr_lmvsize = ulen;
+			rec->lfsr_valid |= LLAPI_SCAN_LMV;
+			/*
+			 * scan_lmv_to_user() converts an lmv_mds_md_v1, but a
+			 * foreign LMV has no such form and is copied out as
+			 * the lmv_foreign_md it is.
+			 */
+			if (lmv_is_foreign(lmv->lum_magic))
+				rec->lfsr_valid |= LLAPI_SCAN_LMV_FOREIGN;
+		} else if (scan_lmv_is_shard(val, len)) {
+			/* no lfsr_lmv: there is no lmv_user_md for a shard.
+			 * The bit is the whole answer, and what a consumer
+			 * composing a pathname needs.
+			 */
+			rec->lfsr_valid |= LLAPI_SCAN_LMV_SHARD;
+		}
+	}
+
+	scan_linkea(obj, dev->sd_want, w->sw_name, sizeof(w->sw_name), rec);
+	scan_hsm(obj, rec);
+	if (dev->sd_want & LLAPI_SCAN_OWNER)
+		scan_owner(obj, rec);
+	scan_names_enc(obj, dev->sd_want, rec);
+	scan_size(obj, dev->sd_want,
+		  dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_OST, rec);
+}
+
 static int scan_sink_object(void *ctx, const struct llapi_scan_obj *obj)
 {
 	struct scan_worker *w = ctx;
@@ -981,8 +1054,6 @@ static int scan_sink_object(void *ctx, const struct llapi_scan_obj *obj)
 	struct llapi_scan_rec rec;
 	enum llapi_scan_class cls;
 	bool have_lma;
-	size_t len = 0;
-	const void *val;
 	int rc;
 
 	have_lma = scan_decode_lma(obj, &lma);
@@ -1000,64 +1071,7 @@ static int scan_sink_object(void *ctx, const struct llapi_scan_obj *obj)
 	    !(dev->sd_flags & LLAPI_SCAN_F_INTERNAL))
 		return 0;
 
-	scan_rec_obj(dev, obj, &rec);
-
-	rec.lfsr_class = cls;
-	rec.lfsr_valid |= LLAPI_SCAN_CLASS;
-	if (have_lma) {
-		rec.lfsr_lma_compat = lma.lma_compat;
-		rec.lfsr_lma_incompat = lma.lma_incompat;
-		rec.lfsr_valid |= LLAPI_SCAN_LMA;
-		/* the OSD keeps encryption in the LMA, not in the inode */
-		rec.lfsr_stx.stx_attributes_mask |= STATX_ATTR_ENCRYPTED;
-		if (lma.lma_incompat & LMAI_ENCRYPT)
-			rec.lfsr_stx.stx_attributes |= STATX_ATTR_ENCRYPTED;
-		rec.lfsr_valid |= LLAPI_SCAN_ATTRS;
-	}
-	if (scan_obj_fid(dev, obj, &lma, have_lma, &rec.lfsr_fid))
-		rec.lfsr_valid |= LLAPI_SCAN_FID;
-
-	/* Raw, as on disk: llapi_layout_get_by_xattr() swabs it. */
-	val = scan_xattr(obj, LLAPI_SCAN_XA_LOV, &len);
-	if (val != NULL) {
-		rec.lfsr_lmm = val;
-		rec.lfsr_lmmsize = len;
-		rec.lfsr_valid |= LLAPI_SCAN_LAYOUT;
-	}
-	val = scan_xattr(obj, LLAPI_SCAN_XA_LMV, &len);
-	if (val != NULL) {
-		__u32 ulen = scan_lmv_to_user(val, len, w->sw_lmv.sl_buf,
-					      sizeof(w->sw_lmv.sl_buf));
-
-		if (ulen != 0) {
-			const struct lmv_user_md *lmv = &w->sw_lmv.sl_user;
-
-			rec.lfsr_lmv = lmv;
-			rec.lfsr_lmvsize = ulen;
-			rec.lfsr_valid |= LLAPI_SCAN_LMV;
-			/*
-			 * scan_lmv_to_user() converts an lmv_mds_md_v1, but a
-			 * foreign LMV has no such form and is copied out as
-			 * the lmv_foreign_md it is.
-			 */
-			if (lmv_is_foreign(lmv->lum_magic))
-				rec.lfsr_valid |= LLAPI_SCAN_LMV_FOREIGN;
-		} else if (scan_lmv_is_shard(val, len)) {
-			/* no lfsr_lmv: there is no lmv_user_md for a shard.
-			 * The bit is the whole answer, and what a consumer
-			 * composing a pathname needs.
-			 */
-			rec.lfsr_valid |= LLAPI_SCAN_LMV_SHARD;
-		}
-	}
-
-	scan_linkea(obj, dev->sd_want, w->sw_name, sizeof(w->sw_name), &rec);
-	scan_hsm(obj, &rec);
-	if (dev->sd_want & LLAPI_SCAN_OWNER)
-		scan_owner(obj, &rec);
-	scan_names_enc(obj, dev->sd_want, &rec);
-	scan_size(obj, dev->sd_want,
-		  dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_OST, &rec);
+	scan_rec_build(dev, w, obj, &lma, have_lma, cls, &rec);
 
 	/* counted as handed over, as a walk counts it: a stop included */
 	w->sw_stats.ss_emitted++;
@@ -1320,34 +1334,6 @@ int scan_device_target(const char *device, struct llapi_scan_tgt *tgt)
 	return 0;
 }
 
-/**
- * llapi_scan_device() - scan a target's own objects, one record per object
- * @device:	block device, image or snapshot holding an MDT or OST
- * @sp:		scan parameters, or NULL for the defaults
- * @cb:		called once per object
- * @data:	passed to @cb and to sp->lfsp_filter untouched
- *
- * The target is opened read-only and is neither mounted nor coordinated
- * with.  It may be in service, at the cost of a stale view and the odd
- * object caught mid-update.  One that is unreadable or plainly invalid is
- * skipped and counted in lfsp_stats; another can give an inconsistent record.
- *
- * Records carry no path: a device holds names and parent FIDs, in lfsr_name
- * and lfsr_parent_fid.  The callback contract is llapi_scan_namespace()'s,
- * thread-safety included.
- *
- * Return: 0 on success, or a negative errno.  -ENOTSUP means this build
- * has no backend for the target; -ENOPKG means the backend is here and
- * refused the target, which is a different thing to tell a user and a
- * different thing for a test to skip on.  A callback returning non-zero
- * stops the scan, and its value is returned unchanged.
- */
-int llapi_scan_device(const char *device, const struct llapi_scan_param *sp,
-		      llapi_scan_cb_t cb, void *data)
-{
-	return scan_device_run_checked(device, sp, cb, data, NULL);
-}
-
 /*
  * One sweep of the target: every chunk once, delivered to whatever @dev
  * names as the consumer.
@@ -1427,18 +1413,33 @@ static int scan_check_fsname(const char *device,
 	return -EXDEV;
 }
 
-/*
- * The scan proper, plus the one thing a caller cannot check for itself.
+/**
+ * llapi_scan_device() - scan a target's own objects, one record per object
+ * @device:	block device, image or snapshot holding an MDT or OST
+ * @sp:		scan parameters, or NULL for the defaults
+ * @cb:		called once per object
+ * @data:	passed to @cb and to sp->lfsp_filter untouched
  *
- * lfsp_fsname, when not NULL, is the filesystem the caller is resolving
- * FIDs against; the scan refuses a target belonging to any other.  It is
- * tested here rather than by opening the target a second time beforehand:
- * one open answers both questions.
+ * The target is opened read-only and is neither mounted nor coordinated
+ * with.  It may be in service, at the cost of a stale view and the odd
+ * object caught mid-update.  One that is unreadable or plainly invalid is
+ * skipped and counted in lfsp_stats; another can give an inconsistent record.
+ *
+ * Records carry no path: a device holds names and parent FIDs, in lfsr_name
+ * and lfsr_parent_fid.  The callback contract is llapi_scan_namespace()'s,
+ * thread-safety included.
+ *
+ * lfsp_fsname, when not NULL, is the filesystem the caller resolves FIDs
+ * against; a target of any other is refused with -EXDEV.
+ *
+ * Return: 0 on success, or a negative errno.  -ENOTSUP means this build
+ * has no backend for the target; -ENOPKG means the backend is here and
+ * refused the target, which is a different thing to tell a user and a
+ * different thing for a test to skip on.  A callback returning non-zero
+ * stops the scan, and its value is returned unchanged.
  */
-int scan_device_run_checked(const char *device,
-			    const struct llapi_scan_param *sp,
-			    llapi_scan_cb_t cb, void *data,
-			    const struct scan_tgt_check *chk)
+int llapi_scan_device(const char *device, const struct llapi_scan_param *sp,
+		      llapi_scan_cb_t cb, void *data)
 {
 	struct llapi_scan_param spl = { 0 };
 	struct llapi_scan_stats stats = { 0 };
@@ -1522,18 +1523,6 @@ int scan_device_run_checked(const char *device,
 	if (!(dev.sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_INDEX))
 		known &= ~(__u64)LLAPI_SCAN_MDT_INDEX;
 	scan_param_report_got(sp, dev.sd_want, known);
-
-	/* what the caller needs the target to be, from the label just read */
-	if (chk != NULL && chk->tc_label != NULL)
-		snprintf(chk->tc_label, sizeof(dev.sd_tgt_info.tt_label), "%s",
-			 dev.sd_tgt_info.tt_label);
-	if (chk != NULL && chk->tc_tgt_flags != 0 &&
-	    !(dev.sd_tgt_info.tt_flags & chk->tc_tgt_flags)) {
-		if (chk->tc_refused != NULL)
-			*chk->tc_refused = true;
-		rc = chk->tc_rc;
-		goto out_close;
-	}
 
 	dev.sd_end = dev.sd_tgt_info.tt_chunks;
 	dev.sd_visible = dev.sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_OST ?
@@ -1654,6 +1643,8 @@ struct lfu_dev {
 	__u32			 ld_target;
 	__u32			 ld_ea;		/* LFU_EA_* bits to send */
 	bool			 ld_partial;
+	/* the buffers of a record read back by scan_device_lfu_rec() */
+	struct scan_worker	*ld_rec;
 	/* the read in progress */
 	struct lfu_fill		 ld_fill;
 	__u64			 ld_unit;
@@ -1763,7 +1754,7 @@ static int lfu_dev_cursor_get(const struct lfu_dev *ld, const void *buf,
 }
 
 /*
- * The EAs a demand mask needs sent: what scan_sink_object() reads from them
+ * The EAs a demand mask needs sent: what scan_rec_build() reads from them
  * for the fields asked for.  A size needs the layout, SOM and the directory
  * stripe, as scan_want_xattr() says.
  */
@@ -1797,24 +1788,29 @@ static __u32 lfu_dev_ea_want(__u64 want, __u64 flags)
 	return ea;
 }
 
+/*
+ * The xattrs a backend reads and the LFU EAs they are sent as.  A record is
+ * written with it and read back with it, so the two cannot disagree.
+ */
+static const struct {
+	enum llapi_scan_xattr	xa;
+	enum lfu_ea		ea;
+} lfu_dev_xa_ea[] = {
+	{ LLAPI_SCAN_XA_LMA,	LFU_EA_LMA },
+	{ LLAPI_SCAN_XA_LOV,	LFU_EA_LOV },
+	{ LLAPI_SCAN_XA_LMV,	LFU_EA_LMV },
+	{ LLAPI_SCAN_XA_SOM,	LFU_EA_SOM },
+	{ LLAPI_SCAN_XA_LINK,	LFU_EA_LINK },
+	{ LLAPI_SCAN_XA_HSM,	LFU_EA_HSM },
+	{ LLAPI_SCAN_XA_PFID,	LFU_EA_FID },
+	{ LLAPI_SCAN_XA_ENC,	LFU_EA_ENC },
+};
+
 static void lfu_dev_inode(const struct lfu_dev *ld,
 			  const struct llapi_scan_obj *obj,
 			  const struct lustre_mdt_attrs *lma, bool have_lma,
 			  const struct lu_fid *fid, struct llapi_scan_inode *li)
 {
-	static const struct {
-		enum llapi_scan_xattr	xa;
-		enum lfu_ea		ea;
-	} map[] = {
-		{ LLAPI_SCAN_XA_LMA,	LFU_EA_LMA },
-		{ LLAPI_SCAN_XA_LOV,	LFU_EA_LOV },
-		{ LLAPI_SCAN_XA_LMV,	LFU_EA_LMV },
-		{ LLAPI_SCAN_XA_SOM,	LFU_EA_SOM },
-		{ LLAPI_SCAN_XA_LINK,	LFU_EA_LINK },
-		{ LLAPI_SCAN_XA_HSM,	LFU_EA_HSM },
-		{ LLAPI_SCAN_XA_PFID,	LFU_EA_FID },
-		{ LLAPI_SCAN_XA_ENC,	LFU_EA_ENC },
-	};
 	unsigned int i;
 
 	memset(li, 0, sizeof(*li));
@@ -1864,17 +1860,17 @@ static void lfu_dev_inode(const struct lfu_dev *ld,
 			li->li_valid |= LFU_ATTR_BIT(LFU_ATTR_PROJID);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(map); i++) {
+	for (i = 0; i < ARRAY_SIZE(lfu_dev_xa_ea); i++) {
 		const void *val;
 		size_t len = 0;
 
-		if (!(ld->ld_ea & LFU_EA_BIT(map[i].ea)))
+		if (!(ld->ld_ea & LFU_EA_BIT(lfu_dev_xa_ea[i].ea)))
 			continue;
-		val = scan_xattr(obj, map[i].xa, &len);
+		val = scan_xattr(obj, lfu_dev_xa_ea[i].xa, &len);
 		if (val == NULL)
 			continue;
-		li->li_ea[map[i].ea].ld_buf = val;
-		li->li_ea[map[i].ea].ld_len = len;
+		li->li_ea[lfu_dev_xa_ea[i].ea].ld_buf = val;
+		li->li_ea[lfu_dev_xa_ea[i].ea].ld_len = len;
 	}
 }
 
@@ -2127,6 +2123,7 @@ static void lfu_dev_close(struct llapi_scan *lfu)
 		ld->ld_stats.ss_size = size;
 		memcpy(sp->lfsp_stats, &ld->ld_stats, size);
 	}
+	free(ld->ld_rec);
 	free(ld);
 }
 
@@ -2134,6 +2131,110 @@ static const struct lfu_stream_ops lfu_dev_ops = {
 	.lso_read	= lfu_dev_read,
 	.lso_close	= lfu_dev_close,
 };
+
+/**
+ * scan_device_lfu_rec() - a device stream's record, as llapi_scan_device()
+ * would have delivered it
+ * @lfu:	the device stream the record was read from
+ * @li:		the record, from llapi_scan_chunk_inode()
+ * @rec:	filled in; lfsr_name and lfsr_lmv are valid until the next
+ *		call, lfsr_lmm and lfsr_linkea while @li's chunk is in the
+ *		buffer
+ *
+ * The record is put back into the object a backend hands over, and built
+ * by scan_rec_build(), so the two paths read the bytes alike.  A record
+ * with a zero FID is an object without one, named by its inode number.  An
+ * object is sent with its linkea only when the demand mask needs it;
+ * without it the class is the one a stream sends unless
+ * LLAPI_SCAN_F_INTERNAL is set.
+ *
+ * Return: 0, or -EINVAL for a stream that is not a device's.
+ */
+int scan_device_lfu_rec(struct llapi_scan *lfu,
+			const struct llapi_scan_inode *li,
+			struct llapi_scan_rec *rec)
+{
+	struct lustre_mdt_attrs lma = { 0 };
+	struct llapi_scan_obj obj = { 0 };
+	enum llapi_scan_class cls;
+	struct lfu_dev *ld;
+	struct scan_dev *dev;
+	bool have_lma;
+	unsigned int i;
+
+	if (lfu == NULL || lfu->lf_ops != &lfu_dev_ops || li == NULL ||
+	    rec == NULL)
+		return -EINVAL;
+	ld = lfu->lf_priv;
+	dev = &ld->ld_dev;
+
+	obj.so_id = li->li_ino;
+	obj.so_mode = li->li_mode;
+	obj.so_nlink = li->li_nlink;
+	obj.so_uid = li->li_uid;
+	obj.so_gid = li->li_gid;
+	obj.so_projid = li->li_projid;
+	obj.so_rdev = li->li_rdev;
+	obj.so_size = li->li_size;
+	obj.so_blocks = li->li_blocks;
+	obj.so_atime = li->li_atime;
+	obj.so_mtime = li->li_mtime;
+	obj.so_ctime = li->li_ctime;
+	obj.so_btime = li->li_btime;
+	obj.so_atime_nsec = li->li_atime_nsec;
+	obj.so_mtime_nsec = li->li_mtime_nsec;
+	obj.so_ctime_nsec = li->li_ctime_nsec;
+	obj.so_btime_nsec = li->li_btime_nsec;
+	/*
+	 * The inode flags LfuInode.flags can say.  A record does not carry
+	 * the mask its backend declared, so this is the ldiskfs backend's,
+	 * the only one: a backend that declares fewer bits would need the
+	 * stream to carry its mask, or a flag it cannot say would read back
+	 * as not set.  LUSTRE_ENCRYPT_FL, which lfu_dev_inode() also sends,
+	 * is the LMA's, and scan_rec_build() reads it from there.
+	 */
+	if (!ld->ld_partial || (li->li_valid & LFU_ATTR_BIT(LFU_ATTR_FLAGS)))
+		obj.so_attrs_mask = STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND;
+	obj.so_flags = li->li_flags & obj.so_attrs_mask;
+	if (!ld->ld_partial ||
+	    (li->li_valid & LFU_ATTR_BIT(LFU_ATTR_BTIME)))
+		obj.so_valid |= LLAPI_SCAN_SO_BTIME;
+	if (!ld->ld_partial ||
+	    (li->li_valid & LFU_ATTR_BIT(LFU_ATTR_PROJID)))
+		obj.so_valid |= LLAPI_SCAN_SO_PROJID;
+	for (i = 0; i < ARRAY_SIZE(lfu_dev_xa_ea); i++) {
+		enum llapi_scan_xattr xa = lfu_dev_xa_ea[i].xa;
+		const struct llapi_scan_data *ea;
+
+		ea = &li->li_ea[lfu_dev_xa_ea[i].ea];
+		if (ea->ld_buf == NULL)
+			continue;
+		obj.so_xattr[xa].sv_buf = ea->ld_buf;
+		obj.so_xattr[xa].sv_len = ea->ld_len;
+		obj.so_xa_valid |= LLAPI_SCAN_XA_BIT(xa);
+	}
+
+	have_lma = scan_decode_lma(&obj, &lma);
+	if (ld->ld_ea & LFU_EA_BIT(LFU_EA_LINK))
+		cls = scan_classify(&lma, have_lma,
+				    dev->sd_tgt_info.tt_flags &
+				    LLAPI_SCAN_TGT_MDT,
+				    scan_has_link(&obj));
+	else
+		cls = dev->sd_visible;
+
+	scan_rec_build(dev, ld->ld_rec, &obj, &lma, have_lma, cls, rec);
+	/*
+	 * The producer's FID, which also covers an IGIF it built.  A zero
+	 * one is an object without a FID; li_ino, now lfsr_ino, names it.
+	 */
+	rec->lfsr_fid = li->li_fid;
+	if (fid_is_zero(&li->li_fid))
+		rec->lfsr_valid &= ~(__u64)LLAPI_SCAN_FID;
+	else
+		rec->lfsr_valid |= LLAPI_SCAN_FID;
+	return 0;
+}
 
 /**
  * scan_device_lfu_open() - open a device as an LFU Object Stream source
@@ -2226,6 +2327,12 @@ int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 	/* what the scan reads, of what the consumer selected */
 	ld->ld_ea = lfu_dev_ea_want(dev->sd_want, dev->sd_flags) &
 		    lfu->lf_eas;
+	ld->ld_rec = calloc(1, sizeof(*ld->ld_rec));
+	if (ld->ld_rec == NULL) {
+		rc = -ENOMEM;
+		goto out_close;
+	}
+	ld->ld_rec->sw_dev = dev;
 	ld->ld_partial = lfu->lf_info.lsi_features &
 			 LFU_FEATURE_BIT(LFU_FEATURE_PARTIAL_RECORDS);
 	/* an inode holds every scalar; li_valid says where one is not */
@@ -2243,6 +2350,7 @@ int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 out_close:
 	dev->sd_be->sb_close(dev->sd_tgt);
 out_free:
+	free(ld->ld_rec);
 	free(ld);
 	return rc;
 }

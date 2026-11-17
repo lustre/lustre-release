@@ -135,5 +135,9 @@ int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 			 const struct llapi_scan_open_param *lp);
 int scan_namespace_lfu_open(const char *path, struct llapi_scan *lfu,
 			    const struct llapi_scan_open_param *lp);
+/* a device stream's record, read back as llapi_scan_device() gives it */
+int scan_device_lfu_rec(struct llapi_scan *lfu,
+			const struct llapi_scan_inode *li,
+			struct llapi_scan_rec *rec);
 
 #endif /* _LUSTREAPI_LFU_H_ */

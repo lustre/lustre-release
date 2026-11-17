@@ -648,11 +648,6 @@ int scan_names_lost(const struct scan_names *sn);
 void scan_names_lookup_mount(struct scan_names *sn, int mnt_fd,
 			     const char *mnt_path);
 
-/* the scan, refused unless the target passes @chk (if not NULL) */
-int scan_device_run_checked(const char *device,
-			    const struct llapi_scan_param *sp,
-			    llapi_scan_cb_t cb, void *data,
-			    const struct scan_tgt_check *chk);
 /* liblustreapi_scan_device.c: one entry of a raw trusted.link */
 int scan_linkea_entry(const void *buf, size_t len, unsigned int idx,
 		      char *name, size_t namesize, struct lu_fid *parent);

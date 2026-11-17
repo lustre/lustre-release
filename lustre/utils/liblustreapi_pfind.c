@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include "lustreapi_internal.h"
+#include "lustreapi_lfu.h"
 #include "lustreapi_scan_backend.h"
 #include "lstddef.h"
 
@@ -5061,15 +5062,124 @@ static int find_device_auto_mount(const char *target, const char *label,
 	return rc;
 }
 
+/* 64 slots of the default chunk size: 4 MiB a read */
+#define FIND_LFU_SLOTS	64
+
+/*
+ * The scan, read as an LFU Object Stream: many objects a read, each record
+ * read back into the struct llapi_scan_rec that find_device_cb() judges.
+ * Every object the scan finds is sent, directories included, so the names
+ * are composed from the chunks; an object without a FID comes with its
+ * inode number on the target.  The stream checks a caller's fsname itself,
+ * and @chk is answered from the stream's own idea of the target.
+ */
+static int find_device_scan(const char *target, struct llapi_scan_param *sp,
+			    struct find_device_state *st,
+			    const struct scan_tgt_check *chk)
+{
+	struct llapi_scan_open_param lp = {
+		.lsop_size = sizeof(lp),
+		.lsop_source = LFU_SOURCE_DEVICE,
+		.lsop_features = LFU_FEATURE_BIT(LFU_FEATURE_JUMBO_CHUNKS) |
+				 LFU_FEATURE_BIT(LFU_FEATURE_PARTIAL_RECORDS),
+	};
+	struct llapi_scan_reply reply = { .lsr_size = sizeof(reply) };
+	struct llapi_scan_summary sum = { .lss_size = sizeof(sum) };
+	struct llapi_scan_info info = { .lsi_size = sizeof(info) };
+	struct llapi_scan *lfu;
+	__u32 kind;
+	size_t len;
+	void *buf;
+	int rc;
+	int rc2;
+
+	rc = lfu_open_scan(target, &lp, sp, NULL, &lfu);
+	if (rc != 0)
+		return rc;
+	llapi_scan_info(lfu, &info);
+
+	/* what the caller needs the target to be, from the label just read */
+	if (chk->tc_label != NULL)
+		snprintf(chk->tc_label, sizeof(info.lsi_target), "%s",
+			 info.lsi_target);
+	kind = info.lsi_kind == LFU_KIND_MDT_INODES ? LLAPI_SCAN_TGT_MDT :
+						      LLAPI_SCAN_TGT_OST;
+	if (chk->tc_tgt_flags != 0 && !(kind & chk->tc_tgt_flags)) {
+		if (chk->tc_refused != NULL)
+			*chk->tc_refused = true;
+		rc = chk->tc_rc;
+		goto out_close;
+	}
+
+	len = (size_t)FIND_LFU_SLOTS * info.lsi_chunk_size;
+	rc = posix_memalign(&buf, sysconf(_SC_PAGESIZE), len);
+	if (rc != 0) {
+		rc = -rc;
+		goto out_close;
+	}
+
+	/*
+	 * A read that meets an error after placing records sends them, and
+	 * the next read returns the error, so a damaged block of the target
+	 * loses no object before it.
+	 */
+	do {
+		size_t valid;
+		size_t off;
+
+		rc = llapi_scan_read(lfu, reply.lsr_cursor,
+				     reply.lsr_cursor_len, buf, FIND_LFU_SLOTS,
+				     &reply);
+		if (rc != 0)
+			break;
+
+		valid = (size_t)reply.lsr_slots * info.lsi_chunk_size;
+		for (off = 0; off < valid && rc == 0; ) {
+			struct llapi_scan_chunk ch;
+			__u32 i;
+
+			rc = llapi_scan_chunk_parse((char *)buf + off,
+						    valid - off,
+						    info.lsi_chunk_size, &ch);
+			for (i = 0; rc == 0 && i < ch.lc_count; i++) {
+				struct llapi_scan_inode li;
+				struct llapi_scan_rec rec;
+
+				rc = llapi_scan_chunk_inode(&ch, i, &li);
+				if (rc == 0)
+					rc = scan_device_lfu_rec(lfu, &li,
+								 &rec);
+				if (rc == 0)
+					rc = find_device_cb(&rec, st);
+			}
+			off += (size_t)ch.lc_slots * info.lsi_chunk_size;
+		}
+	} while (rc == 0 && !reply.lsr_eof);
+
+	free(buf);
+out_close:
+	rc2 = llapi_scan_close(lfu, &sum);
+	/*
+	 * The chunks' errors are the objects the backend skipped, already
+	 * in ss_skipped, and any too large for a chunk, which are added to
+	 * it: llapi_find_device() reports both as not searched, and a
+	 * program reads them there.
+	 */
+	if (sp->lfsp_stats != NULL &&
+	    sum.lss_errors > sp->lfsp_stats->ss_skipped)
+		sp->lfsp_stats->ss_skipped = sum.lss_errors;
+	return rc != 0 ? rc : rc2;
+}
+
 /**
  * llapi_find_device() - lfs find's predicates, over a scan of a target
  * @target:	block device, image or snapshot holding an MDT or OST
  * @param:	the same search this library runs against a namespace
  * @sp:		scan parameters, or NULL for the defaults
  *
- * The objects come from llapi_scan_device() instead of a namespace walk,
- * so this reads a target directly and does not need it mounted or its
- * server running.  It prints pathnames, as a walk does.  An MDT object is
+ * The objects come from an LFU Object Stream of the target's device instead
+ * of a namespace walk, so this reads a target directly and does not need it
+ * mounted or its server running.  It prints pathnames, as a walk does.  An MDT object is
  * named from the directories the scan meets, as it goes, and its path starts
  * with "./" -- or with the fp_fid2path_mnt mount point, when one is given.
  * An OST object is named by the file that owns it, read through
@@ -5082,6 +5192,8 @@ static int find_device_auto_mount(const char *target, const char *label,
  * own id for it, reachable only under LLAPI_SCAN_F_INTERNAL.  So does a -printf
  * format without %p: neither waits for a directory or looks one up.
  * fp_zero_end chooses the separator, as for a walk.
+ * The target is read as an LFU Object Stream, many objects a read; see
+ * find_device_scan().
  *
  * A predicate whose answer is only in the mounted filesystem is refused
  * before the scan starts rather than silently matching nothing.
@@ -5321,7 +5433,7 @@ int llapi_find_device(const char *target, struct find_param *param,
 	 */
 	if (mfs[0] != '\0')
 		spl.lfsp_fsname = mfs;
-	rc = scan_device_run_checked(target, &spl, find_device_cb, &st, &chk);
+	rc = find_device_scan(target, &spl, &st, &chk);
 	if (st.fds_by_fid) {
 		param->fp_print_fid = 0;
 		by_fid = true;

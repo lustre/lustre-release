@@ -15687,6 +15687,54 @@ test_300d() {
 }
 run_test 300d "lfs find --device answers as a walk does"
 
+test_300e() {
+	[ "$mds1_FSTYPE" == ldiskfs ] || skip "ldiskfs only test"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "Need MDS >= 2.17.62 for -printf %i over a device"
+
+	local mdt1=$(mdsdevname 1)
+	local fids=$TMP/$tfile.fids
+	local inos=$TMP/$tfile.ino
+	local err=$TMP/$tfile.err
+
+	stack_trap "rm -f $TMP/$tfile.*"
+
+	is_mounted $MOUNT || setup_noconfig
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	createmany -o $DIR/$tdir/$tfile- 10 || error "createmany failed"
+	test_mkdir -c 1 -i 0 $DIR/$tdir/subdir || error "mkdir subdir failed"
+	local dirfid=$($LFS path2fid $DIR/$tdir/subdir | tr -d '[]')
+
+	[[ -n "$dirfid" ]] || error "no FID for $DIR/$tdir/subdir"
+	stopall
+	stack_trap setupall
+
+	# %i is the object's inode number on the target, carried in each
+	# chunk: the same objects, and the number ldiskfs gives the subdir
+	local ino=$(do_facet mds1 \
+		"$DEBUGFS -c -R 'stat /ROOT/$tdir/subdir' $mdt1" 2>/dev/null |
+		awk '/^Inode:/ { print $2; exit }')
+
+	[[ -n "$ino" ]] || error "no inode number for subdir from debugfs"
+	do_facet mds1 "$LFS find --device $mdt1 -printf '%LF\n'" \
+		> $fids.raw 2> $err || {
+		cat $err
+		error "lfs find --device $mdt1 failed"
+	}
+	sort $fids.raw > $fids
+	do_facet mds1 "$LFS find --device $mdt1 -printf '%LF %i\n'" \
+		> $inos 2> $err || {
+		cat $err
+		error "lfs find --device $mdt1 -printf %i failed"
+	}
+	diff $fids <(awk '{ print $1 }' $inos | sort) ||
+		error "lfs find --device -printf '%LF %i' found other objects"
+	grep -qxF "$dirfid $ino" <(tr -d '[]' < $inos) ||
+		error "%i of subdir is not $ino: $(grep $dirfid $inos)"
+}
+run_test 300e "lfs find --device -printf %i prints the target's inode"
+
 test_301() {
 	# the target has to be readable while it is in service, which is the
 	# ldiskfs case: a ZFS pool that is imported answers EBUSY by design

@@ -645,6 +645,9 @@ File\'s numeric group ID.
 .TP
 .B %i
 File\'s inode number in decimal.
+With
+.BR --device ,
+the object's own number on the target.
 .TP
 .B %k
 The amount of storage space allocated for this file in 1K blocks.
@@ -873,6 +876,9 @@ without
 unless the device node is itself stored on Lustre:
 that is a file, and is walked as before.
 A disk image may not, since it cannot be told apart from a file.
+The target is read many objects at a time, as
+.BR llapi_scan_open (3)
+reads it.
 .TP
 .BI --target " NAME"
 Read a target mounted on this node,
