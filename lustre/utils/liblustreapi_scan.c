@@ -224,8 +224,14 @@ static void scan_rec_mdt(struct llapi_scan_rec *rec,
 	 * llapi_layout_get_by_xattr() already does properly; a partial copy
 	 * of that in the record would be a second, worse answer that
 	 * consumers would come to depend on.
+	 *
+	 * For a directory with no default layout of its own, llite returns
+	 * the root's, but the directory's own reply has no OBD_MD_FLDIREA.
+	 * The V1 ioctl, which leaves lmd_lmmsize 0, has no such flag.
 	 */
-	if (lmd->lmd_lmm.lmm_magic != 0) {
+	if (lmd->lmd_lmm.lmm_magic != 0 &&
+	    !(S_ISDIR(lmd->lmd_stx.stx_mode) && lmd->lmd_lmmsize != 0 &&
+	      !(flags & OBD_MD_FLDIREA))) {
 		__u32 size = lmd->lmd_lmmsize;
 
 		/*

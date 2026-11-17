@@ -644,11 +644,10 @@ void llapi_find_param_free(struct find_param *param);
 #define LLAPI_SCAN_ATTRS	0x0000000200000000ULL
 /*
  * lfsr_lmm.  For a directory this is the *default* layout new files under
- * it inherit, never a layout of its own -- and where the directory has none,
- * what the filesystem root's default is, which may describe nothing about
- * this directory at all.  It carries no objects either way.  That is a
- * namespace scan's answer; a device scan gives the stored trusted.lov,
- * see llapi_scan_device(3).
+ * it inherit, never a layout of its own, and it carries no objects.  A
+ * directory with no default layout of its own has none, as in a device
+ * scan, except through the V1 ioctl of an old client, which reports the
+ * filesystem root's default instead.
  */
 #define LLAPI_SCAN_LAYOUT	0x0000000400000000ULL
 /* costs an open per regular file: gathered only when named in lfsp_want */

@@ -79,8 +79,23 @@ the fields this library does not know of are zero.
 reads an MDT or OST from its block device, image or snapshot, as
 .BR llapi_scan_device (3)
 does.
+.B LFU_SOURCE_NAMESPACE
+walks the directory
+.I target
+on a client, as
+.BR llapi_scan_namespace (3)
+does, in a thread of its own that writes into each read's buffer as the
+read waits. A walk cannot fill every scalar of every object (a striped
+directory's size, for one, is not the MDT's to give), so it must be
+opened with
+.BR LFU_FEATURE_PARTIAL_RECORDS ,
+and is refused with
+.B -EINVAL
+without it.
 .B LFU_SOURCE_ANY
-chooses it too.
+walks
+.I target
+if it is a directory, and reads it as a device otherwise.
 .TP
 .I lsop_features
 are the optional parts of the format the consumer can read. A local
@@ -107,9 +122,9 @@ and
 .IR lsop_shard_index ", " lsop_shard_count
 open one of
 .I lsop_shard_count
-disjoint parts of the target, which together cover it. A stream reads in
-the caller's thread; shards are read in parallel by opening each of them,
-in as many threads.
+disjoint parts of the target, which together cover it. A device stream
+reads in the caller's thread; shards are read in parallel by opening
+each of them, in as many threads. A namespace walk has one shard.
 .TP
 .I lsop_flags
 .B LLAPI_SCAN_OPEN_F_INTERNAL
@@ -117,6 +132,8 @@ also sends the target's own objects, as
 .B LLAPI_SCAN_F_INTERNAL
 does for
 .BR llapi_scan_device (3).
+A namespace walk has no such objects to send, and refuses it with
+.BR -EINVAL .
 An unknown flag is refused.
 .TP
 .IR lsop_attrs ", " lsop_eas
@@ -136,7 +153,8 @@ says what was granted.
 .TP
 .I lsop_thread_count
 above 1 is refused for a device: a device stream reads in the caller's
-thread.
+thread. For a walk it sets the walk's threads, which take turns at the
+read's buffer.
 .TP
 .I lsop_filter
 is called with
@@ -144,16 +162,26 @@ is called with
 for each object before it is read, with the scalars the source has by
 then and
 .I li_valid
-saying which. A device stream has read no EA, so
+saying which. No EA has been read, so
 .I li_fid
-is zero. It returns 0 to send the object, 1 to drop it, or a negative
+is zero; a walk gives the path below
+.I target
+in
+.BR LFU_EA_PATH ,
+and the type if the directory entry has it. It returns 0 to send the object, 1 to drop it, or a negative
 errno to stop the stream, which the read returns. Every object a read
 meets is filtered, so an object read again is filtered again: after a
 failed read, on a read from an earlier cursor, or on a new stream. The
 one exception is the object the last read on this stream stopped at,
 which a read from the cursor it returned is not filtered twice for.
 A filter that counts objects, or has other side effects, must allow for
-this.
+this. A device stream calls it in the caller's thread, during a read.
+A walk calls it in the walk's own threads, concurrently when
+.I lsop_thread_count
+is above 1, and also between reads, as the walk goes on ahead: there the
+filter, and what
+.I lsop_data
+points to, must be thread-safe.
 .TP
 .I lsop_fsname
 is the filesystem the consumer resolves the target's FIDs against, as
@@ -183,7 +211,9 @@ struct llapi_scan_info {
 .B LFU_KIND_MDT_INODES
 or
 .B LFU_KIND_OST_OBJECTS
-for a device.
+for a device,
+.B LFU_KIND_MDT_INODES
+for a walk.
 .LP
 This structure, the reply and the summary are the caller's, and start
 with their size, which the caller sets. The library fills what both it
@@ -232,11 +262,17 @@ all, sends them, and its cursor is the position after the last object
 it accounted for; the next read, from there, returns the error.
 Each chunk also carries the cursor of the position just after it, so a
 consumer that has processed only some of a read's chunks can resume from
-the last one it finished. A cursor stays valid across streams of the
-same target and shard, so a scan can be resumed after a restart by
+the last one it finished. A device cursor stays valid across streams of
+the same target and shard, so a scan can be resumed after a restart by
 opening the stream again. The target is told by its filesystem UUID,
 so a cursor of another target, or of the same one reformatted, is
 .BR -ESTALE .
+A walk has no position to resume from: its cursor counts the objects
+sent, and only the cursor of the last read continues it. Any other
+cursor is
+.BR -ESTALE ,
+a NULL one too once the walk has started, so a walk is read again from
+its start by closing the stream and opening it again.
 A read that reaches the end of the shard sets
 .I lsr_eof
 and the totals in
@@ -273,6 +309,40 @@ list, by its FID, which is zero for an object without one, so
 can be less than
 .IR lc_errors .
 .LP
+A walk's records carry the path below
+.I target
+in
+.B LFU_EA_PATH
+(empty for
+.I target
+itself), the attributes
+.BR statx (2)
+gave, with
+.I li_valid
+saying which, and the layout, directory stripe, HSM state and lazy size
+rebuilt in the form the MDT stores them, those that are selected. A
+directory carries only a default layout of its own. The layout is the
+one the client returns, which in a composite layout holds the stripe
+count and size in
+.IR lcm_padding2 ,
+and the MDT index in a DoM component's
+.IR lmm_stripe_offset .
+It reads no
+.B trusted.link
+or
+.BR trusted.lma .
+An object of the walk the stream cannot name, having no FID, is counted
+in the chunk's
+.I scanned
+and
+.IR errors .
+A walk goes on past a directory it cannot read, as
+.BR llapi_scan_namespace (3)
+does, and remembers the error: the read that ends the walk sends what it
+placed, without
+.IR lsr_eof ,
+and the next read returns that error.
+.LP
 .B llapi_scan_close()
 closes the stream and returns its totals in
 .IR sum ,
@@ -303,7 +373,8 @@ for a source this library does not have,
 .B -EXDEV
 for a target of another filesystem than
 .IR lsop_fsname ,
-and otherwise what
+.B -ENOTDIR
+for a walk of something that is not a directory, and otherwise what
 .BR llapi_scan_device (3)
 returns for the target.
 .B llapi_scan_read()

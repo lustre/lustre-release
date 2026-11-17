@@ -11975,6 +11975,10 @@ test_56Ee()
 	# any MDT: nothing here depends on which one holds the tree
 	$LFS mkdir -i $((RANDOM % MDSCOUNT)) $DIR/$tdir ||
 		error "mkdir $tdir failed"
+	# a default layout on the root, which llite gives a directory without
+	# one of its own and a walk must not send as the directory's
+	save_layout_restore_at_exit $MOUNT
+	$LFS setstripe -c 1 $MOUNT || error "setstripe $MOUNT failed"
 	# -p is a directory that is NOT Lustre: one case scans one, to check
 	# that a record off Lustre carries no field a stat cannot answer
 	llapi_scan_test -d $DIR/$tdir -p $TMP ||

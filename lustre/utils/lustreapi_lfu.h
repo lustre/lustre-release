@@ -133,5 +133,7 @@ void lfu_rec_scalars(const struct llapi_scan_rec *rec,
 /* the sources */
 int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 			 const struct llapi_scan_open_param *lp);
+int scan_namespace_lfu_open(const char *path, struct llapi_scan *lfu,
+			    const struct llapi_scan_open_param *lp);
 
 #endif /* _LUSTREAPI_LFU_H_ */

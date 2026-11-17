@@ -765,6 +765,347 @@ static void test10(void)
 	ASSERTF(rc == 0, "cannot clean %s: %s", root, strerror(errno));
 }
 
+/*
+ * The namespace as an LFU Object Stream: the same objects as the callback
+ * delivers, each with its path below the start point.
+ */
+#define LFU_TEST_FILES	300
+#define LFU_CS		4096U
+#define LFU_SLOTS	2U
+
+static __u64 lfu_buf[LFU_SLOTS * LFU_CS / sizeof(__u64)];
+
+struct lfu_digest {
+	pthread_mutex_t	ld_lock;
+	__u64		ld_count;
+	__u64		ld_sum;
+	bool		ld_root_seen;	/* a record with the path "" */
+	unsigned int	ld_filtered;
+	void		*ld_data;	/* what the filter was given */
+	bool		ld_drop;	/* drop_filter() drops from now on */
+	unsigned int	ld_dir_lovs;	/* directories with a layout */
+	bool		ld_sub_lov;	/* "sub" was one of them */
+};
+
+/* order-independent: a sum of each object's hash */
+static __u64 obj_hash(const struct lu_fid *fid, __u32 mode, __u32 nlink,
+		      const char *path, size_t len)
+{
+	__u64 h = 1469598103934665603ULL;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		h = (h ^ (unsigned char)path[i]) * 1099511628211ULL;
+	h ^= fid->f_seq * 0x9e3779b97f4a7c15ULL;
+	h ^= ((__u64)fid->f_oid << 32 | fid->f_ver) * 0xc2b2ae3d27d4eb4fULL;
+	h ^= ((__u64)mode << 32 | nlink) * 0x165667b19e3779f9ULL;
+	return h ^ (h >> 29);
+}
+
+static int digest_cb(const struct llapi_scan_rec *rec, void *data)
+{
+	struct lfu_digest *d = data;
+	const char *path = rec->lfsr_path + strlen(testdir);
+
+	while (*path == '/')
+		path++;
+	pthread_mutex_lock(&d->ld_lock);
+	d->ld_count++;
+	d->ld_sum += obj_hash(&rec->lfsr_fid, rec->lfsr_stx.stx_mode,
+			      rec->lfsr_stx.stx_nlink, path, strlen(path));
+	pthread_mutex_unlock(&d->ld_lock);
+	return 0;
+}
+
+/* drop the *.dat files, and note what the filter was handed */
+static int dat_filter(const struct llapi_scan_inode *li, void *data)
+{
+	const struct llapi_scan_data *p = &li->li_ea[LFU_EA_PATH];
+	struct lfu_digest *d = data;
+	char path[PATH_MAX];
+
+	d->ld_data = data;
+	if (p->ld_buf == NULL || p->ld_len >= sizeof(path))
+		return 0;
+	memcpy(path, p->ld_buf, p->ld_len);
+	path[p->ld_len] = '\0';
+	if (fnmatch("*.dat", path, 0) == 0) {
+		__atomic_add_fetch(&d->ld_filtered, 1, __ATOMIC_RELAXED);
+		return 1;
+	}
+	return 0;
+}
+
+/* keep objects until told to drop them, then drop them, slowly */
+static int drop_filter(const struct llapi_scan_inode *li, void *data)
+{
+	struct lfu_digest *d = data;
+
+	usleep(1000);
+	if (!__atomic_load_n(&d->ld_drop, __ATOMIC_ACQUIRE))
+		return 0;
+	__atomic_add_fetch(&d->ld_filtered, 1, __ATOMIC_RELAXED);
+	return 1;
+}
+
+static void lfu_digest_bulk(struct lfu_digest *d, __u32 slots)
+{
+	size_t len = (size_t)slots * LFU_CS;
+	size_t off = 0;
+
+	while (off < len) {
+		struct llapi_scan_chunk ch;
+		struct llapi_scan_inode li;
+		__u32 i;
+		int rc;
+
+		rc = llapi_scan_chunk_parse((char *)lfu_buf + off, len - off,
+					    LFU_CS, &ch);
+		ASSERTF(rc == 0, "chunk at %zu: %s", off, strerror(-rc));
+		for (i = 0; i < ch.lc_count; i++) {
+			const struct llapi_scan_data *p;
+
+			rc = llapi_scan_chunk_inode(&ch, i, &li);
+			ASSERTF(rc == 0, "record %u: %s", i, strerror(-rc));
+			p = &li.li_ea[LFU_EA_PATH];
+			ASSERTF(p->ld_buf != NULL, "record "DFID" has no path",
+				PFID(&li.li_fid));
+			ASSERTF(p->ld_len == 0 ||
+				((const char *)p->ld_buf)[0] != '/',
+				"path '%.*s' is not relative", (int)p->ld_len,
+				(const char *)p->ld_buf);
+			if (p->ld_len == 0)
+				d->ld_root_seen = true;
+			ASSERTF(li.li_valid & LFU_ATTR_BIT(LFU_ATTR_MODE),
+				"record "DFID" has no mode", PFID(&li.li_fid));
+			if (S_ISDIR(li.li_mode) &&
+			    li.li_ea[LFU_EA_LOV].ld_buf != NULL) {
+				d->ld_dir_lovs++;
+				if (p->ld_len == 3 &&
+				    memcmp(p->ld_buf, "sub", 3) == 0)
+					d->ld_sub_lov = true;
+			}
+			d->ld_count++;
+			d->ld_sum += obj_hash(&li.li_fid, li.li_mode,
+					      li.li_nlink, p->ld_buf,
+					      p->ld_len);
+		}
+		off += (size_t)ch.lc_slots * LFU_CS;
+	}
+}
+
+#define LFU_NS_PARAM(source) {						\
+	.lsop_size = sizeof(struct llapi_scan_open_param),		\
+	.lsop_source = (source),					\
+	.lsop_features = LFU_FEATURE_BIT(LFU_FEATURE_JUMBO_CHUNKS) |	\
+			LFU_FEATURE_BIT(LFU_FEATURE_PARTIAL_RECORDS),	\
+	.lsop_chunk_size = LFU_CS,					\
+}
+
+static struct llapi_scan *lfu_open_lp(const struct llapi_scan_open_param *lp)
+{
+	struct llapi_scan *lfu;
+	int rc;
+
+	rc = llapi_scan_open(testdir, lp, &lfu);
+	ASSERTF(rc == 0, "llapi_scan_open(%s): %s", testdir, strerror(-rc));
+	return lfu;
+}
+
+static struct llapi_scan *lfu_open_ns(__u32 threads, llapi_scan_filter_t filter,
+				      void *data, __u32 source)
+{
+	struct llapi_scan_open_param lp = LFU_NS_PARAM(source);
+
+	lp.lsop_thread_count = threads;
+	lp.lsop_filter = filter;
+	lp.lsop_data = data;
+	return lfu_open_lp(&lp);
+}
+
+/* Read @lfu to its end; return the number of reads. */
+static unsigned int lfu_read_ns(struct llapi_scan *lfu, struct lfu_digest *d)
+{
+	struct llapi_scan_reply r = { .lsr_size = sizeof(r) };
+	unsigned int reads = 0;
+	int rc;
+
+	do {
+		rc = llapi_scan_read(lfu, r.lsr_cursor, r.lsr_cursor_len,
+				     lfu_buf, LFU_SLOTS, &r);
+		ASSERTF(rc == 0, "llapi_scan_read: %s", strerror(-rc));
+		lfu_digest_bulk(d, r.lsr_slots);
+		reads++;
+	} while (!r.lsr_eof);
+	ASSERTF(r.lsr_summary.lss_emitted == d->ld_count,
+		"summary: %llu emitted, %llu read",
+		(unsigned long long)r.lsr_summary.lss_emitted,
+		(unsigned long long)d->ld_count);
+	/* what the filter dropped is in the eof summary, as scanned too */
+	ASSERTF(r.lsr_summary.lss_filtered == d->ld_filtered &&
+		r.lsr_summary.lss_scanned == r.lsr_summary.lss_emitted +
+		r.lsr_summary.lss_errors + d->ld_filtered,
+		"summary: %llu scanned, %llu errors, %llu filtered of %u",
+		(unsigned long long)r.lsr_summary.lss_scanned,
+		(unsigned long long)r.lsr_summary.lss_errors,
+		(unsigned long long)r.lsr_summary.lss_filtered,
+		d->ld_filtered);
+	return reads;
+}
+
+#define T11_DESC "llapi_scan_read() sends the objects of a namespace walk"
+static void test11(void)
+{
+	struct lfu_digest want = { .ld_lock = PTHREAD_MUTEX_INITIALIZER };
+	struct lfu_digest got = { .ld_lock = PTHREAD_MUTEX_INITIALIZER };
+	struct llapi_scan_reply first = { .lsr_size = sizeof(first) };
+	struct llapi_scan_reply r;
+	struct llapi_scan_info info = { .lsi_size = sizeof(info) };
+	struct llapi_scan_summary sum = { .lss_size = sizeof(sum) };
+	struct llapi_scan_open_param lp;
+	struct llapi_scan *lfu;
+	char path[PATH_MAX];
+	unsigned int reads;
+	unsigned int i;
+	int rc;
+
+	make_tree();
+	/* only a directory's own default layout is sent, not the root's */
+	rc = snprintf(path, sizeof(path), "%s/sub", testdir);
+	ASSERTF(rc > 0 && (size_t)rc < sizeof(path), "path too long");
+	rc = llapi_file_create(path, 0, -1, 1, LOV_PATTERN_RAID0);
+	ASSERTF(rc == 0, "setstripe %s: %s", path, strerror(-rc));
+	rc = snprintf(path, sizeof(path), "%s/many", testdir);
+	ASSERTF(rc > 0 && (size_t)rc < sizeof(path), "path too long");
+	rc = mkdir(path, 0700);
+	ASSERTF(rc == 0, "mkdir(%s): %s", path, strerror(errno));
+	for (i = 0; i < LFU_TEST_FILES; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "f%03u", i);
+		create_file(path, name);
+	}
+
+	rc = llapi_scan_namespace(testdir, NULL, digest_cb, &want);
+	ASSERTF(rc == 0, "llapi_scan_namespace: %s", strerror(-rc));
+	ASSERTF(want.ld_count == TREE_OBJECTS + 1 + LFU_TEST_FILES,
+		"walk found %llu objects", (unsigned long long)want.ld_count);
+
+	/* LFU_SOURCE_ANY walks a directory */
+	lfu = lfu_open_ns(0, NULL, NULL, LFU_SOURCE_ANY);
+	rc = llapi_scan_info(lfu, &info);
+	ASSERTF(rc == 0 && info.lsi_source == LFU_SOURCE_NAMESPACE &&
+		info.lsi_kind == LFU_KIND_MDT_INODES &&
+		(info.lsi_eas & LFU_EA_BIT(LFU_EA_PATH)) &&
+		(info.lsi_attrs & LFU_ATTR_BIT(LFU_ATTR_MODE)),
+		"info: source %u attrs %#x eas %#x", info.lsi_source,
+		info.lsi_attrs, info.lsi_eas);
+	reads = lfu_read_ns(lfu, &got);
+	llapi_scan_close(lfu, NULL);
+	ASSERTF(got.ld_count == want.ld_count && got.ld_sum == want.ld_sum,
+		"stream: %llu objects (%#llx); walk: %llu (%#llx)",
+		(unsigned long long)got.ld_count,
+		(unsigned long long)got.ld_sum,
+		(unsigned long long)want.ld_count,
+		(unsigned long long)want.ld_sum);
+	ASSERTF(got.ld_root_seen, "no record for the start point");
+	ASSERTF(reads > 2, "%u reads: too few to test", reads);
+	ASSERTF(got.ld_dir_lovs == 1 && got.ld_sub_lov,
+		"%u directories sent a layout, expected only sub",
+		got.ld_dir_lovs);
+
+	/* the same with four walk threads taking turns at the buffer */
+	memset(&got, 0, sizeof(got));
+	pthread_mutex_init(&got.ld_lock, NULL);
+	lfu = lfu_open_ns(4, NULL, NULL, LFU_SOURCE_NAMESPACE);
+	lfu_read_ns(lfu, &got);
+	llapi_scan_close(lfu, NULL);
+	ASSERTF(got.ld_count == want.ld_count && got.ld_sum == want.ld_sum,
+		"4 threads: %llu objects; walk: %llu",
+		(unsigned long long)got.ld_count,
+		(unsigned long long)want.ld_count);
+
+	/* the filter is given lsop_data, and what it drops is not sent */
+	memset(&got, 0, sizeof(got));
+	pthread_mutex_init(&got.ld_lock, NULL);
+	lfu = lfu_open_ns(0, dat_filter, &got, LFU_SOURCE_NAMESPACE);
+	lfu_read_ns(lfu, &got);
+	rc = llapi_scan_close(lfu, &sum);
+	ASSERTF(rc == 0 && sum.lss_filtered == got.ld_filtered,
+		"close: rc %d, %llu filtered", rc,
+		(unsigned long long)sum.lss_filtered);
+	ASSERTF(got.ld_data == &got, "filter given %p, not lsop_data %p",
+		got.ld_data, (void *)&got);
+	ASSERTF(got.ld_filtered == 1 &&
+		got.ld_count == want.ld_count - 1,
+		"filtered %u, sent %llu of %llu", got.ld_filtered,
+		(unsigned long long)got.ld_count,
+		(unsigned long long)want.ld_count);
+
+	/* a selection without a FID still names its objects by one */
+	memset(&got, 0, sizeof(got));
+	pthread_mutex_init(&got.ld_lock, NULL);
+	lp = (struct llapi_scan_open_param)LFU_NS_PARAM(LFU_SOURCE_NAMESPACE);
+	lp.lsop_attrs = LFU_ATTR_BIT(LFU_ATTR_MODE);
+	lp.lsop_eas = LFU_EA_BIT(LFU_EA_PATH);
+	lfu = lfu_open_lp(&lp);
+	rc = llapi_scan_info(lfu, &info);
+	ASSERTF(rc == 0 && info.lsi_eas == LFU_EA_BIT(LFU_EA_PATH),
+		"info: eas %#x for the path alone", info.lsi_eas);
+	lfu_read_ns(lfu, &got);
+	llapi_scan_close(lfu, NULL);
+	ASSERTF(got.ld_count == want.ld_count,
+		"mode and path: %llu objects; walk: %llu",
+		(unsigned long long)got.ld_count,
+		(unsigned long long)want.ld_count);
+
+	/* a walk goes forward only: a cursor from before is stale */
+	lfu = lfu_open_ns(0, NULL, NULL, LFU_SOURCE_NAMESPACE);
+	rc = llapi_scan_read(lfu, NULL, 0, lfu_buf, LFU_SLOTS, &first);
+	ASSERTF(rc == 0 && !first.lsr_eof && first.lsr_slots == LFU_SLOTS,
+		"first read: rc %d eof %u slots %u", rc, first.lsr_eof,
+		first.lsr_slots);
+	r = first;
+	rc = llapi_scan_read(lfu, r.lsr_cursor, r.lsr_cursor_len, lfu_buf,
+			     LFU_SLOTS, &r);
+	ASSERTF(rc == 0, "second read: %s", strerror(-rc));
+	rc = llapi_scan_read(lfu, first.lsr_cursor, first.lsr_cursor_len,
+			     lfu_buf, LFU_SLOTS, &r);
+	ASSERTF(rc == -ESTALE, "an old cursor: %d", rc);
+	rc = llapi_scan_read(lfu, NULL, 0, lfu_buf, LFU_SLOTS, &r);
+	ASSERTF(rc == -ESTALE, "the start again: %d", rc);
+	/* and closing in the middle of a walk ends it */
+	rc = llapi_scan_close(lfu, NULL);
+	ASSERTF(rc == 0, "close mid-walk: %s", strerror(-rc));
+
+	/* also while the filter drops every object left (LU-20730) */
+	memset(&got, 0, sizeof(got));
+	pthread_mutex_init(&got.ld_lock, NULL);
+	lfu = lfu_open_ns(4, drop_filter, &got, LFU_SOURCE_NAMESPACE);
+	r = (struct llapi_scan_reply){ .lsr_size = sizeof(r) };
+	rc = llapi_scan_read(lfu, NULL, 0, lfu_buf, LFU_SLOTS, &r);
+	ASSERTF(rc == 0 && !r.lsr_eof, "first read: rc %d eof %u", rc,
+		r.lsr_eof);
+	__atomic_store_n(&got.ld_drop, true, __ATOMIC_RELEASE);
+	usleep(10000);
+	i = __atomic_load_n(&got.ld_filtered, __ATOMIC_ACQUIRE);
+	rc = llapi_scan_close(lfu, NULL);
+	ASSERTF(rc == 0, "close while filtering: %s", strerror(-rc));
+	i = __atomic_load_n(&got.ld_filtered, __ATOMIC_ACQUIRE) - i;
+	ASSERTF(i < 16, "the walk dropped %u objects after the close", i);
+
+	/* a walk has one shard */
+	lp = (struct llapi_scan_open_param)LFU_NS_PARAM(LFU_SOURCE_NAMESPACE);
+	lp.lsop_shard_count = 2;
+	rc = llapi_scan_open(testdir, &lp, &lfu);
+	ASSERTF(rc == -EINVAL, "two shards of a walk: %d", rc);
+	/* and cannot fill every scalar, so needs li_valid read */
+	lp.lsop_shard_count = 0;
+	lp.lsop_features = 0;
+	rc = llapi_scan_open(testdir, &lp, &lfu);
+	ASSERTF(rc == -EINVAL, "a walk without partial records: %d", rc);
+}
+
 static struct test_tbl_entry test_tbl[] = {
 	TEST_REGISTER(0),
 	TEST_REGISTER(1),
@@ -777,6 +1118,7 @@ static struct test_tbl_entry test_tbl[] = {
 	TEST_REGISTER(8),
 	TEST_REGISTER(9),
 	TEST_REGISTER(10),
+	TEST_REGISTER(11),
 	TEST_REGISTER_END
 };
 

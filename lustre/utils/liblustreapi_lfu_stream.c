@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 
 #include <lustre/lustreapi.h>
 
@@ -374,8 +375,20 @@ static int lfu_open_common(const char *target,
 	lfu->lf_sum.lss_size = sizeof(lfu->lf_sum);
 	lfu->lf_start_usec = lfu_now_usec();
 
+	/* a directory is walked, anything else read as a target */
+	if (lpl->lsop_source == LFU_SOURCE_ANY) {
+		struct stat st;
+
+		lpl->lsop_source = stat(target, &st) == 0 &&
+				  S_ISDIR(st.st_mode) ? LFU_SOURCE_NAMESPACE :
+							LFU_SOURCE_DEVICE;
+	}
+
 	switch (lpl->lsop_source) {
-	case LFU_SOURCE_ANY:
+	case LFU_SOURCE_NAMESPACE:
+		lfu->lf_info.lsi_source = LFU_SOURCE_NAMESPACE;
+		rc = scan_namespace_lfu_open(target, lfu, lpl);
+		break;
 	case LFU_SOURCE_DEVICE:
 		lfu->lf_info.lsi_source = LFU_SOURCE_DEVICE;
 		rc = scan_device_lfu_open(target, lfu, lpl);
@@ -395,7 +408,8 @@ static int lfu_open_common(const char *target,
 
 /**
  * llapi_scan_open() - open a scan as an LFU Object Stream
- * @target:	a device for LFU_SOURCE_DEVICE
+ * @target:	a device for LFU_SOURCE_DEVICE, a directory for
+ *		LFU_SOURCE_NAMESPACE, or either for LFU_SOURCE_ANY
  * @lp:		what to scan and how to send it
  * @lfup:	the stream, for llapi_scan_read() and llapi_scan_close()
  *

@@ -63,10 +63,8 @@ MDT answers for even where the file was never archived.
 .B lfsr_lmm
 is the object's own
 .B trusted.lov
-as stored, and differs from a namespace scan's in two places: a directory
-with no default layout of its own has none, where a namespace scan reports
-the filesystem root's, and an instantiated DoM component carries its layout
-generation in
+as stored, and differs from a namespace scan's in one place: an
+instantiated DoM component carries its layout generation in
 .IR lmm_stripe_offset ,
 where a namespace scan reports the MDT index.
 .B trusted.lma
