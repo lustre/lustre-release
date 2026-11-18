@@ -7417,6 +7417,7 @@ test_84()
 	$LFS setquota -g $TSTUSR -B 100M $DIR ||
 		error "failed to set group quota for $TSTUSR"
 	$LFS quota -gv $TSTUSR $DIR
+	wait_quota_synced ost1 OST0000 grp $TSTID hardlimit 102400
 
 	$RUNAS $DD of=$testfile1 count=200 conv=nocreat oflag=direct &&
 		quota_error g $TSTUSR "dd succeed, expect EDQUOT"
@@ -7424,6 +7425,7 @@ test_84()
 	$LFS setquota -g $TSTUSR -B 300M $DIR ||
 		error "failed to set group quota for $TSTUSR"
 	$LFS quota -gv $TSTUSR $DIR
+	wait_quota_synced ost1 OST0000 grp $TSTID hardlimit 307200
 
 	$RUNAS $DD of=$testfile1 count=200 conv=nocreat oflag=direct ||
 		quota_error g $TSTUSR "dd failed, expect succeed"
