@@ -14150,6 +14150,9 @@ test_300() {
 	local mount_opts=$(csa_add "$MOUNT_OPTS" "" "user_principal=$principal")
 	local client1=${clients_arr[0]}
 
+	stack_trap "zconf_umount_clients $client1 $MOUNT || true;
+		zconf_mount_clients $client1 $MOUNT" EXIT
+
 	log "Mount with user_principal=$principal"
 	zconf_umount_clients $client1 $MOUNT || true
 	zconf_mount_clients $client1 $MOUNT "$mount_opts" ||
