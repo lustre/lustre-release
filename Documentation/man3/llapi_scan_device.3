@@ -434,6 +434,7 @@ is normally zero. The exception is ldiskfs inodes left on the orphan list
 with no links at all, as in a snapshot of a target in service or after a
 crash: they are counted in
 .IR ss_skipped .
+So is every object in a block of the inode table that cannot be read.
 Lustre's own open\-unlinked files are not among them: PENDING keeps a
 link to each, so they are read and classified
 .BR LLAPI_SCAN_CLS_ORPHAN .
@@ -533,10 +534,11 @@ is set and the target's label names another filesystem.
 .TP 15
 .B -EIO
 a read the scan cannot go on without failed: the superblock, the group
-descriptors, the inode bitmap or the inode table. An object that cannot be
-read is skipped and counted in
-.IR ss_skipped ;
-this is the read that leaves the scan nowhere to go.
+descriptors or the inode bitmap. An object that cannot be read is skipped
+and counted in
+.IR ss_skipped ,
+and so is every object in a block of the inode table that cannot be read:
+the scan goes on with the next block.
 .TP 15
 .B -EACCES
 the caller cannot read the device. Reading a target exposes the metadata
@@ -556,11 +558,15 @@ deliver one twice.
 has no effect here. A scan of a target skips an object it cannot read
 rather than trusting it, and reports how many in
 .IR ss_skipped ,
-which is part of the answer and not a diagnostic. A read of the inode
-table itself is the exception: nothing has advanced past it, so the scan
-of that target ends with
-.B -EIO
-rather than reading the same block again. It is accepted so that one
+which is part of the answer and not a diagnostic.
+A block of the inode table that cannot be read is skipped the same way:
+it is read as zeroes and its objects are counted in
+.IR ss_skipped .
+Only a read error the scan cannot get past, such as running out of memory
+to record the bad block, ends the scan of that target with
+.BR -EIO .
+.B LLAPI_SCAN_F_STOP_ON_ERROR
+is accepted so that one
 .I lfsp_flags
 value works with
 .BR llapi_scan_namespace (3)

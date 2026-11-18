@@ -16276,6 +16276,89 @@ test_305() {
 }
 run_test 305 "lfs find --device prints encrypted names as a client does"
 
+test_306() {
+	[[ "$mds1_FSTYPE" == ldiskfs ]] || skip "ldiskfs only test"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+
+	(( MDS1_VERSION >= $(version_code 2.17.60) )) ||
+		skip "Need MDS >= 2.17.60 to scan past a bad inode table block"
+
+	local mdt1=$(mdsdevname 1)
+	local dm=${FSNAME}_${tdir}_eio
+	local all=$TMP/$tfile.all
+	local lost=$TMP/$tfile.lost
+	local want=$TMP/$tfile.want
+	local got=$TMP/$tfile.got
+	local ino bad bs isz per first sectors start len rest n
+
+	stack_trap "rm -f $all $lost $want $got $got.raw $got.err"
+	is_mounted $MOUNT || setup_noconfig
+	check_mount || error "check_mount failed"
+
+	mkdir_on_mdt0 $MOUNT/$tdir || error "mkdir $tdir failed"
+	stack_trap "rm -rf $MOUNT/$tdir"
+	createmany -o $MOUNT/$tdir/f 100 || error "createmany failed"
+	# name and FID of each file, as the client sees them
+	$LFS path2fid $MOUNT/$tdir/f* | tr -d '[]' |
+		awk '{ sub(":$", "", $1); sub(".*/", "", $1); print $1, $2 }' |
+		sort -k 2 > $all
+	(( $(wc -l < $all) == 100 )) || error "$(wc -l < $all) FIDs, want 100"
+	sync; sync
+
+	stop mds1 || error "stop mds1 failed"
+	stack_trap "start mds1 $mdt1 $MDS_MOUNT_OPTS || true"
+
+	# the block of the inode table holding f50, and the names in it
+	ino=$(do_facet mds1 "$DEBUGFS -c -R 'stat /ROOT/$tdir/f50' $mdt1" \
+		2>/dev/null | awk '/^Inode:/ { print $2; exit }')
+	[[ -n "$ino" ]] || error "no inode for /ROOT/$tdir/f50 on $mdt1"
+	bad=$(do_facet mds1 "$DEBUGFS -c -R 'imap <$ino>' $mdt1" 2>/dev/null |
+		awk '/located at block/ { sub(",", "", $4); print $4 }')
+	bs=$(do_facet mds1 "$DUMPE2FS -h $mdt1" 2>/dev/null |
+		awk '/^Block size:/ { print $3 }')
+	isz=$(do_facet mds1 "$DUMPE2FS -h $mdt1" 2>/dev/null |
+		awk '/^Inode size:/ { print $3 }')
+	[[ -n "$bad" && -n "$bs" && -n "$isz" ]] ||
+		error "inode $ino: block '$bad', sizes '$bs' '$isz'"
+	per=$((bs / isz))
+	first=$(((ino - 1) / per * per + 1))
+	do_facet mds1 "$DEBUGFS -c -R 'ls -p /ROOT/$tdir' $mdt1" 2>/dev/null |
+		awk -F/ -v lo=$first -v hi=$((first + per)) \
+			'$2 >= lo && $2 < hi && $6 ~ /^f/ { print $6 }' |
+		sort > $lost
+	n=$(wc -l < $lost)
+	(( n > 0 )) || error "no file of $tdir in block $bad with inode $ino"
+	echo "block $bad holds inodes $first-$((first + per - 1)): $(cat $lost)"
+	awk 'NR == FNR { lost[$1] = 1; next } !($1 in lost) { print $2 }' \
+		$lost $all | sort > $want
+
+	# the same target, with that one block unreadable
+	sectors=$(do_facet mds1 "blockdev --getsz $mdt1")
+	start=$((bad * bs / 512))
+	len=$((bs / 512))
+	rest=$((start + len))
+	do_facet mds1 "printf '%s\n' '0 $start linear $mdt1 0' \
+		'$start $len error' \
+		'$rest $((sectors - rest)) linear $mdt1 $rest' |
+		$DMSETUP create $dm" || error "dmsetup create $dm failed"
+	stack_trap "do_facet mds1 $DMSETUP remove $dm"
+
+	do_facet --quiet mds1 \
+		"$LFS find --device /dev/mapper/$dm -type f -printf '%LF\n'" \
+		> $got.raw 2> $got.err ||
+		error "the scan stopped at block $bad: $(cat $got.err)"
+	tr -d '[]' < $got.raw | sort | comm -12 - <(awk '{ print $2 }' $all) \
+		> $got
+
+	# every file but those in the bad block, and the scan says so
+	diff $want $got || error "the scan lost or kept the wrong objects"
+	grep -q "objects were skipped" $got.err ||
+		error "no warning for the skipped objects: $(cat $got.err)"
+	(( $(grep -o "[0-9]* of" $got.err | awk '{ print $1 }') >= n )) ||
+		error "fewer than $n objects counted skipped: $(cat $got.err)"
+}
+run_test 306 "lfs find --device reads past an unreadable inode table block"
+
 #
 # (This was sanity/802a)
 #

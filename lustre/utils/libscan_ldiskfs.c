@@ -61,6 +61,10 @@ struct scan_ldiskfs_worker {
 	unsigned int		 sw_bufsize;
 	void			*sw_bufs[SCAN_EA_BUFS];
 	int			 sw_nbufs;
+	/* inode table blocks of this chunk that could not be read */
+	blk64_t			*sw_bad;
+	unsigned int		 sw_nbad;
+	unsigned int		 sw_bad_cap;
 };
 
 static const char *const scan_xattr_name[LLAPI_SCAN_XA_MAX] = {
@@ -214,6 +218,85 @@ void scan_ldiskfs_close(void *tgt)
 	free(t);
 }
 
+static bool scan_blk_is_itable(ext2_filsys fs, blk64_t blk)
+{
+	dgrp_t g;
+
+	for (g = 0; g < fs->group_desc_count; g++) {
+		blk64_t loc = ext2fs_inode_table_loc(fs, g);
+
+		if (loc != 0 && blk >= loc &&
+		    blk < loc + fs->inode_blocks_per_group)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * A read of the device failed.  Read a multi-block request again one block
+ * at a time, as e2fsck does, so that only the blocks that fail are lost.
+ * Such a block of the inode table is handed back as zeroes and remembered,
+ * so the scan counts the objects it holds as skipped and goes on with the
+ * rest of the table.  Any other block keeps its error.
+ */
+static errcode_t scan_read_error(io_channel channel, unsigned long block,
+				 int count, void *data, size_t size,
+				 int actual, errcode_t error)
+{
+	ext2_filsys fs = channel->app_data;
+	struct scan_ldiskfs_worker *wk = fs->priv_data;
+	char *p = data;
+	int i;
+
+	if (count > 1) {
+		for (i = 0; i < count; i++, p += channel->block_size) {
+			error = io_channel_read_blk64(channel, block + i, 1, p);
+			if (error != 0)
+				return error;
+		}
+		return 0;
+	}
+	if (count != 1 || !scan_blk_is_itable(fs, block))
+		return error;
+
+	if (wk->sw_nbad == wk->sw_bad_cap) {
+		unsigned int cap = wk->sw_bad_cap ? wk->sw_bad_cap * 2 : 16;
+		blk64_t *bad = realloc(wk->sw_bad, cap * sizeof(*bad));
+
+		if (bad == NULL)
+			return error;
+		wk->sw_bad = bad;
+		wk->sw_bad_cap = cap;
+	}
+	wk->sw_bad[wk->sw_nbad++] = block;
+	memset(data, 0, channel->block_size);
+
+	return 0;
+}
+
+/* whether @ino is in an inode table block that could not be read */
+static bool scan_ino_unread(const struct scan_ldiskfs_worker *wk,
+			    ext2_ino_t ino)
+{
+	ext2_filsys fs = wk->sw_fs;
+	__u64 ipg = fs->super->s_inodes_per_group;
+	dgrp_t group = (ino - 1) / ipg;
+	blk64_t blk;
+	unsigned int i;
+
+	if (wk->sw_nbad == 0)
+		return false;
+
+	blk = ext2fs_inode_table_loc(fs, group) +
+	      (ino - 1) % ipg * EXT2_INODE_SIZE(fs->super) / fs->blocksize;
+	for (i = 0; i < wk->sw_nbad; i++)
+		if (wk->sw_bad[i] == blk)
+			return true;
+
+	return false;
+}
+
 int scan_ldiskfs_worker_init(void *tgt, void **wctxp)
 {
 	struct scan_ldiskfs_tgt *t = tgt;
@@ -256,6 +339,8 @@ int scan_ldiskfs_worker_init(void *tgt, void **wctxp)
 	}
 	/* verify each inode it reads; see SCAN_EXT2_FLAGS */
 	wk->sw_fs->flags &= ~EXT2_FLAG_IGNORE_CSUM_ERRORS;
+	wk->sw_fs->priv_data = wk;
+	wk->sw_fs->io->read_error = scan_read_error;
 
 	/* The scan buffer has to be at least the on-disk inode size, so that
 	 * the inline xattr region comes back with the inode.
@@ -306,6 +391,7 @@ void scan_ldiskfs_worker_fini(void *tgt, void *wctx)
 		ext2fs_free_mem(&wk->sw_inode);
 	if (wk->sw_fs != NULL)
 		ext2fs_close_free(&wk->sw_fs);
+	free(wk->sw_bad);
 	free(wk);
 }
 
@@ -583,6 +669,7 @@ int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx,
 		*done = 1;
 	}
 
+	wk->sw_nbad = 0;
 	err = ext2fs_inode_scan_goto_blockgroup(wk->sw_scan, (int)group);
 	if (err != 0)
 		return -EIO;
@@ -632,7 +719,8 @@ int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx,
 			continue;
 		}
 		/*
-		 * A read of the inode table itself failed, and nothing has
+		 * A read of the inode table failed in a way that
+		 * scan_read_error() could not get past, and nothing has
 		 * advanced -- retrying would read the same block forever.
 		 * That one ends the scan of this target.
 		 */
@@ -667,6 +755,12 @@ int scan_ldiskfs_scan_chunk(void *tgt, void *wctx, __u64 idx,
 		 */
 		if (!ext2fs_test_inode_bitmap2(t->st_fs->inode_map, ino))
 			continue;
+
+		/* its block of the table read as zeroes */
+		if (scan_ino_unread(wk, ino)) {
+			sink->sk_skip(sink->sk_ctx, LLAPI_SCAN_SKIP_IO);
+			continue;
+		}
 
 		if (!scan_inode_plausible(wk->sw_inode, inode_size)) {
 			sink->sk_skip(sink->sk_ctx, LLAPI_SCAN_SKIP_INVALID);
