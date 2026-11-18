@@ -220,6 +220,7 @@ autodetect_target() {
 	rhel10.0) target="6.12-rhel10.0";;
 	rhel10.1) target="6.12-rhel10.1";;
 	rhel10.2) target="6.12-rhel10.2";;
+	rhel10.3) target="6.12-rhel10.3";;
         sles11.4) target="$(uname -r | cut -d . -f 1,2)-sles11sp4";;
         sles11.3) target="$(uname -r | cut -d . -f 1,2)-sles11sp3";;
         sles11*)  target="$(uname -r | cut -d . -f 1,2)-sles11";;
