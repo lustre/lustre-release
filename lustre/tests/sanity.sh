@@ -3902,7 +3902,7 @@ run_test 27K "basic ops on dir with foreign LMV"
 test_27Ke() {
 	(( $MDS1_VERSION >= $(version_code v2_17_52-77-gaec30763f9) )) ||
 		skip "need MDS >= 2.17.52.77 for enable_foreign_dir"
-
+	do_facet mds1 "[[ -w /etc/group ]]" || skip_env "read-only /etc/group"
 
 	local param=mdt.$FSNAME-*.enable_foreign_dir
 	local param_gid=${param}_gid
@@ -34745,6 +34745,7 @@ test_300ne()
 	(( $MDS1_VERSION >= $(version_code 2.17.51) )) ||
 		skip "Need MDS >= 2.17.51 for supp remote_dir_gid"
 	remote_mds_nodsh && skip "remote MDS with nodsh"
+	do_facet mds1 "[[ -w /etc/group ]]" || skip_env "read-only /etc/group"
 
 	local param_gid="mdt.*.enable_remote_dir_gid"
 	local old_gid=($(do_facet mds1 $LCTL get_param -n $param_gid))
