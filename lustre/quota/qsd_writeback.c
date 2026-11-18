@@ -114,7 +114,11 @@ static void qsd_add_deferred(struct qsd_instance *qsd, struct list_head *list,
 		} else if (upd->qur_ver < tmp->qur_ver) {
 			continue;
 		} else {
-			list_add_tail(&upd->qur_link, &tmp->qur_link);
+			/*
+			 * upd has a higher version than tmp: insert it right
+			 * after tmp to keep the list in ascending order
+			 */
+			list_add(&upd->qur_link, &tmp->qur_link);
 			return;
 		}
 	}

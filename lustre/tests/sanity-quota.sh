@@ -4880,6 +4880,112 @@ test_42()
 }
 run_test 42 "lfs quota should include default quota info"
 
+# Count the IDs in a range of project IDs which have a given hard limit
+# in the global index copy of a quota slave.
+# usage: count_prj_limits_on_qsd facet dev base count limit
+#   facet: facet of the quota slave, e.g. ost1
+#   dev:   target name of the quota slave, e.g. OST0000
+#   base:  first project ID of the range
+#   count: number of project IDs in the range
+#   limit: hard limit to match, in kbytes
+# Prints the number of matching IDs.
+count_prj_limits_on_qsd() {
+	local facet=$1
+	local dev=$2
+	local base=$3
+	local count=$4
+	local limit=$5
+
+	do_facet $facet $LCTL get_param -n \
+		osd-*.*-${dev}.quota_slave.limit_project |
+		awk -v lo=$base -v hi=$((base + count)) -v lim=$limit '
+		/id:/ { id = $NF + 0; next }
+		/hard:/ {
+			h = $0; sub(/.*hard: */, "", h); sub(/,.*/, "", h)
+			if (id >= lo && id < hi && h + 0 == lim) n++
+		}
+		END { print n + 0 }'
+}
+
+# Wait until a quota slave has the expected number of IDs with a limit.
+# usage: wait_prj_limits_on_qsd facet dev base count limit expect deadline
+#   facet, dev, base, count, limit: as for count_prj_limits_on_qsd()
+#   expect:   number of matching IDs to wait for
+#   deadline: value of $SECONDS after which to give up
+# Returns 0 when the count is reached, 1 on timeout.
+wait_prj_limits_on_qsd() {
+	local facet=$1
+	local dev=$2
+	local base=$3
+	local count=$4
+	local limit=$5
+	local expect=$6
+	local deadline=$7
+	local n
+
+	while true; do
+		n=$(count_prj_limits_on_qsd $facet $dev $base $count $limit)
+		(( n == expect )) && return 0
+		(( SECONDS < deadline )) || break
+		sleep 1
+	done
+	echo "$dev: $n IDs with limit $limit, expected $expect"
+	return 1
+}
+
+test_47() {
+	is_project_quota_supported || skip "project quota is not supported"
+	(( OST1_VERSION >= $(version_code 2.17.61.120) )) ||
+		skip "need OST >= 2.17.61.120 for sorted deferred updates"
+
+	local base=60000
+	local count=500
+	local limit=1048576
+	local par=8
+	# must stay well below QSD_WB_INTERVAL (60s), after which the slave
+	# reintegrates and would hide a stalled deferred update list
+	local wait=30
+	local deadline
+	local dev
+	local i
+
+	setup_quota_test || error "setup quota failed with $?"
+	set_ost_qtype $QTYPE || error "enable ost quota failed"
+	quota_init
+
+	stack_trap "seq $base $((base + count - 1)) |
+		xargs -P $par -I{} $LFS setquota -p {} --delete $MOUNT"
+
+	# set limits from several processes at once, so that the glimpses
+	# reach the quota slaves out of order and get deferred
+	seq $base $((base + count - 1)) |
+		xargs -P $par -I{} $LFS setquota -p {} -B $limit -I 0 $MOUNT ||
+		error "set project quota failed"
+
+	deadline=$((SECONDS + wait))
+	for ((i = 1; i <= OSTCOUNT; i++)); do
+		dev=$(printf "OST%04x" $((i - 1)))
+		wait_prj_limits_on_qsd ost$i $dev $base $count $limit \
+			$count $deadline ||
+			error "$dev: new limits not on quota slave"
+	done
+
+	seq $base $((base + count - 1)) |
+		xargs -P $par -I{} $LFS setquota -p {} --delete $MOUNT ||
+		error "delete project quota failed"
+
+	deadline=$((SECONDS + wait))
+	for ((i = 1; i <= OSTCOUNT; i++)); do
+		dev=$(printf "OST%04x" $((i - 1)))
+		wait_prj_limits_on_qsd ost$i $dev $base $count $limit \
+			0 $deadline ||
+			error "$dev: deleted limits still on quota slave"
+	done
+
+	cleanup_quota_test
+}
+run_test 47 "parallel setquota limits reach all quota slaves"
+
 test_delete_qid()
 {
 	local qslv_file=$1
