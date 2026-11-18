@@ -6,8 +6,7 @@ llapi_find_device \- run lfs find's predicates over a scan of a target
 .B #include <lustre/lustreapi.h>
 .PP
 .BI "int llapi_find_device(const char *" target ,
-.BI "                      struct find_param *" param ,
-.BI "                      const struct llapi_scan_param *" sp ");"
+.BI "                      struct find_param *" param ");"
 .PP
 .fi
 .SH DESCRIPTION
@@ -16,9 +15,9 @@ applies the search in
 .I param
 to the objects of the MDT or OST named by
 .IR target ,
-which it reads directly, as an LFU Object Stream from
-.BR llapi_scan_open (3),
-and prints what matches.  The predicates are
+which it reads directly as
+.BR llapi_scan_open (3)
+does, and prints what matches.  The predicates are
 .BR lfs-find (1)'s,
 and it is what
 .B lfs find --device
@@ -50,7 +49,7 @@ obj:1442
 .EE
 .LP
 Only
-.B LLAPI_SCAN_F_INTERNAL
+.I fp_scan_internal
 reaches those, so an
 .I fp_print_fid
 search without it prints the first form and nothing else. Those objects have
@@ -74,33 +73,12 @@ on the target, which
 .B -printf %i
 prints. A read that meets an error still delivers the objects before it.
 .LP
-.I sp
-is the parameter block
-.BR llapi_scan_device (3)
-takes, or NULL for its defaults, so a knob added there needs no change here.
-.I lfsp_flags
-carries
-.B LLAPI_SCAN_F_INTERNAL
-as it does for a scan.  Three of its fields are the search's to decide and
-are overwritten whatever the caller set:
-.IR lfsp_want ,
-.I lfsp_thread_count
-and
-.IR lfsp_filter .
-.I lfsp_stats
-is filled as
-.BR llapi_scan_device (3)
-fills it, so a program can see that part of the target was skipped.
-Its
-.I ss_emitted
-counts the objects the search judged, not the ones it matched.
-.I lfsp_got
-is left untouched rather than filled for the caller: it would report the
-demand mask the search settled on and not the one the caller asked for.
-.I lfsp_filter
-goes because there is no caller data to pair a filter with: the
-scan carries this function's own state, and a caller's callback would be
-handed that.
+.I fp_scan_internal
+in
+.I param
+also gives the search the objects the target keeps for itself, which no
+namespace reaches. Objects that could not be read are skipped, and a
+warning at the end says how many there were.
 .LP
 A target holds objects and not a namespace, so a search that needs one is
 refused rather than answered wrongly: see ERRORS.  A size or a block count
@@ -125,14 +103,10 @@ hardlinked file once per link and tests the name it arrived by; a scan meets
 the object once and tests the pattern against every name in its
 .IR trusted.link ,
 so a file matching under any of its names is reported once. An object with
-no linkea has no name to test (an OST data object, and the
-.BR CLS_INTERNAL ,
-.B CLS_NO_LMA
-and
-.B CLS_AGENT
-records
-.B LLAPI_SCAN_F_INTERNAL
-delivers) and is counted undecided rather than answered. The filesystem
+no linkea has no name to test (an OST data object, and the objects the
+target keeps for itself, which
+.I fp_scan_internal
+adds) and is counted undecided rather than answered. The filesystem
 root and
 .IR .lustre ,
 which have no linkea either, are neither matched nor counted.
@@ -164,10 +138,6 @@ a negative errno on failure.
 or
 .I param
 is NULL, or
-.I lfsp_size
-is outside the range this library accepts: shorter than its minimum,
-longer than 4096 bytes, or longer than its own definition with a byte past the
-end of it set. Also when
 .I fp_print_fid
 is set together with
 .IR fp_format_printf_str ,
@@ -183,7 +153,7 @@ this build has no scanning backend, or the search needs something a target
 scan does not have. The two share this value, so a caller that skips its
 work where a build cannot scan at all must not also skip it on a node that
 can. See
-.BR llapi_scan_device (3),
+.BR llapi_scan_open (3),
 whose return value this function passes back unchanged, and which separates
 the two. What a target scan does not have is
 a mounted filesystem
@@ -208,9 +178,7 @@ and
 over a target whose label carries no index.
 A search runs the scan single-threaded, since
 .I fp_lmd
-is one buffer for the whole of it, which is why
-.I lfsp_thread_count
-is among the fields above rather than a knob.
+is one buffer for the whole of it.
 .TP 15
 .B -ENAMETOOLONG
 .I fp_fid2path_mnt
@@ -234,11 +202,8 @@ is not a directory.
 .TP 15
 .B -EXDEV
 .I target
-belongs to another filesystem than the one it is compared with: that of
-.I fp_fid2path_mnt
-where the search has one, and
-.I lfsp_fsname
-otherwise.
+belongs to another filesystem than that of
+.IR fp_fid2path_mnt .
 .TP 15
 .B -ENOENT
 .I target
@@ -251,8 +216,8 @@ the backend refused the target.
 the target could not be read.
 .LP
 Any other error
-.BR llapi_scan_device (3)
-returns is passed back as well;
+.BR llapi_scan_open (3)
+returns for the target is passed back as well;
 .BR -EACCES ,
 a device the caller cannot read, is the one a non-root caller meets first.
 .SH NOTES
@@ -274,8 +239,8 @@ never asked. An object that still cannot be placed has no pathname:
 and, with no mount to ask, under DNE, anything whose ancestors live on
 another MDT. Such an object
 is counted and reported rather than printed. A name in a directory whose
-names are encrypted (its fscrypt context, read with
-.BR LLAPI_SCAN_NAMES_ENC )
+names are encrypted (its fscrypt context, sent as
+.BR LFU_EA_ENC )
 is printed as a client built with Lustre's own llcrypt lists it without the
 key: base64url, or for a name longer than two blocks '+' and a digest of the
 FID and the name. The pathnames are relative to
@@ -300,13 +265,6 @@ read through the mount, with the owner's directories looked up once each and
 kept. The filesystem of the mount is compared with the target's label, and a
 target of any other filesystem is refused with
 .BR -EXDEV .
-A search without the mount and a plain
-.BR llapi_scan_device ()
-caller have no mount, and set
-.I lfsp_fsname
-on
-.I sp
-for the same check.
 .LP
 Without
 .IR fp_fid2path_mnt ,
@@ -408,17 +366,12 @@ is counted as undecided and not printed:
         param\->fp_size_sign  = \-1;       /* greater than; '+size' is \-1 */
         param\->fp_type       = S_IFREG;
 \&
-        rc = llapi_find_device("/dev/vdb", param, NULL);
+        rc = llapi_find_device("/dev/vdb", param);
         llapi_find_param_free(param);
 .EE
 .LP
-.I sp
-is NULL here, so the scan runs with
-.BR llapi_scan_device (3)'s
-defaults; pass one with
-.I lfsp_flags
-set to
-.B LLAPI_SCAN_F_INTERNAL
+Set
+.I fp_scan_internal
 to search the target's own objects as well as the visible ones.
 .SH AVAILABILITY
 .B llapi_find_device()
@@ -428,8 +381,5 @@ user application interface library since release 2.18.0.
 .\" Added in commit v2_17_57-xxx-gxxxxxxxxx
 .SH SEE ALSO
 .BR lfs-find (1),
-.BR llapi_scan_device (3),
-.BR llapi_scan_namespace (3),
 .BR llapi_scan_open (3),
-.BR llapi_scan_rec_path (3),
 .BR lustreapi (7)

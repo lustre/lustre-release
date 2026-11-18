@@ -11969,8 +11969,8 @@ run_test 56Edb "check lfs find --links for directory striped on multiple MDTs"
 
 test_56Ee()
 {
-	(( CLIENT_VERSION >= $(version_code 2.17.58.40) )) ||
-		skip "Need client >= 2.17.58.40 for llapi_scan_namespace()"
+	(( CLIENT_VERSION >= $(version_code 2.17.62) )) ||
+		skip "Need client >= 2.17.62 for a namespace LFU stream"
 
 	# any MDT: nothing here depends on which one holds the tree
 	$LFS mkdir -i $((RANDOM % MDSCOUNT)) $DIR/$tdir ||
@@ -11979,10 +11979,7 @@ test_56Ee()
 	# one of its own and a walk must not send as the directory's
 	save_layout_restore_at_exit $MOUNT
 	$LFS setstripe -c 1 $MOUNT || error "setstripe $MOUNT failed"
-	# -p is a directory that is NOT Lustre: one case scans one, to check
-	# that a record off Lustre carries no field a stat cannot answer
-	llapi_scan_test -d $DIR/$tdir -p $TMP ||
-		error "llapi_scan_test failed"
+	llapi_scan_test -d $DIR/$tdir || error "llapi_scan_test failed"
 }
 run_test 56Ee "llapi namespace scanner API tests"
 

@@ -5,7 +5,7 @@
  */
 
 /*
- * The interface between llapi_scan_device() and a device backend.
+ * The interface between a device scan and a device backend.
  *
  * A backend gets an object's attributes off a target and hands them over;
  * what the bytes mean stays in liblustreapi, so a second backend is a second

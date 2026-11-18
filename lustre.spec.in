@@ -391,7 +391,7 @@ Obsoletes: lustre-osd-mount < %{version}
 %description osd-ldiskfs-mount
 Provide a shared library (dso) that can be loaded into various
 lustre tools (mount/mkfs) to provide support for ldisfs.
-It also holds the ldiskfs backend of llapi_scan_device().
+It also holds the ldiskfs backend of a device scan, llapi_scan_open().
 
 # with lustre_utils
 %endif

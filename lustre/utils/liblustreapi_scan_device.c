@@ -5,10 +5,10 @@
  */
 
 /*
- * llapi_scan_device(): llapi_scan_namespace()'s records, read off a
- * target instead of walked from a client.  A backend reads the objects
- * (lustreapi_scan_backend.h) and everything Lustre knows about them is
- * here, which is what keeps libext2fs out of this library.
+ * A scan of a target's device, read as an LFU Object Stream: the objects
+ * read off a target instead of walked from a client.  A backend reads the
+ * objects (lustreapi_scan_backend.h) and everything Lustre knows about
+ * them is here, which is what keeps libext2fs out of this library.
  *
  * Author: Hiroshi Nishida <hnishida@thelustrecollective.com>
  */
@@ -35,24 +35,18 @@
 #include <dlfcn.h>
 #endif
 
-/* One scan.  Shared by every worker; only sd_cursor, sd_end, sd_stop_rc and
- * sd_error are written after the workers start, and those are atomic.
- */
+/* One open target, read by a device stream in the caller's thread. */
 struct scan_dev {
 	const struct llapi_scan_backend	*sd_be;
 	void				*sd_tgt;
 	struct llapi_scan_tgt		 sd_tgt_info;
-	llapi_scan_cb_t			 sd_cb;
 	llapi_scan_cb_t			 sd_filter;
 	void				*sd_data;
 	__u64				 sd_want;
 	__u64				 sd_flags;
 	enum llapi_scan_class		 sd_visible;
 	__u32				 sd_want_xattr;
-	__u64				 sd_cursor;	/* next chunk out */
-	__u64				 sd_end;	/* one past the last */
-	int				 sd_stop_rc;	/* consumer's value */
-	int				 sd_error;	/* backend's, first */
+	int				 sd_stop_rc;	/* the filter's error */
 };
 
 /*
@@ -66,13 +60,9 @@ static_assert(sizeof(struct lmv_user_md) +
 	      LMV_MAX_STRIPE_COUNT * sizeof(struct lmv_user_mds_data) <=
 	      SCAN_LMV_BUF, "SCAN_LMV_BUF holds every stripe");
 
-/* One worker: its own backend context, its own counters, its own name
- * buffer, so that nothing but the merge at the end is shared.
- */
+/* The buffers a record's pointers point into, as scan_rec_build() fills. */
 struct scan_worker {
 	struct scan_dev		*sw_dev;
-	void			*sw_bectx;
-	struct llapi_scan_stats	 sw_stats;
 	char			 sw_name[NAME_MAX + 1];
 	/*
 	 * The record's LMV is an lmv_user_md, or an lmv_foreign_md for a
@@ -86,7 +76,6 @@ struct scan_worker {
 		struct lmv_foreign_md	 sl_foreign;
 		char			 sl_buf[SCAN_LMV_BUF];
 	}			 sw_lmv;
-	pthread_t		 sw_thread;
 };
 
 /*
@@ -746,7 +735,7 @@ static void scan_size(const struct llapi_scan_obj *obj, __u64 want,
 		 * the inode's own are its xattrs, which mdt_pack_attr2body()
 		 * does not report either.  On an OST the object is the data,
 		 * so its own blocks are exactly what that target holds, which
-		 * is what llapi_scan_device.3 promises for one.
+		 * is what llapi_scan_open(3) promises for one.
 		 */
 		rec->lfsr_stx.stx_blocks = S_ISREG(obj->so_mode) && !ost ? 0 :
 					   obj->so_blocks;
@@ -941,38 +930,6 @@ static bool scan_obj_fid(const struct scan_dev *dev,
 	return fid_is_igif(fid);
 }
 
-/* The cheap stage: what the object carries, before any xattr is read. */
-static int scan_sink_prefilter(void *ctx, const struct llapi_scan_obj *obj)
-{
-	struct scan_worker *w = ctx;
-	struct scan_dev *dev = w->sw_dev;
-	struct llapi_scan_rec rec;
-	int rc;
-
-	w->sw_stats.ss_seen++;
-
-	if (__atomic_load_n(&dev->sd_stop_rc, __ATOMIC_ACQUIRE) != 0)
-		return -1;
-
-	if (dev->sd_filter == NULL)
-		return 0;
-
-	scan_rec_obj(dev, obj, &rec);
-	rc = dev->sd_filter(&rec, dev->sd_data);
-	if (rc > 0) {
-		w->sw_stats.ss_filtered++;
-		return 1;
-	}
-	if (rc < 0) {
-		int zero = 0;
-
-		__atomic_compare_exchange_n(&dev->sd_stop_rc, &zero, rc, false,
-					    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		return -1;
-	}
-	return 0;
-}
-
 /*
  * The record of an object the scan keeps: its own attributes, then what its
  * xattrs say.  @w holds the buffers the record's pointers point into.
@@ -1044,143 +1001,6 @@ static void scan_rec_build(const struct scan_dev *dev, struct scan_worker *w,
 	scan_names_enc(obj, dev->sd_want, rec);
 	scan_size(obj, dev->sd_want,
 		  dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_OST, rec);
-}
-
-static int scan_sink_object(void *ctx, const struct llapi_scan_obj *obj)
-{
-	struct scan_worker *w = ctx;
-	struct scan_dev *dev = w->sw_dev;
-	struct lustre_mdt_attrs lma = { 0 };
-	struct llapi_scan_rec rec;
-	enum llapi_scan_class cls;
-	bool have_lma;
-	int rc;
-
-	have_lma = scan_decode_lma(obj, &lma);
-	cls = scan_classify(&lma, have_lma,
-			    dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_MDT,
-			    scan_has_link(obj));
-	w->sw_stats.ss_class[cls]++;
-
-	/*
-	 * Only the target's own subject matter: the namespace-visible objects
-	 * on an MDT, the data objects on an OST, which has no namespace at
-	 * all.  The rest is counted and kept back unless it was asked for.
-	 */
-	if (cls != dev->sd_visible &&
-	    !(dev->sd_flags & LLAPI_SCAN_F_INTERNAL))
-		return 0;
-
-	scan_rec_build(dev, w, obj, &lma, have_lma, cls, &rec);
-
-	/* counted as handed over, as a walk counts it: a stop included */
-	w->sw_stats.ss_emitted++;
-	rc = dev->sd_cb(&rec, dev->sd_data);
-	if (rc != 0) {
-		int zero = 0;
-
-		/* first stopper wins: several workers can decide at once */
-		__atomic_compare_exchange_n(&dev->sd_stop_rc, &zero, rc, false,
-					    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		return -1;
-	}
-
-	return 0;
-}
-
-static void scan_sink_skip(void *ctx, enum llapi_scan_skip why)
-{
-	struct scan_worker *w = ctx;
-
-	/*
-	 * ss_seen is counted in the pre-filter, so only a skip raised before
-	 * the object ever got there is counted here as well: a consumer
-	 * checking its accounting needs emitted, filtered and skipped to be
-	 * parts of seen rather than a separate tally.  SKIP_XATTR is raised
-	 * after the pre-filter has run and its object is already in ss_seen,
-	 * so counting it again would inflate exactly the torn-read case
-	 * these counters exist to describe.
-	 */
-	if (why != LLAPI_SCAN_SKIP_XATTR)
-		w->sw_stats.ss_seen++;
-	w->sw_stats.ss_skipped++;
-}
-
-static void *scan_worker_run(void *arg)
-{
-	struct scan_worker *w = arg;
-	struct scan_dev *dev = w->sw_dev;
-	struct llapi_scan_sink sink = {
-		.sk_ctx		= w,
-		.sk_want_xattr	= dev->sd_want_xattr,
-		.sk_prefilter	= scan_sink_prefilter,
-		.sk_object	= scan_sink_object,
-		.sk_skip	= scan_sink_skip,
-	};
-
-	for (;;) {
-		__u64 idx;
-		int done = 0;
-		int rc;
-
-		if (__atomic_load_n(&dev->sd_stop_rc, __ATOMIC_ACQUIRE) != 0 ||
-		    __atomic_load_n(&dev->sd_error, __ATOMIC_ACQUIRE) != 0)
-			break;
-
-		idx = __atomic_fetch_add(&dev->sd_cursor, 1, __ATOMIC_RELAXED);
-		if (idx >= __atomic_load_n(&dev->sd_end, __ATOMIC_ACQUIRE))
-			break;
-
-		rc = dev->sd_be->sb_scan_chunk(dev->sd_tgt, w->sw_bectx, idx,
-					       0, &sink, &done);
-		if (rc < 0) {
-			int zero = 0;
-
-			/* a consumer's stop is already recorded; anything
-			 * else ends the scan, for every worker
-			 */
-			if (__atomic_load_n(&dev->sd_stop_rc,
-					    __ATOMIC_ACQUIRE) == 0)
-				__atomic_compare_exchange_n(&dev->sd_error,
-							    &zero, rc, false,
-							    __ATOMIC_ACQ_REL,
-							    __ATOMIC_ACQUIRE);
-			break;
-		}
-
-		/*
-		 * The backend knows there is nothing at or beyond this
-		 * chunk.  Chunks are handed out in order, so that is the end
-		 * of the target for every worker, not just this one.
-		 */
-		if (done) {
-			__u64 end = __atomic_load_n(&dev->sd_end,
-						    __ATOMIC_ACQUIRE);
-
-			while (idx + 1 < end &&
-			       !__atomic_compare_exchange_n(&dev->sd_end, &end,
-							    idx + 1, false,
-							    __ATOMIC_ACQ_REL,
-							    __ATOMIC_ACQUIRE))
-				;
-			break;
-		}
-	}
-
-	return NULL;
-}
-
-static void scan_stats_merge(struct llapi_scan_stats *to,
-			     const struct llapi_scan_stats *from)
-{
-	unsigned int i;
-
-	to->ss_seen += from->ss_seen;
-	to->ss_emitted += from->ss_emitted;
-	to->ss_skipped += from->ss_skipped;
-	to->ss_filtered += from->ss_filtered;
-	for (i = 0; i < LLAPI_SCAN_CLS_MAX; i++)
-		to->ss_class[i] += from->ss_class[i];
 }
 
 /*
@@ -1303,8 +1123,8 @@ static void scan_open_error(const char *device, int rc)
  * A search has to know what it is reading before it can say whether a
  * predicate can be answered at all -- llapi_find_device() decides --ost and
  * --mdt against the label this reports.  An open and a close, which reads
- * the superblock and the group descriptors and no inode; llapi_scan_device()
- * opens the target again for itself, which also keeps this from holding it
+ * the superblock and the group descriptors and no inode; a scan opens
+ * the target again for itself, which also keeps this from holding it
  * open meanwhile.
  *
  * Return: 0 with @tgt filled, or a negative errno.
@@ -1332,51 +1152,6 @@ int scan_device_target(const char *device, struct llapi_scan_tgt *tgt)
 	be->sb_close(handle);
 
 	return 0;
-}
-
-/*
- * One sweep of the target: every chunk once, delivered to whatever @dev
- * names as the consumer.
- */
-static int scan_device_sweep(struct scan_dev *dev, struct scan_worker *workers,
-			     unsigned int nworkers,
-			     struct llapi_scan_stats *stats)
-{
-	unsigned int started;
-	unsigned int i;
-	int rc = 0;
-
-	/* the caller's thread is one of the workers */
-	for (started = 1; started < nworkers; started++) {
-		rc = pthread_create(&workers[started].sw_thread, NULL,
-				    scan_worker_run, &workers[started]);
-		if (rc != 0) {
-			/*
-			 * Degraded, not failed: the cursor feeds whatever
-			 * workers exist and the scan still covers everything,
-			 * so this must not turn a complete result into an
-			 * error a caller would retry.
-			 */
-			llapi_error(LLAPI_MSG_WARN | LLAPI_MSG_NO_ERRNO, -rc,
-				    "scanning with %u of %u threads",
-				    started, nworkers);
-			rc = 0;
-			break;
-		}
-	}
-
-	scan_worker_run(&workers[0]);
-
-	for (i = 1; i < started; i++)
-		pthread_join(workers[i].sw_thread, NULL);
-
-	for (i = 0; i < nworkers; i++)
-		scan_stats_merge(stats, &workers[i].sw_stats);
-	if (rc == 0)
-		rc = dev->sd_error;
-
-	/* a consumer that stopped the sweep hears its own value back */
-	return dev->sd_stop_rc != 0 ? dev->sd_stop_rc : rc;
 }
 
 /*
@@ -1413,179 +1188,6 @@ static int scan_check_fsname(const char *device,
 	return -EXDEV;
 }
 
-/**
- * llapi_scan_device() - scan a target's own objects, one record per object
- * @device:	block device, image or snapshot holding an MDT or OST
- * @sp:		scan parameters, or NULL for the defaults
- * @cb:		called once per object
- * @data:	passed to @cb and to sp->lfsp_filter untouched
- *
- * The target is opened read-only and is neither mounted nor coordinated
- * with.  It may be in service, at the cost of a stale view and the odd
- * object caught mid-update.  One that is unreadable or plainly invalid is
- * skipped and counted in lfsp_stats; another can give an inconsistent record.
- *
- * Records carry no path: a device holds names and parent FIDs, in lfsr_name
- * and lfsr_parent_fid.  The callback contract is llapi_scan_namespace()'s,
- * thread-safety included.
- *
- * lfsp_fsname, when not NULL, is the filesystem the caller resolves FIDs
- * against; a target of any other is refused with -EXDEV.
- *
- * Return: 0 on success, or a negative errno.  -ENOTSUP means this build
- * has no backend for the target; -ENOPKG means the backend is here and
- * refused the target, which is a different thing to tell a user and a
- * different thing for a test to skip on.  A callback returning non-zero
- * stops the scan, and its value is returned unchanged.
- */
-int llapi_scan_device(const char *device, const struct llapi_scan_param *sp,
-		      llapi_scan_cb_t cb, void *data)
-{
-	struct llapi_scan_param spl = { 0 };
-	struct llapi_scan_stats stats = { 0 };
-	struct scan_worker *workers;
-	struct scan_dev dev = { 0 };
-	unsigned int nworkers;
-	unsigned int i;
-	__u64 known;
-	int rc;
-
-	if (device == NULL || cb == NULL)
-		return -EINVAL;
-
-	if (sp != NULL) {
-		rc = scan_param_copyin(&spl, sp, LLAPI_SCAN_F_KNOWN_DEV);
-		if (rc != 0)
-			return rc;
-		sp = &spl;
-		/* only now: a short lfsp_size may not reach lfsp_stats */
-		if (spl.lfsp_stats != NULL &&
-		    spl.lfsp_stats->ss_size < LLAPI_SCAN_STATS_MIN_SIZE)
-			return -EINVAL;
-	}
-
-	pthread_once(&scan_backend_once, scan_backend_load);
-	if (scan_backend == NULL)
-		return -ENOTSUP;
-
-	dev.sd_be = scan_backend;
-	dev.sd_cb = cb;
-	dev.sd_data = data;
-	dev.sd_filter = sp != NULL ? sp->lfsp_filter : NULL;
-	dev.sd_flags = sp != NULL ? sp->lfsp_flags : 0;
-	/* everything: no field here costs a read of its own, only the
-	 * object's xattrs, which are one read whatever is asked of them
-	 */
-	dev.sd_want = scan_want_widen(sp != NULL && sp->lfsp_want != 0 ?
-				      sp->lfsp_want : ~0ULL);
-	dev.sd_want_xattr = scan_want_xattr(dev.sd_want);
-
-	rc = dev.sd_be->sb_open(device, &dev.sd_tgt, &dev.sd_tgt_info);
-	if (rc < 0) {
-		scan_open_error(device, rc);
-		return rc;
-	}
-
-	/*
-	 * Which objects are the target's subject matter depends on what the
-	 * target is, so a device whose label names neither is refused rather
-	 * than guessed at: on a filesystem that is not a Lustre target no
-	 * object has an LMA, every one of them classifies as CLS_NO_LMA, and
-	 * a scan that delivered nothing would return 0 and read as an empty
-	 * target.  Neither ENOTSUP, the answer for a build with no backend,
-	 * nor ENOPKG, the answer for a target the backend refused: a
-	 * caller keys its own behaviour off all three.
-	 */
-	if (!(dev.sd_tgt_info.tt_flags &
-	      (LLAPI_SCAN_TGT_MDT | LLAPI_SCAN_TGT_OST))) {
-		llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -EINVAL,
-			    "%s: label '%s' names no MDT or OST", device,
-			    dev.sd_tgt_info.tt_label);
-		rc = -EINVAL;
-		goto out_close;
-	}
-
-	rc = scan_check_fsname(device, &dev.sd_tgt_info, spl.lfsp_fsname);
-	if (rc != 0)
-		goto out_close;
-
-	/*
-	 * The target is known now, so the demand mask can be answered for
-	 * this scan rather than for the entry point: what a scan of a device
-	 * fills, less the fields only the other kind of target has, less the
-	 * MDT index where the label did not carry one.
-	 */
-	known = LLAPI_SCAN_WANT_KNOWN_DEV;
-	if (dev.sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_MDT)
-		known &= ~(__u64)LLAPI_SCAN_WANT_OST_ONLY;
-	else
-		known &= ~(__u64)LLAPI_SCAN_WANT_MDT_ONLY;
-	if (!(dev.sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_INDEX))
-		known &= ~(__u64)LLAPI_SCAN_MDT_INDEX;
-	scan_param_report_got(sp, dev.sd_want, known);
-
-	dev.sd_end = dev.sd_tgt_info.tt_chunks;
-	dev.sd_visible = dev.sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_OST ?
-			 LLAPI_SCAN_CLS_OST_OBJ : LLAPI_SCAN_CLS_VISIBLE;
-
-	nworkers = sp != NULL && sp->lfsp_thread_count > 1 ?
-		   sp->lfsp_thread_count : 1;
-	workers = calloc(nworkers, sizeof(*workers));
-	if (workers == NULL) {
-		rc = -ENOMEM;
-		goto out_close;
-	}
-
-	for (i = 0; i < nworkers; i++) {
-		workers[i].sw_dev = &dev;
-		rc = dev.sd_be->sb_worker_init(dev.sd_tgt,
-					       &workers[i].sw_bectx);
-		if (rc < 0) {
-			/*
-			 * Degraded, not failed, once one worker exists: the
-			 * same reasoning as the pthread_create() arm below.
-			 * A backend opens the device again per worker, and
-			 * lfsp_thread_count is a __u8, so running out here is
-			 * a caller asking for more than the node has.
-			 */
-			if (i == 0)
-				goto out_workers;
-			llapi_error(LLAPI_MSG_WARN | LLAPI_MSG_NO_ERRNO, rc,
-				    "scanning with %u of %u workers",
-				    i, nworkers);
-			nworkers = i;
-			rc = 0;
-			break;
-		}
-	}
-
-	rc = scan_device_sweep(&dev, workers, nworkers, &stats);
-
-	if (sp != NULL && sp->lfsp_stats != NULL) {
-		struct llapi_scan_stats *out = sp->lfsp_stats;
-		__u32 size = out->ss_size;
-
-		if (size > sizeof(stats))
-			size = sizeof(stats);
-		/* a whole counter, never half of one */
-		size = scan_stats_whole(size);
-		stats.ss_size = size;
-		memcpy(out, &stats, size);
-	}
-
-out_workers:
-	for (i = 0; i < nworkers; i++) {
-		if (workers[i].sw_bectx != NULL)
-			dev.sd_be->sb_worker_fini(dev.sd_tgt,
-						  workers[i].sw_bectx);
-	}
-	free(workers);
-out_close:
-	dev.sd_be->sb_close(dev.sd_tgt);
-
-	return rc;
-}
-
 /*
  * The device as a source of an LFU Object Stream, for llapi_scan_open().
  *
@@ -1606,7 +1208,7 @@ out_close:
  * of the position after the last object it accounted for, and the error
  * comes from the next read, which starts there.  So a filter that stops
  * the scan, or an inode table that cannot be read at all, loses no object
- * read before it, as llapi_scan_device() delivers those too.
+ * read before it.
  */
 #define LFU_DEV_CURSOR_MAGIC	0x6455464cU	/* "LFUd" */
 #define LFU_DEV_CURSOR_VERSION	1
@@ -2133,8 +1735,7 @@ static const struct lfu_stream_ops lfu_dev_ops = {
 };
 
 /**
- * scan_device_lfu_rec() - a device stream's record, as llapi_scan_device()
- * would have delivered it
+ * scan_device_lfu_rec() - a device stream's record, as lfs find judges it
  * @lfu:	the device stream the record was read from
  * @li:		the record, from llapi_scan_chunk_inode()
  * @rec:	filled in; lfsr_name and lfsr_lmv are valid until the next
@@ -2243,9 +1844,12 @@ int scan_device_lfu_rec(struct llapi_scan *lfu,
  *		are filled here
  * @lp:		the caller's parameters, already checked
  *
- * Return: 0, or a negative errno as llapi_scan_device() returns one.
- * lfsp_thread_count above 1 is -EINVAL: a stream reads in the caller's
- * thread, and is read in parallel by opening its shards.
+ * Return: 0, or a negative errno: -ENOTSUP without a scan backend,
+ * -EINVAL for a flag it does not know or a target that is neither an MDT
+ * nor an OST, -EXDEV for a target of another filesystem than lfsp_fsname,
+ * or what opening @device returns.  lfsp_thread_count above 1 is -EINVAL:
+ * a stream reads in the caller's thread, and is read in parallel by
+ * opening its shards.
  */
 int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 			 const struct llapi_scan_open_param *lp)
@@ -2283,7 +1887,7 @@ int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 		scan_open_error(device, rc);
 		goto out_free;
 	}
-	/* as llapi_scan_device(): neither an MDT nor an OST is refused */
+	/* a target that is neither an MDT nor an OST is refused */
 	if (!(dev->sd_tgt_info.tt_flags &
 	      (LLAPI_SCAN_TGT_MDT | LLAPI_SCAN_TGT_OST))) {
 		llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -EINVAL,
@@ -2296,7 +1900,7 @@ int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 	if (rc != 0)
 		goto out_close;
 
-	/* as llapi_scan_device() answers lfsp_got, for this target */
+	/* the fields this target can answer, which lfsp_got reports */
 	known = LLAPI_SCAN_WANT_KNOWN_DEV;
 	if (dev->sd_tgt_info.tt_flags & LLAPI_SCAN_TGT_MDT)
 		known &= ~(__u64)LLAPI_SCAN_WANT_OST_ONLY;

@@ -19,6 +19,10 @@
 
 #include <lustre/lustreapi.h>
 
+/* the scan record and its parameters, from lustreapi_internal.h */
+struct llapi_scan_param;
+struct llapi_scan_rec;
+
 /* the most objects one chunk names in its skipped list */
 #define LFU_BUILD_SKIP_MAX	64
 
@@ -116,7 +120,7 @@ int lfu_fill_inode(struct lfu_fill *f, const struct llapi_scan_inode *li,
 
 /*
  * A stream over a scan the library has set up itself, for its own
- * consumers: @sp as llapi_scan_device() takes it, its filter given
+ * consumers: @sp as a device scan takes it, its filter given
  * @sp_data.  @lp's own selection, filter and fsname are not read.
  */
 int lfu_open_scan(const char *target, const struct llapi_scan_open_param *lp,
@@ -135,7 +139,7 @@ int scan_device_lfu_open(const char *device, struct llapi_scan *lfu,
 			 const struct llapi_scan_open_param *lp);
 int scan_namespace_lfu_open(const char *path, struct llapi_scan *lfu,
 			    const struct llapi_scan_open_param *lp);
-/* a device stream's record, read back as llapi_scan_device() gives it */
+/* a device stream's record, read back as lfs find judges it */
 int scan_device_lfu_rec(struct llapi_scan *lfu,
 			const struct llapi_scan_inode *li,
 			struct llapi_scan_rec *rec);

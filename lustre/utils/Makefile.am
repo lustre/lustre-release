@@ -162,7 +162,7 @@ liblfu_codec_la_SOURCES = liblustreapi_lfu.c lustreapi_lfu.h
 liblfu_codec_la_CFLAGS = $(liblustreapi_la_CFLAGS)
 
 #
-# llapi_scan_device()'s backend.  With plugins -- the default -- it is a
+# a device scan's backend.  With plugins -- the default -- it is a
 # shared object beside mount_osd_ldiskfs.so, dlopen'ed on the first scan, so
 # that this library never links libext2fs and a client build carries no trace
 # of it.  Without them there is nowhere to dlopen from, and a build that has

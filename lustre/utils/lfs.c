@@ -7987,7 +7987,6 @@ static bool lfs_find_prints_names(const struct find_param *param)
 static int lfs_find_device(char **argv, struct find_param *param,
 			   int pathstart, int pathend)
 {
-	struct llapi_scan_param sp = { .lfsp_size = sizeof(sp) };
 	struct lfs_find_target *tgts = NULL;
 	struct lfs_find_target one = { 0 };
 	char mnt_fs[MAX_OBD_NAME + 1] = "";
@@ -8073,8 +8072,6 @@ static int lfs_find_device(char **argv, struct find_param *param,
 		return -EINVAL;
 	}
 
-	sp.lfsp_flags = param->fp_scan_internal ? LLAPI_SCAN_F_INTERNAL : 0;
-
 	if (device) {
 		snprintf(one.lt_device, sizeof(one.lt_device), "%s", device);
 		tgts = &one;
@@ -8159,7 +8156,7 @@ static int lfs_find_device(char **argv, struct find_param *param,
 			fprintf(stderr, "# %s (%s)\n", tgts[i].lt_name,
 				tgts[i].lt_device);
 
-		rc = llapi_find_device(tgts[i].lt_device, param, &sp);
+		rc = llapi_find_device(tgts[i].lt_device, param);
 		if (rc != 0) {
 			fprintf(stderr, "%s: failed for '%s': %s\n", progname,
 				tgts[i].lt_device, strerror(-rc));

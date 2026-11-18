@@ -5,7 +5,7 @@
  */
 
 /*
- * The ldiskfs backend of llapi_scan_device(): an MDT's or OST's objects read
+ * The ldiskfs backend of a device scan: an MDT's or OST's objects read
  * off the block device with libext2fs, unmounted and without the server.
  * Opened read-only; there is no write path here.
  *
@@ -144,7 +144,7 @@ static void scan_ldiskfs_label(const struct ext2_super_block *sb,
  * mean opposite things about the node.
  *
  * A device with no ext superblock at all -- a ZFS target, a raw LUN, a file
- * that is not an image -- says EINVAL, the same answer llapi_scan_device()
+ * that is not an image -- says EINVAL, the same answer a device scan
  * gives a label naming neither an MDT nor an OST.  It is not EIO: that is
  * documented as a read of the target having failed, which tells a caller to
  * look at the media.
@@ -445,7 +445,7 @@ static int scan_inode_plausible(const struct ext2_inode_large *inode,
  * the seconds unsigned turns a pre-1970 timestamp into a 2106 one, and
  * dropping the epoch bits puts anything past 2038 out by a multiple of
  * 2^32 -- either way the same object's mtime would differ between this
- * scanner and llapi_scan_namespace(), which is the comparison a consumer
+ * scanner and scan_namespace(), which is the comparison a consumer
  * filtering on age makes.
  */
 #define SCAN_EXT4_EPOCH_MASK	0x3
@@ -521,7 +521,7 @@ static void scan_inode_attrs(ext2_filsys fs,
 	 * The i_flags bits that share their values with STATX_ATTR_*, narrowed
 	 * to the set a namespace scan can also report: ll_dir_ioctl() puts
 	 * only IMMUTABLE, APPEND and -- under HAVE_LUSTRE_CRYPTO -- ENCRYPTED
-	 * in stx_attributes_mask, and llapi_scan_namespace() takes
+	 * in stx_attributes_mask, and scan_namespace() takes
 	 * stx_attributes from that mask.  Reporting COMPR and NODUMP here as
 	 * well would make one file answer "lfs find --attrs d" differently
 	 * depending on which scanner ran, where stx_attributes is meant to mean

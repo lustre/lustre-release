@@ -15460,7 +15460,7 @@ test_300b() {
 		error "$(echo "$missing" | wc -l) objects not given back"
 	}
 }
-run_test 300b "llapi_scan_device reads an OST's data objects"
+run_test 300b "llapi_scan_open reads an OST's data objects"
 
 test_300c() {
 	# ldiskfs only: a ZFS pool in use is refused

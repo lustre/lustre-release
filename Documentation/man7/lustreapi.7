@@ -131,19 +131,18 @@ Functions for HSM copytool operations and archive management.
 .BR llapi_hsm_state_get (3),
 .BR llapi_hsm_state_set (3)
 .SS Namespace Scanning
-Functions for walking a filesystem and reporting a record per object.
+Functions for reading a directory tree or a target's device as an LFU
+Object Stream, many objects at a time, and for running lfs find over a
+target.
 .PP
 .BR llapi_find_device (3),
 .BR llapi_scan_chunk_inode (3),
 .BR llapi_scan_chunk_parse (3),
 .BR llapi_scan_chunk_skipped (3),
 .BR llapi_scan_close (3),
-.BR llapi_scan_device (3),
 .BR llapi_scan_info (3),
-.BR llapi_scan_namespace (3),
 .BR llapi_scan_open (3),
-.BR llapi_scan_read (3),
-.BR llapi_scan_rec_path (3)
+.BR llapi_scan_read (3)
 .SS Persistent Client Cache (PCC)
 Functions for managing Persistent Client Cache operations.
 .PP

@@ -3176,7 +3176,7 @@ static bool find_prefilter(const struct llapi_scan_rec *rec,
 
 /*
  * The demand mask: which of the record's fields lfs find will need for
- * this search, in the LLAPI_SCAN_* bits llapi_scan_namespace() takes --
+ * this search, in the LLAPI_SCAN_* bits scan_namespace() takes --
  * but not with its convention for 0, which there means "the scanner's
  * default" and here means "nothing, so do not gather at all".  A caller
  * passing this to lfsp_want has to widen 0 itself, or turn the cheapest
@@ -4178,7 +4178,7 @@ static int find_device_targets(struct find_param *param,
 	int *indexes;
 	int i;
 
-	/* not a target at all: the errno llapi_scan_device() gives it */
+	/* not a target at all: the errno a device scan gives it */
 	if (!(tgt->tt_flags & (LLAPI_SCAN_TGT_MDT | LLAPI_SCAN_TGT_OST))) {
 		llapi_error(LLAPI_MSG_ERROR | LLAPI_MSG_NO_ERRNO, -EINVAL,
 			    "label '%s' names no MDT or OST", tgt->tt_label);
@@ -5175,11 +5175,10 @@ out_close:
  * llapi_find_device() - lfs find's predicates, over a scan of a target
  * @target:	block device, image or snapshot holding an MDT or OST
  * @param:	the same search this library runs against a namespace
- * @sp:		scan parameters, or NULL for the defaults
  *
- * The objects come from an LFU Object Stream of the target's device instead
- * of a namespace walk, so this reads a target directly and does not need it
- * mounted or its server running.  It prints pathnames, as a walk does.  An MDT object is
+ * The objects come from a scan of the target instead of a namespace walk,
+ * so this reads a target directly and does not need it mounted or its
+ * server running.  It prints pathnames, as a walk does.  An MDT object is
  * named from the directories the scan meets, as it goes, and its path starts
  * with "./" -- or with the fp_fid2path_mnt mount point, when one is given.
  * An OST object is named by the file that owns it, read through
@@ -5189,7 +5188,7 @@ out_close:
  *
  * fp_print_fid prints FIDs instead, as %LF does -- 0x200000401:0x1:0x0 -- or,
  * for an object carrying no trusted.lma to hold one, obj: and the target's
- * own id for it, reachable only under LLAPI_SCAN_F_INTERNAL.  So does a -printf
+ * own id for it, reachable only with fp_scan_internal.  So does a -printf
  * format without %p: neither waits for a directory or looks one up.
  * fp_zero_end chooses the separator, as for a walk.
  * The target is read as an LFU Object Stream, many objects a read; see
@@ -5198,27 +5197,15 @@ out_close:
  * A predicate whose answer is only in the mounted filesystem is refused
  * before the scan starts rather than silently matching nothing.
  *
- * @sp is the same struct llapi_scan_device() takes, so a knob added there
- * costs this function nothing.  lfsp_flags takes LLAPI_SCAN_F_INTERNAL, to be
- * given the objects the target keeps for itself as well as the ones a
- * namespace can reach.
- *
- * Three fields are the search's to decide and are set in its own copy
- * whatever the caller set: lfsp_want (the predicates decide it),
- * lfsp_thread_count and lfsp_filter.  lfsp_got is ignored, and the caller's
- * is left untouched.  lfsp_filter goes because this
- * function has no void *data of its own to give it: the scan carries find's
- * state, and a caller's callback would be handed that and read it as its own
- * context.  lfsp_stats is filled as llapi_scan_device() fills it.
+ * fp_scan_internal gives the search the objects the target keeps for
+ * itself as well as the ones a namespace can reach.
  *
  * Return: 0 on success, or a negative errno.
  */
-int llapi_find_device(const char *target, struct find_param *param,
-		      const struct llapi_scan_param *sp)
+int llapi_find_device(const char *target, struct find_param *param)
 {
 	struct llapi_scan_param spl = { .lfsp_size = sizeof(spl) };
 	struct llapi_scan_stats stats = { .ss_size = sizeof(stats) };
-	struct llapi_scan_stats *ustats = NULL;	/* the caller's, if any */
 	/* fds_mnt_fd first: every early exit closes it */
 	struct find_device_state st = { .fds_mnt_fd = -1 };
 	struct obd_uuid *obd_uuid;
@@ -5238,16 +5225,8 @@ int llapi_find_device(const char *target, struct find_param *param,
 		return -EINVAL;
 	by_fid = param->fp_print_fid;
 
-	if (sp) {
-		rc = scan_param_copyin(&spl, sp, LLAPI_SCAN_F_KNOWN_DEV);
-		if (rc != 0)
-			return rc;
-		/* filled after the scan, as llapi_scan_device() fills it */
-		ustats = spl.lfsp_stats;
-		if (ustats &&
-		    ustats->ss_size < LLAPI_SCAN_STATS_MIN_SIZE)
-			return -EINVAL;
-	}
+	if (param->fp_scan_internal)
+		spl.lfsp_flags = LLAPI_SCAN_F_INTERNAL;
 
 	rc = find_device_supported(param);
 	if (rc < 0)
@@ -5414,23 +5393,16 @@ int llapi_find_device(const char *target, struct find_param *param,
 	chk.tc_label = label;
 
 	spl.lfsp_want = find_device_want(param);
-	/* find's own: what the target answers, for find_device_cb() to see an
-	 * OST by.  The caller's would answer a question it did not ask.
-	 */
+	/* what the target answers, for find_device_cb() to see an OST by */
 	spl.lfsp_got = &st.fds_got;
 	spl.lfsp_stats = &stats;
-	/* see the note above: there is no caller data to pair it with */
-	spl.lfsp_filter = NULL;
 	/*
 	 * One thread: param->fp_lmd is one buffer for the whole search, and
 	 * per-thread copies mean changing struct find_param.
 	 */
 	spl.lfsp_thread_count = 1;
 
-	/*
-	 * mfs is --fid2path's mount; otherwise lfsp_fsname is the caller's
-	 * own answer, and the only one a run without a mount has.
-	 */
+	/* the --fid2path mount's filesystem, which the target has to be of */
 	if (mfs[0] != '\0')
 		spl.lfsp_fsname = mfs;
 	rc = find_device_scan(target, &spl, &st, &chk);
@@ -5508,22 +5480,6 @@ int llapi_find_device(const char *target, struct find_param *param,
 		rc = st.fds_path_rc;
 
 out:
-	/*
-	 * The scan's counters, so a program can see a partial answer and
-	 * not only a message: ss_skipped is what could not be read.
-	 * ss_emitted counts the records the search judged, not its matches.
-	 * Here, so a target that was skipped answers zeros and not the
-	 * counters of the caller's previous call.
-	 */
-	if (ustats) {
-		__u32 size = ustats->ss_size;
-
-		if (size > sizeof(stats))
-			size = sizeof(stats);
-		size = scan_stats_whole(size);
-		stats.ss_size = size;
-		memcpy(ustats, &stats, size);
-	}
 	scan_names_free(st.fds_names);
 	if (st.fds_mnt_fd >= 0)
 		close(st.fds_mnt_fd);

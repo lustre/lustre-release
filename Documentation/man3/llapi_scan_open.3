@@ -76,16 +76,18 @@ the fields this library does not know of are zero.
 .TP
 .I lsop_source
 .B LFU_SOURCE_DEVICE
-reads an MDT or OST from its block device, image or snapshot, as
-.BR llapi_scan_device (3)
-does.
+reads an MDT or OST from its block device, image or snapshot. The target
+is opened read-only: it is not mounted, not modified, and the server that
+owns it is neither asked nor told, so a target in service is read
+without interrupting it, at the cost of a stale view and the odd object
+caught mid-update and skipped. By default a device stream sends the
+target's own subject matter: the objects a namespace can reach on an
+MDT, the data objects on an OST.
 .B LFU_SOURCE_NAMESPACE
 walks the directory
 .I target
-on a client, as
-.BR llapi_scan_namespace (3)
-does, in a thread of its own that writes into each read's buffer as the
-read waits. A walk cannot fill every scalar of every object (a striped
+on a client, in a thread of its own that writes into each read's buffer
+as the read waits. A walk cannot fill every scalar of every object (a striped
 directory's size, for one, is not the MDT's to give), so it must be
 opened with
 .BR LFU_FEATURE_PARTIAL_RECORDS ,
@@ -128,10 +130,8 @@ each of them, in as many threads. A namespace walk has one shard.
 .TP
 .I lsop_flags
 .B LLAPI_SCAN_OPEN_F_INTERNAL
-also sends the target's own objects, as
-.B LLAPI_SCAN_F_INTERNAL
-does for
-.BR llapi_scan_device (3).
+also sends the objects a device keeps for itself: llogs, quota files,
+the object index and the like, which no namespace reaches.
 A namespace walk has no such objects to send, and refuses it with
 .BR -EINVAL .
 An unknown flag is refused.
@@ -336,10 +336,8 @@ in the chunk's
 .I scanned
 and
 .IR errors .
-A walk goes on past a directory it cannot read, as
-.BR llapi_scan_namespace (3)
-does, and remembers the error: the read that ends the walk sends what it
-placed, without
+A walk goes on past a directory it cannot read, and remembers the error:
+the read that ends the walk sends what it placed, without
 .IR lsr_eof ,
 and the next read returns that error.
 .LP
@@ -374,9 +372,27 @@ for a source this library does not have,
 for a target of another filesystem than
 .IR lsop_fsname ,
 .B -ENOTDIR
-for a walk of something that is not a directory, and otherwise what
-.BR llapi_scan_device (3)
-returns for the target.
+for a walk of something that is not a directory. For a device it also
+returns
+.B -EINVAL
+for a device holding no filesystem the backend recognises, or whose label
+names neither an MDT nor an OST,
+.B -ENOTSUP
+for a build with no backend for the target,
+.B -ENOPKG
+for a target the backend refuses, such as an MDT whose
+.B dirdata
+feature the installed libext2fs does not support,
+.B -ENOENT
+for a device that does not exist,
+.B -EACCES
+for one the caller cannot read (a device exposes the metadata of every
+object on it, so reading it is as privileged as the device node), and
+.B -EIO
+for a read the scan cannot go on without: the superblock, the group
+descriptors or the inode bitmap. An object that cannot be read, or that
+sits in a block of the inode table that cannot be read, is skipped and
+counted in the chunk's errors.
 .B llapi_scan_read()
 returns
 .B -ESTALE
@@ -443,7 +459,7 @@ are part of the
 user application interface library since release 2.18.0.
 .\" Added in commit v2_17_60-xxx-gxxxxxxxxx
 .SH SEE ALSO
+.BR lfs-find (1),
+.BR llapi_find_device (3),
 .BR llapi_scan_chunk_parse (3),
-.BR llapi_scan_device (3),
-.BR llapi_scan_namespace (3),
 .BR lustreapi (7)

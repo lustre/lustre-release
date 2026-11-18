@@ -8,7 +8,7 @@
  * A namespace walk as a source of an LFU Object Stream, for
  * llapi_scan_open(): LFU_SOURCE_NAMESPACE.
  *
- * llapi_scan_namespace() pushes its records into a callback and cannot be
+ * scan_namespace() pushes its records into a callback and cannot be
  * paused, so it runs in a thread of its own.  Its callback waits for a
  * read to be in progress and writes each record straight into that read's
  * buffer; when the buffer is full it hands the read back and waits, with
@@ -23,7 +23,7 @@
  * namespace stream has only one shard.
  *
  * A walk goes on past a directory it cannot read and returns the error at
- * its end, as llapi_scan_namespace() does.  The read that ends it sends
+ * its end, as scan_namespace() does.  The read that ends it sends
  * what it placed, without eof, and the next read returns the error.
  *
  * A record carries the object's path below the start point in LfuEa.path,
@@ -408,7 +408,7 @@ static void *lfu_ns_walk(void *arg)
 	struct lfu_ns *ln = arg;
 	int rc;
 
-	rc = llapi_scan_namespace(ln->ln_root, &ln->ln_sp, lfu_ns_cb, ln);
+	rc = scan_namespace(ln->ln_root, &ln->ln_sp, lfu_ns_cb, ln);
 
 	pthread_mutex_lock(&ln->ln_lock);
 	lfu_ns_count_rest(ln);
@@ -578,7 +578,7 @@ int scan_namespace_lfu_open(const char *path, struct llapi_scan *lfu,
 		lfu_ns_free(ln);
 		return -ENOMEM;
 	}
-	/* as llapi_scan_namespace() trims the start point */
+	/* as scan_namespace() trims the start point */
 	len = strlen(ln->ln_root);
 	while (len > 1 && ln->ln_root[len - 1] == '/')
 		ln->ln_root[--len] = '\0';

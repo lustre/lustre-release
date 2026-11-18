@@ -487,7 +487,7 @@ out_free:
  * lfu_open_scan() - open a stream over a scan the library set up
  * @target:	as for llapi_scan_open()
  * @lp:		the stream's source, features, slot size and shard
- * @sp:		the scan, as llapi_scan_device() takes it; its lfsp_got is
+ * @sp:		the scan, as a device scan takes it; its lfsp_got is
  *		set at open and its lfsp_stats filled at close
  * @sp_data:	given to @sp's lfsp_filter
  * @lfup:	the stream
