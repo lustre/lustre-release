@@ -32,5 +32,6 @@ PATCH SERIES FOR SERVER KERNELS:
 6.12-rhel10.0.series    6.12.0-55.43.1.el10  (RHEL 10.0)
 6.12-rhel10.1.series    6.12.0-124.56.1.el10 (RHEL 10.1)
 6.12-rhel10.2.series    6.12.0-211.68.1.el10 (RHEL 10.2)
+6.12-rhel10.3.series    6.12.0-264.16.1.el10 (RHEL 10.3)
 
 See lustre/ChangeLog for supported client kernel versions.
