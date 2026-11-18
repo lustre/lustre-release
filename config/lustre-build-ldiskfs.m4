@@ -26,6 +26,7 @@ AS_IF([test x$RHEL_KERNEL = xyes], [
 	102)    LDISKFS_SERIES="6.12-rhel10.2.series"   ;;
 	101)    LDISKFS_SERIES="6.12-rhel10.1.series"   ;;
 	100)    LDISKFS_SERIES="6.12-rhel10.0.series"   ;;
+	99)     LDISKFS_SERIES="5.14-rhel9.9.series"    ;;
 	98)     LDISKFS_SERIES="5.14-rhel9.8.series"    ;;
 	97)     LDISKFS_SERIES="5.14-rhel9.7.series"    ;;
 	96)     LDISKFS_SERIES="5.14-rhel9.6.series"    ;;
