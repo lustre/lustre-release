@@ -11,7 +11,7 @@
  */
 
 #include <linux/delay.h>
-#include <lustre_compat/linux/workqueue.h>
+#include <linux/workqueue.h>
 #include "kfilnd.h"
 #include "kfilnd_tn.h"
 #include "kfilnd_dev.h"

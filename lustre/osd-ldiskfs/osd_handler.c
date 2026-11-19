@@ -32,7 +32,7 @@
 #include <linux/blkdev.h>
 /* XATTR_{REPLACE,CREATE} */
 #include <linux/xattr.h>
-#include <lustre_compat/linux/workqueue.h>
+#include <linux/workqueue.h>
 
 #include <ldiskfs/ldiskfs.h>
 #include <ldiskfs/xattr.h>

@@ -61,7 +61,7 @@
 #include <linux/umh.h>
 
 #include <linux/hash.h>
-#include <lustre_compat/linux/workqueue.h>
+#include <linux/workqueue.h>
 
 #include <obd.h>
 #include <obd_class.h>
