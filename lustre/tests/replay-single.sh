@@ -4936,6 +4936,74 @@ test_121() {
 }
 run_test 121 "lock replay timed out and race"
 
+# Unlink one of two hard links to a file on MDT0001. The name is on the MDT
+# with index $1. MDT0001 commits its part of the unlink, but the committed
+# batchid is not on its disk. Then unmount the client, stop MDT0001, and
+# mount MDT0001 again. The recovery of MDT0001 waits for the client, which
+# does not come back, so MDT0001 stays in RECOVERING.
+replay_single_122_setup() {
+	local index=$1
+	local mdt=$(mdtname_from_index 1)
+
+	# an earlier test can leave an MDT-MDT import that is not connected
+	do_nodes $(mdts_nodes) "$LCTL get_param osp.*.ping" > /dev/null || true
+	wait_dne_interconnect
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	$LFS mkdir -i 1 $DIR/$tdir/dir1 || error "mkdir dir1 failed"
+	$LFS mkdir -i $index $DIR/$tdir/dir2 || error "mkdir dir2 failed"
+	touch $DIR/$tdir/dir1/$tfile || error "touch $tfile failed"
+	ln $DIR/$tdir/dir1/$tfile $DIR/$tdir/dir2/$tfile ||
+		error "link $tfile failed"
+
+	rm $DIR/$tdir/dir2/$tfile || error "unlink $tfile failed"
+	replay_barrier_nodf mds2
+
+	umount $MOUNT || error "umount $MOUNT failed"
+	stack_trap "is_mounted $MOUNT || zconf_mount $(hostname) $MOUNT"
+	stop mds2 || error "stop mds2 failed"
+	stack_trap "facet_up mds2 \$(facet_active_host mds2) ||
+		start mds2 $(mdsdevname 2) $MDS_MOUNT_OPTS"
+	change_active mds2
+	wait_for_facet mds2
+	mount_facet mds2 || error "mount mds2 failed"
+	wait_update_facet mds2 "$LCTL get_param -n mdt.$mdt.recovery_status |
+		grep -c 'status: RECOVERING'" 1 60 ||
+		error "$mdt is not in recovery"
+}
+
+# The file must still have its other link after the recovery of MDT0001.
+replay_single_122_check() {
+	local nlink
+
+	wait_recovery_complete mds2 || error "mds2 recovery failed"
+	zconf_mount $(hostname) $MOUNT || error "mount $MOUNT failed"
+	client_up || error "client_up failed"
+
+	nlink=$(stat -c %h $DIR/$tdir/dir1/$tfile) ||
+		error "stat $tfile failed"
+	(( nlink == 1 )) || error "$tfile has $nlink links, expected 1"
+
+	# connect the MDTs again for the next test
+	do_nodes $(mdts_nodes) "$LCTL get_param osp.*.ping" > /dev/null || true
+	wait_dne_interconnect
+}
+
+test_122a() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 to keep update llogs on MDT stop"
+
+	replay_single_122_setup 0
+
+	# the update records must survive a stop of the MDT in recovery
+	stop mds2 || error "stop mds2 in recovery failed"
+	mount_facet mds2 || error "mount mds2 again failed"
+
+	replay_single_122_check
+}
+run_test 122a "DNE: stop MDT in recovery, no replay of committed updates"
+
 test_130a() {
 	[ "$MDS1_VERSION" -lt $(version_code 2.10.90) ] &&
 		skip "Do not support Data-on-MDT before 2.11"

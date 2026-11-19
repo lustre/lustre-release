@@ -3233,9 +3233,22 @@ static int target_recovery_thread(void *arg)
 	/** Update server last boot epoch */
 	tgt_boot_epoch_update(lut);
 
-	/* cancel update llogs upon recovery abort */
-	if (test_bit(OBDF_ABORT_RECOVERY, obd->obd_flags) ||
-	    test_bit(OBDF_ABORT_MDT_RECOVERY, obd->obd_flags))
+	/*
+	 * Cancel the update llogs upon recovery abort, but not when the
+	 * target stops. A target that stops may have no connection to the
+	 * other MDTs. The target then cancels only its local update llog.
+	 * The records that stay on the other MDTs then start a replay of
+	 * updates that this MDT has already committed. Keep all update
+	 * llogs, and let the next recovery use them.
+	 *
+	 * OBDF_STOPPING can also hide an abort that an administrator
+	 * requested before the umount. To keep the llogs is safe in that
+	 * case too. The next recovery uses them, and the administrator can
+	 * abort that recovery again.
+	 */
+	if ((test_bit(OBDF_ABORT_RECOVERY, obd->obd_flags) ||
+	     test_bit(OBDF_ABORT_MDT_RECOVERY, obd->obd_flags)) &&
+	    !test_bit(OBDF_STOPPING, obd->obd_flags))
 		obd->obd_type->typ_dt_ops->o_iocontrol(OBD_IOC_LLOG_CANCEL,
 						       obd->obd_self_export,
 						       0, trd, NULL);
