@@ -33,6 +33,9 @@ MiB of space is still freed by the worker until
 .BR delayed_free_max_large (4)
 objects are waiting, so that the service thread destroying it does not wait
 for its blocks to be truncated.
+Once the space of the objects waiting reaches
+.BR osd-ldiskfs.delayed_unlink_max_mb (4),
+no further object that uses space waits for the worker.
 .PP
 .I SIZE
 is in MiB unless a unit suffix is given.
@@ -54,6 +57,8 @@ filesystem package since release 2.16.0.
 .SH SEE ALSO
 .BR delayed_free_max (4),
 .BR delayed_free_max_large (4),
+.BR osd-ldiskfs.delayed_unlink_max_mb (4),
+.BR osd-ldiskfs.delayed_unlink_pending_mb (4),
 .BR lustre (7),
 .BR lctl-get_param (8),
 .BR lctl-set_param (8)

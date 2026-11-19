@@ -35937,6 +35937,66 @@ test_361a() {
 }
 run_test 361a "objects are freed in the background within limits"
 
+test_361b() {
+	[[ "$ost1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only test"
+	local maxp="osd-ldiskfs.delayed_unlink_max_mb"
+
+	do_facet ost1 "$LCTL list_param $maxp" || skip "OST has no $maxp"
+	check_set_fallocate_or_skip
+
+	local oldmax=$(do_facet ost1 "$LCTL get_param -n $maxp")
+	local stats="obdfilter.$FSNAME-OST0000.site_stats"
+	local pending="osd-ldiskfs.$FSNAME-OST0000.delayed_unlink_pending_mb"
+	local files=20
+	local before
+	local after
+	local inline
+
+	do_facet ost1 "$LCTL set_param $maxp=0"
+	stack_trap "do_facet ost1 $LCTL set_param $maxp=$oldmax"
+
+	test_mkdir $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+	$LFS setstripe -c 1 -i 0 $DIR/$tdir || error "(0) setstripe failed"
+	for ((i = 0; i < files; i++)); do
+		fallocate -l 2M $DIR/$tdir/$tfile.$i ||
+			error "(1) fallocate $DIR/$tdir/$tfile.$i failed"
+	done
+	# earlier destroys of empty objects may still be deferred
+	wait_delete_completed
+	before=$(do_facet ost1 "$LCTL get_param -n $stats" |
+		 awk '{ print $11 }')
+	inline=$(do_facet ost1 "$LCTL get_param -n $stats" |
+		 awk '{ print $12 }')
+	rm -f $DIR/$tdir/$tfile.* || error "(2) rm failed"
+	wait_delete_completed
+	after=$(do_facet ost1 "$LCTL get_param -n $stats" | awk '{ print $11 }')
+	(( after - before < files )) ||
+		error "(3) $((after - before)) frees deferred over the limit"
+	inline=$(($(do_facet ost1 "$LCTL get_param -n $stats" |
+		    awk '{ print $12 }') - inline))
+	(( inline >= files )) ||
+		error "(4) $inline freed over the limit, expected $files"
+	(( $(do_facet ost1 "$LCTL get_param -n $pending") == 0 )) ||
+		error "(5) space pending with nothing deferred"
+
+	do_facet ost1 "$LCTL set_param $maxp=1G"
+	for ((i = 0; i < files; i++)); do
+		fallocate -l 2M $DIR/$tdir/$tfile.$i ||
+			error "(6) fallocate $DIR/$tdir/$tfile.$i failed"
+	done
+	before=$(do_facet ost1 "$LCTL get_param -n $stats" |
+		 awk '{ print $11 }')
+	rm -f $DIR/$tdir/$tfile.* || error "(7) rm failed"
+	wait_delete_completed
+	after=$(do_facet ost1 "$LCTL get_param -n $stats" | awk '{ print $11 }')
+	(( after - before >= files )) ||
+		error "(8) $((after - before)) of $files frees deferred"
+	wait_update_facet ost1 "$LCTL get_param -n $pending" 0 30 ||
+		error "(9) deferred space not released"
+}
+run_test 361b "ldiskfs defers no frees past the space limit"
+
 test_398a() { # LU-4198
 	local ost1_imp=$(get_osc_import_name client ost1)
 	local imp_name=$($LCTL list_param osc.$ost1_imp | head -n1 |

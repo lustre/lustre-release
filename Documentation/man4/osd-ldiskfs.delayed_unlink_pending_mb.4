@@ -1,0 +1,37 @@
+.TH OSD-LDISKFS.DELAYED_UNLINK_PENDING_MB 4 2026-11-19 "Lustre" "Lustre Kernel Interfaces"
+.SH NAME
+osd-ldiskfs.delayed_unlink_pending_mb \- space waiting for background frees
+.SH SYNOPSIS
+.SY "lctl get_param"
+.BI osd-ldiskfs. FSNAME -*.delayed_unlink_pending_mb
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 444 | -r--r--r--
+.TP
+.B Scope
+.br
+Per ldiskfs MDT and OST device.
+.SH DESCRIPTION
+The space, in MiB, of destroyed objects on the device that may be freed by
+the background worker and are not freed yet.
+Until they are freed, this space shows as used.
+.SH EXAMPLES
+To show the space waiting on every device:
+.EX
+.RB oss# " lctl get_param osd-ldiskfs.*.delayed_unlink_pending_mb"
+.EE
+.SH AVAILABILITY
+The
+.B delayed_unlink_pending_mb
+parameter is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit 2.17.62.x
+.SH SEE ALSO
+.BR osd-ldiskfs.delayed_unlink_max_mb (4),
+.BR osd-ldiskfs.delayed_unlink_mb (4),
+.BR lustre (7),
+.BR lctl-get_param (8)

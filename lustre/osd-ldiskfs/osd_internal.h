@@ -170,6 +170,8 @@ struct osd_object {
 	/* the i_flags in LMA */
 	__u32                   oo_lma_flags;
 	atomic_t		oo_dirent_count;
+	/* blocks counted in od_deferred_blocks for this object */
+	blkcnt_t		oo_deferred_blocks;
 
 	struct list_head	oo_xattr_list;
 	struct lu_object_header *oo_header;
@@ -351,6 +353,8 @@ struct osd_device {
 	/* T10PI type, zero if not supported  */
 	enum osd_t10_type	 od_t10_type;
 	atomic_t		 od_commit_cb_in_flight;
+	/* blocks of destroyed objects waiting to be freed in the background */
+	atomic64_t		 od_deferred_blocks;
 	wait_queue_head_t	 od_commit_cb_done;
 	unsigned int __percpu	*od_extent_bytes_percpu;
 	struct workqueue_struct	*od_integrityd_wq;

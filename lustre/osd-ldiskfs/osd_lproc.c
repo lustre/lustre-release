@@ -796,6 +796,19 @@ int osd_register_proc_index_in_idif(struct osd_device *osd)
 }
 #endif
 
+static ssize_t delayed_unlink_pending_mb_show(struct kobject *kobj,
+					      struct attribute *attr,
+					      char *buf)
+{
+	struct dt_device *dt = container_of(kobj, struct dt_device,
+					    dd_kobj);
+	struct osd_device *dev = osd_dt_dev(dt);
+
+	return scnprintf(buf, PAGE_SIZE, "%lld\n",
+			 atomic64_read(&dev->od_deferred_blocks) >> (20 - 9));
+}
+LUSTRE_RO_ATTR(delayed_unlink_pending_mb);
+
 static ssize_t index_backup_show(struct kobject *kobj, struct attribute *attr,
 				 char *buf)
 {
@@ -873,6 +886,7 @@ static struct attribute *ldiskfs_attrs[] = {
 	&lustre_attr_enable_projid_xattr.attr,
 	&lustre_attr_fstype.attr,
 	&lustre_attr_mntdev.attr,
+	&lustre_attr_delayed_unlink_pending_mb.attr,
 	&lustre_attr_fallocate_zero_blocks.attr,
 	&lustre_attr_force_sync.attr,
 	&lustre_attr_nonrotational.attr,

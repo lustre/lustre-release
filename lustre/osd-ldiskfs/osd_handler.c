@@ -74,6 +74,8 @@ MODULE_PARM_DESC(ldiskfs_track_declares_assert, "LBUG during tracking of declare
 
 /* 1 GiB in 512-byte sectors */
 static unsigned long ldiskfs_delayed_unlink_blocks = 1UL << (30 - 9);
+/* 256 GiB in 512-byte sectors */
+static unsigned long ldiskfs_delayed_unlink_max_blocks = 1UL << (38 - 9);
 
 /* Slab to allocate dynlocks */
 struct kmem_cache *dynlock_cachep;
@@ -2546,6 +2548,11 @@ static void osd_object_delete(const struct lu_env *env, struct lu_object *l)
 	obj->oo_inode = NULL;
 	iput(inode);
 
+	if (obj->oo_deferred_blocks) {
+		atomic64_sub(obj->oo_deferred_blocks, &osd->od_deferred_blocks);
+		obj->oo_deferred_blocks = 0;
+	}
+
 	/* do not rebalance quota if the caller needs to release memory
 	 * otherwise qsd_refresh_usage() may went into a new ldiskfs
 	 * transaction and risk to deadlock - LU-12178 */
@@ -4152,6 +4159,35 @@ static int osd_declare_destroy(const struct lu_env *env, struct dt_object *dt,
 	RETURN(rc);
 }
 
+/*
+ * Let the background worker free a destroyed object, unless the space of the
+ * objects already waiting for it is over the limit: then the destroying thread
+ * frees the object itself, which slows destroys to the rate the space is
+ * released.  An object larger than delayed_unlink_mb, whose truncate takes
+ * longest, may wait under the higher delayed_free_max_large limit.
+ */
+static void osd_defer_free(struct osd_device *osd, struct osd_object *obj,
+			   struct inode *inode)
+{
+	struct lu_object_header *loh = obj->oo_dt.do_lu.lo_header;
+	blkcnt_t blocks = inode->i_blocks;
+
+	if (blocks && atomic64_read(&osd->od_deferred_blocks) >=
+		      READ_ONCE(ldiskfs_delayed_unlink_max_blocks)) {
+		lprocfs_counter_incr(osd2lu_dev(osd)->ld_site->ls_stats,
+				     LU_SS_FREE_OVER_LIMIT);
+		return;
+	}
+
+	if (blocks) {
+		atomic64_add(blocks, &osd->od_deferred_blocks);
+		obj->oo_deferred_blocks = blocks;
+	}
+	set_bit(LU_OBJECT_DEFER_FREE, &loh->loh_flags);
+	if (blocks > READ_ONCE(ldiskfs_delayed_unlink_blocks))
+		set_bit(LU_OBJECT_DEFER_FREE_LARGE, &loh->loh_flags);
+}
+
 static int osd_destroy(const struct lu_env *env, struct dt_object *dt,
 		       struct thandle *th)
 {
@@ -4217,10 +4253,7 @@ static int osd_destroy(const struct lu_env *env, struct dt_object *dt,
 
 	/* not needed in the cache anymore */
 	set_bit(LU_OBJECT_HEARD_BANSHEE, &dt->do_lu.lo_header->loh_flags);
-	set_bit(LU_OBJECT_DEFER_FREE, &dt->do_lu.lo_header->loh_flags);
-	if (inode->i_blocks > ldiskfs_delayed_unlink_blocks)
-		set_bit(LU_OBJECT_DEFER_FREE_LARGE,
-			&dt->do_lu.lo_header->loh_flags);
+	osd_defer_free(osd, obj, inode);
 	obj->oo_destroyed = 1;
 
 	RETURN(0);
@@ -9203,9 +9236,34 @@ static ssize_t delayed_unlink_mb_store(struct kobject *kobj,
 }
 LUSTRE_RW_ATTR(delayed_unlink_mb);
 
+static ssize_t delayed_unlink_max_mb_show(struct kobject *kobj,
+					  struct attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%lu\n",
+			 ldiskfs_delayed_unlink_max_blocks >> (20 - 9));
+}
+
+static ssize_t delayed_unlink_max_mb_store(struct kobject *kobj,
+					   struct attribute *attr,
+					   const char *buffer, size_t count)
+{
+	u64 bytes;
+	int rc;
+
+	rc = sysfs_memparse(buffer, count, &bytes, "MiB");
+	if (rc)
+		return rc;
+
+	ldiskfs_delayed_unlink_max_blocks = bytes >> 9;
+
+	return count;
+}
+LUSTRE_RW_ATTR(delayed_unlink_max_mb);
+
 static struct attribute *osd_ldiskfs_type_attrs[] = {
 	&lustre_attr_track_declares_assert.attr,
 	&lustre_attr_delayed_unlink_mb.attr,
+	&lustre_attr_delayed_unlink_max_mb.attr,
 	NULL,
 };
 
