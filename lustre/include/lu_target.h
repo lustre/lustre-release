@@ -76,6 +76,8 @@ struct target_distribute_txn_data {
 
 	/* Committed batchid for distribute transaction */
 	__u64                   tdtd_committed_batchid;
+	/* Puts the writes of the committed batchid in sequence */
+	struct mutex		tdtd_batchid_mutex;
 
 	/* List for distribute transaction */
 	struct list_head	tdtd_list;
@@ -700,6 +702,8 @@ int distribute_txn_init(const struct lu_env *env,
 			__u32 index);
 void distribute_txn_fini(const struct lu_env *env,
 			 struct target_distribute_txn_data *tdtd);
+int distribute_txn_abort_replay(const struct lu_env *env,
+				struct target_distribute_txn_data *tdtd);
 
 /* target/update_recovery.c */
 int insert_update_records_to_replay_list(struct target_distribute_txn_data *,

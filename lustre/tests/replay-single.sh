@@ -4975,6 +4975,7 @@ replay_single_122_setup() {
 # The file must still have its other link after the recovery of MDT0001.
 replay_single_122_check() {
 	local nlink
+	local num
 
 	wait_recovery_complete mds2 || error "mds2 recovery failed"
 	zconf_mount $(hostname) $MOUNT || error "mount $MOUNT failed"
@@ -4983,6 +4984,13 @@ replay_single_122_check() {
 	nlink=$(stat -c %h $DIR/$tdir/dir1/$tfile) ||
 		error "stat $tfile failed"
 	(( nlink == 1 )) || error "$tfile has $nlink links, expected 1"
+
+	# An MDT that connected to the stopped MDT0001 in its recovery can
+	# wait for the reply to its final ping until the ping times out.
+	for num in $(seq $MDSCOUNT); do
+		(( num == 2 )) ||
+			wait_osp_import mds$num mds2 "\(FULL\|IDLE\)"
+	done
 
 	# connect the MDTs again for the next test
 	do_nodes $(mdts_nodes) "$LCTL get_param osp.*.ping" > /dev/null || true
@@ -5003,6 +5011,43 @@ test_122a() {
 	replay_single_122_check
 }
 run_test 122a "DNE: stop MDT in recovery, no replay of committed updates"
+
+test_122b() {
+	(( MDSCOUNT >= 3 )) || skip "needs >= 3 MDTs"
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 to give up update replay on abort"
+
+	local mdt=$(mdtname_from_index 1)
+	local tag="$TESTNAME-$$-$RANDOM"
+	# Count only the cancel messages after the marker. A count of all
+	# messages is not correct when the console log wraps on a repeat.
+	local cancel="dmesg | sed '0,/DEBUG MARKER: $tag/d' |
+		grep -c '$mdt-osd: cancel update llog'"
+	local pid
+
+	replay_single_122_setup 2
+
+	# The abort cancels the update llog of MDT0001, then it waits for
+	# MDT0002. Stop MDT0001 at that time. MDT0002 keeps its record.
+	do_facet mds2 "$LCTL mark $tag"
+	stop mds3 || error "stop mds3 failed"
+	stack_trap "facet_up mds3 \$(facet_active_host mds3) ||
+		start mds3 $(mdsdevname 3) $MDS_MOUNT_OPTS"
+	do_facet mds2 $LCTL --device $mdt abort_recovery &
+	pid=$!
+	wait_update_facet_cond mds2 "$cancel" -gt 0 60 ||
+		error "update llog of $mdt is not cancelled"
+	stop mds2 || error "stop mds2 in abort failed"
+	wait $pid
+
+	mount_facet mds3 || error "mount mds3 failed"
+	mount_facet mds2 || error "mount mds2 again failed"
+	# MDT0002 waits for MDT0001 to reconnect in its recovery
+	wait_recovery_complete mds3 || error "mds3 recovery failed"
+
+	replay_single_122_check
+}
+run_test 122b "DNE: stop MDT in recovery abort, no replay of committed updates"
 
 test_130a() {
 	[ "$MDS1_VERSION" -lt $(version_code 2.10.90) ] &&

@@ -2765,6 +2765,7 @@ out:
 /* cancel update catalog from update catlist */
 static int lod_llog_cancel(const struct lu_env *env, struct lod_device *lod)
 {
+	struct lu_target *lut = lod2lu_dev(lod)->ld_site->ls_tgt;
 	struct lod_tgt_desc *tgt;
 	int index;
 	int rc;
@@ -2773,6 +2774,20 @@ static int lod_llog_cancel(const struct lu_env *env, struct lod_device *lod)
 	rc = lodname2mdt_index(lod2obd(lod)->obd_name, (__u32 *)&index);
 	if (rc < 0)
 		return rc;
+
+	/*
+	 * The cancel is not atomic. An MDT that is not connected keeps its
+	 * update records. Give up the replay of all records first, then a
+	 * record that stays cannot start a replay.
+	 */
+	if (lut->lut_tdtd) {
+		rc = distribute_txn_abort_replay(env, lut->lut_tdtd);
+		if (rc < 0) {
+			CERROR("%s: cannot give up update replay: rc = %d\n",
+			       lod2obd(lod)->obd_name, rc);
+			return rc;
+		}
+	}
 
 	rc = lod_sub_cancel_llog(env, lod, lod->lod_child, index);
 

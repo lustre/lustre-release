@@ -1398,22 +1398,26 @@ static void distribute_txn_batchid_cb(struct lu_env *env,
 }
 
 /**
- * distribute_txn_commit_batchid_update() - Update the commit batchid in disk
+ * __distribute_txn_commit_batchid_update() - Update the commit batchid in disk
  * @env: execution environment
  * @tdtd: distribute transaction structure
  * @batchid: commit batchid to be updated
+ * @abort: the batchid is from distribute_txn_abort_replay()
  *
  * Update commit batchid in the disk, after this is committed, it can start
  * to cancel the update records.
+ *
+ * The caller holds tdtd_batchid_mutex. The mutex puts the writes of the
+ * commit thread and of distribute_txn_abort_replay() in sequence.
  *
  * Return:
  * * %0 if update succeeds.
  * * %negative errno if update fails.
  */
 static int
-distribute_txn_commit_batchid_update(const struct lu_env *env,
-			      struct target_distribute_txn_data *tdtd,
-			      __u64 batchid)
+__distribute_txn_commit_batchid_update(const struct lu_env *env,
+				       struct target_distribute_txn_data *tdtd,
+				       __u64 batchid, bool abort)
 {
 	struct distribute_txn_bid_data	*dtbd = NULL;
 	struct thandle		*th;
@@ -1421,23 +1425,34 @@ distribute_txn_commit_batchid_update(const struct lu_env *env,
 	__u64			 tmp;
 	__u64			 off;
 	int			 rc;
+	int			 rc2;
 
 	ENTRY;
 
-	OBD_ALLOC_PTR(dtbd);
-	if (dtbd == NULL)
-		RETURN(-ENOMEM);
-	dtbd->dtbd_batchid = batchid;
-	dtbd->dtbd_tdtd = tdtd;
-	dtbd->dtbd_cb.dcb_func = distribute_txn_batchid_cb;
-	atomic_inc(&tdtd->tdtd_refcount);
+	lockdep_assert_held(&tdtd->tdtd_batchid_mutex);
+
+	/*
+	 * The callback sets the committed batchid in memory and wakes the
+	 * commit thread to cancel records. An abort does not add it. The
+	 * abort write is sync, and the abort sets the committed batchid
+	 * itself. The records below that batchid are in the update llogs
+	 * that lod_llog_cancel() retires, thus nothing cancels them.
+	 */
+	if (!abort) {
+		OBD_ALLOC_PTR(dtbd);
+		if (dtbd == NULL)
+			RETURN(-ENOMEM);
+		dtbd->dtbd_batchid = batchid;
+		dtbd->dtbd_tdtd = tdtd;
+		dtbd->dtbd_cb.dcb_func = distribute_txn_batchid_cb;
+		atomic_inc(&tdtd->tdtd_refcount);
+	}
 
 	th = dt_trans_create(env, tdtd->tdtd_lut->lut_bottom);
-	if (IS_ERR(th)) {
-		atomic_dec(&tdtd->tdtd_refcount);
-		OBD_FREE_PTR(dtbd);
-		RETURN(PTR_ERR(th));
-	}
+	if (IS_ERR(th))
+		GOTO(free, rc = PTR_ERR(th));
+	/* an abort waits until the batchid is on disk */
+	th->th_sync = abort;
 
 	tmp = cpu_to_le64(batchid);
 	buf.lb_buf = &tmp;
@@ -1453,9 +1468,11 @@ distribute_txn_commit_batchid_update(const struct lu_env *env,
 	if (rc < 0)
 		GOTO(stop, rc);
 
-	rc = dt_trans_cb_add(th, &dtbd->dtbd_cb);
-	if (rc < 0)
-		GOTO(stop, rc);
+	if (dtbd != NULL) {
+		rc = dt_trans_cb_add(th, &dtbd->dtbd_cb);
+		if (rc < 0)
+			GOTO(stop, rc);
+	}
 
 	rc = dt_record_write(env, tdtd->tdtd_batchid_obj, &buf,
 			     &off, th);
@@ -1463,14 +1480,152 @@ distribute_txn_commit_batchid_update(const struct lu_env *env,
 	CDEBUG(D_INFO, "%s: update batchid %llu: rc = %d\n",
 	       tdtd->tdtd_lut->lut_obd->obd_name, batchid, rc);
 
+	/*
+	 * The commit callback frees dtbd. It must not set a batchid that is
+	 * not on disk as the committed batchid.
+	 */
+	if (dtbd != NULL) {
+		if (rc < 0)
+			dtbd->dtbd_batchid = 0;
+		dtbd = NULL;
+	}
+
 stop:
-	dt_trans_stop(env, tdtd->tdtd_lut->lut_bottom, th);
-	if (rc < 0) {
+	rc2 = dt_trans_stop(env, tdtd->tdtd_lut->lut_bottom, th);
+	if (abort && rc == 0)
+		rc = rc2;
+free:
+	if (rc < 0 && dtbd != NULL) {
 		atomic_dec(&tdtd->tdtd_refcount);
 		OBD_FREE_PTR(dtbd);
 	}
 	RETURN(rc);
 }
+
+/**
+ * distribute_txn_commit_batchid_update() - Update the commit batchid in disk
+ * @env: execution environment
+ * @tdtd: distribute transaction structure
+ * @batchid: commit batchid to be updated
+ *
+ * The commit thread calls this function. It takes tdtd_batchid_mutex.
+ * The function does not write a batchid that is not above the committed
+ * batchid. An abort can set the committed batchid above the batchid that
+ * the commit thread selected before the abort.
+ *
+ * Return:
+ * * %0 if update succeeds.
+ * * %negative errno if update fails.
+ */
+static int
+distribute_txn_commit_batchid_update(const struct lu_env *env,
+			      struct target_distribute_txn_data *tdtd,
+			      __u64 batchid)
+{
+	bool skip;
+	int rc = 0;
+
+	mutex_lock(&tdtd->tdtd_batchid_mutex);
+	spin_lock(&tdtd->tdtd_batchid_lock);
+	skip = batchid <= tdtd->tdtd_committed_batchid;
+	spin_unlock(&tdtd->tdtd_batchid_lock);
+	if (!skip)
+		rc = __distribute_txn_commit_batchid_update(env, tdtd, batchid,
+							    false);
+	mutex_unlock(&tdtd->tdtd_batchid_mutex);
+
+	return rc;
+}
+
+/**
+ * distribute_txn_abort_replay() - Give up the replay of the distribute
+ *                                 transactions of this target.
+ * @env: execution environment
+ * @tdtd: distribute transaction data of the target
+ *
+ * Take a new batchid, write it as the committed batchid, and wait until it
+ * is on disk. A later recovery then finds that each update record with a
+ * lower batchid is committed. It does not replay such a record, and the
+ * commit thread cancels it.
+ *
+ * Then remove each distribute transaction with a lower batchid from the
+ * commit list. The records of such a transaction are in the update llogs
+ * that the abort retires, thus the commit thread must not cancel them.
+ * Last, set the committed batchid in memory. The function holds
+ * tdtd_batchid_mutex until then, thus each later write of the commit
+ * thread is above the batchid of the abort.
+ *
+ * Call this function before the update llogs of the target are cancelled.
+ * The cancel is not atomic, and it can fail on an MDT that is not connected.
+ * Without the committed batchid, a record that stays on that MDT starts a
+ * replay. The replay executes the updates again on each MDT that has no
+ * record, although that MDT has committed them.
+ *
+ * Return:
+ * * %0 if the committed batchid is on disk.
+ * * %negative errno if the write fails.
+ */
+int distribute_txn_abort_replay(const struct lu_env *env,
+				struct target_distribute_txn_data *tdtd)
+{
+	struct lu_target *lut = tdtd->tdtd_lut;
+	struct top_multiple_thandle *tmt;
+	struct top_multiple_thandle *tmp;
+	LIST_HEAD(list);
+	__u64 transno;
+	__u64 batchid;
+	int rc;
+
+	if (tdtd->tdtd_batchid_obj == NULL)
+		return 0;
+
+	mutex_lock(&tdtd->tdtd_batchid_mutex);
+	spin_lock(&lut->lut_translock);
+	transno = lut->lut_last_transno;
+	spin_unlock(&lut->lut_translock);
+
+	/*
+	 * tdtd_batchid is above the committed batchid, above each batchid
+	 * that this mount gave, and above each update record that this
+	 * mount read. A record of an earlier mount that this mount did not
+	 * read can have a higher batchid. The last transno is a bound for
+	 * such a record by heuristic only: an internal distribute
+	 * transaction with no export takes a batchid but no transno.
+	 */
+	spin_lock(&tdtd->tdtd_batchid_lock);
+	if (tdtd->tdtd_batchid <= transno)
+		tdtd->tdtd_batchid = transno + 1;
+	batchid = tdtd->tdtd_batchid++;
+	spin_unlock(&tdtd->tdtd_batchid_lock);
+
+	CDEBUG(D_HA, "%s: give up update replay, committed batchid %llu\n",
+	       lut->lut_obd->obd_name, batchid);
+
+	rc = __distribute_txn_commit_batchid_update(env, tdtd, batchid, true);
+	if (rc < 0)
+		goto unlock;
+
+	spin_lock(&tdtd->tdtd_batchid_lock);
+	list_for_each_entry_safe(tmt, tmp, &tdtd->tdtd_list, tmt_commit_list) {
+		if (tmt->tmt_batchid < batchid)
+			list_move_tail(&tmt->tmt_commit_list, &list);
+	}
+	if (tdtd->tdtd_committed_batchid < batchid &&
+	    !test_bit(OBDF_NO_TRANSNO, lut->lut_obd->obd_flags))
+		tdtd->tdtd_committed_batchid = batchid;
+	spin_unlock(&tdtd->tdtd_batchid_lock);
+
+	list_for_each_entry_safe(tmt, tmp, &list, tmt_commit_list) {
+		list_del_init(&tmt->tmt_commit_list);
+		top_multiple_thandle_dump(tmt, D_HA);
+		top_multiple_thandle_put(tmt);
+	}
+unlock:
+	mutex_unlock(&tdtd->tdtd_batchid_mutex);
+
+	return rc;
+}
+EXPORT_SYMBOL(distribute_txn_abort_replay);
 
 /**
  * distribute_txn_commit_batchid_init() - Init commit batchid for distribute
@@ -1719,6 +1874,7 @@ int distribute_txn_init(const struct lu_env *env,
 	INIT_LIST_HEAD(&tdtd->tdtd_replay_finish_list);
 	INIT_LIST_HEAD(&tdtd->tdtd_replay_list);
 	spin_lock_init(&tdtd->tdtd_batchid_lock);
+	mutex_init(&tdtd->tdtd_batchid_mutex);
 	spin_lock_init(&tdtd->tdtd_replay_list_lock);
 	tdtd->tdtd_replay_handler = distribute_txn_replay_handle;
 	tdtd->tdtd_replay_ready = 0;
@@ -1736,6 +1892,10 @@ int distribute_txn_init(const struct lu_env *env,
 	rc = distribute_txn_commit_batchid_init(env, tdtd);
 	if (rc != 0)
 		RETURN(rc);
+
+	/* a new batchid must be above the committed batchid */
+	if (tdtd->tdtd_batchid <= tdtd->tdtd_committed_batchid)
+		tdtd->tdtd_batchid = tdtd->tdtd_committed_batchid + 1;
 
 	rc = lu_env_init(&tdtd->tdtd_env, LCT_LOCAL | LCT_MD_THREAD);
 	if (rc)
