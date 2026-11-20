@@ -364,6 +364,14 @@ test_0e() { # LU-13417
 	[ $default_lmv_index -eq -1 ] ||
 		error "$MOUNT default stripe index $default_lmv_index"
 
+	# ZFS MDTs estimate free inodes, so even empty MDTs can differ by more
+	# than the 5% threshold and mkdir would use QoS instead of round-robin
+	local rr=$($LCTL get_param -n lmv.*.qos_threshold_rr | head -n1)
+
+	stack_trap "$LCTL set_param lmv.*.qos_threshold_rr=${rr%%%} > /dev/null"
+	$LCTL set_param lmv.*.qos_threshold_rr=100 > /dev/null ||
+		error "cannot set lmv.*.qos_threshold_rr"
+
 	mkdir $MOUNT/$tdir.1 || error "mkdir $MOUNT/$tdir.1 failed"
 	mkdir $MOUNT/$tdir.2 || error "mkdir $MOUNT/$tdir.2 failed"
 
