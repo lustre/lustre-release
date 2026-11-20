@@ -3,6 +3,9 @@
 # start: formatted
 # end: stopped
 # fsck: last
+# requires:
+#   client_version: v2_16_50-7-gee977b903911
+#   reason: connect skips undiscovered peers
 # subtests:
 #   153a:
 #     summary: bypass invalid NIDs quickly

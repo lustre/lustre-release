@@ -811,8 +811,15 @@ check_cpt_number() {
 version_code() {
 	# split arguments like "1.8.6-wc3" into "1", "8", "6", "3"
 	eval set -- $(tr "[:punct:][a-zA-Z]" " " <<< $*)
+	local field
+	local code=0
 
-	echo -n $(((${1:-0}<<24) | (${2:-0}<<16) | (${3:-0}<<8) | (${4:-0})))
+	# limit each field to its 8 bits as the kernel does, so that e.g. a
+	# kernel 5.10.300 is 5.10.255 and does not compare newer than 5.11.0
+	for field in ${1:-0} ${2:-0} ${3:-0} ${4:-0}; do
+		code=$(((code << 8) | (10#$field > 255 ? 255 : 10#$field)))
+	done
+	echo -n $code
 }
 
 export LINUX_VERSION=$(uname -r | sed -e "s/\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/")
@@ -8398,6 +8405,8 @@ build_test_filter() {
 		local need_ver_code
 
 		[[ "$facet" =~ "#" ]] && continue
+		# LINUX_VERSION is dotted, so compare its numeric code
+		[[ "$facet" != linux ]] || have_ver_code=LINUX_VERSION_CODE
 		[[ "$need_ver" =~ _VERSION ]] && need_ver_code=${!need_ver} ||
 			need_ver_code=$(version_code $need_ver)
 

@@ -55,8 +55,8 @@ script.  This keeps suites readable and reduces merge conflicts.
   helper that replaces an existing function is logged.
 - Every `test_*()` in the file is a subtest.  Helpers must not be named
   `test_*`; rename them when moving, e.g. `test_51d_sub()` to
-  `sub_test_51d()`, which `grep test_51d` still finds.  In a file with
-  `subtests:`, a `test_NNN()` not listed there fails.
+  `sub_test_51d()`, which `grep test_51d` still finds.  A `test_NNN()`
+  with no header fails.
 
 ## Header
 
@@ -72,6 +72,7 @@ For a file with one subtest, put the keys at the top level:
     # requires:
     #   ostcount: 2
     #   mds1_version: v2_12_52-112-gd8b08f467de9
+    #   client_version: v2_12_52-112-gd8b08f467de9
     #   reason: root layout ignored if parent has a pool
     # ...
 
@@ -97,6 +98,30 @@ subtest override them.
     #       mds1_version: v2_15_50-185-g1ac4b9598ad6
     #       reason: crush2 hash type
     # ...
+
+Or give each subtest its own header just before its `test_NNN()`,
+after the file header with the defaults.  Comments and blank lines may
+come between a header and its function, but no other code:
+
+    # ---
+    # keywords: [lmv, dne, migrate, migrate_dir]
+    # requires:
+    #   mdtcount: 2
+    # ...
+
+    # ---
+    # summary: lfs migrate -m tolerates trailing slashes
+    # keywords: [lfs, llapi]
+    # requires:
+    #   mds1_version: v2_11_55-8-g169738e30a7e
+    #   client_version: v2_11_55-8-g169738e30a7e
+    #   reason: directory migration
+    # ...
+    test_230i() {
+    ...
+
+A subtest has its header either in `subtests:` or before its function,
+not both.  A file with one subtest needs no separate file header.
 
 Under `subtests:`, subtests with only a summary take one line each:
 
@@ -137,6 +162,7 @@ so other tools can read them with a YAML library.
 | `mdtcount`, `ostcount`, `clientcount` | At least this many MDTs, OSTs, client nodes.  `mdtcount` is checked against `MDSCOUNT`, which counts MDTs. |
 | `mdsnodes`, `ossnodes` | At least this many distinct MDS or OSS hosts, e.g. for failover or to stop one server. |
 | `mds1_version`, `ost1_version`, `mgs_version`, `client_version` | `[OP] VERSION`.  OP is `<`, `<=`, `==`, `!=`, `>=` (default), `>`.  Quote it if OP is given. |
+| `linux_version` | `[OP] VERSION` of the client kernel, e.g. `'< 5.12.0'`, as `linux` in `except/*.ex` files. |
 | `fstype` | Allowed OSD types for mds1 and ost1, e.g. `[ldiskfs, zfs]`. |
 | `mds1_fstype`, `ost1_fstype` | The same for one facet. |
 | `mgs` | `separate` or `combined`. |
@@ -151,6 +177,11 @@ so other tools can read them with a YAML library.
   `2.15.50.185`.  Without `--exclude`, older commits get the `_0` form
   of the tag, e.g. `v2_11_55_0-8-g169738e30a7e`.
 - For a new patch, use its own dotted version, as in the suite scripts.
+- Always give `client_version:`, the version of the last commit in
+  `commit:`, with which the subtest was last changed and tested.  The
+  test scripts are installed with the client today, so it changes
+  nothing yet, but it lets the subtests run with a separately
+  installed client later, such as one in the upstream kernel.
 - Prefer a version check to a check for the feature.  A feature that
   disappears by mistake in a later release then fails the subtest
   instead of skipping it.  If a feature is removed on purpose, skip the

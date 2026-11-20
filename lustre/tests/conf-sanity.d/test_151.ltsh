@@ -16,6 +16,7 @@
 #     duration: 295
 #     requires:
 #       mds1_version: v2_15_58-184-g6a6e4ee20fe5
+#       client_version: v2_15_58-184-g6a6e4ee20fe5
 #       reason: removing damaged local config logs
 #     modifies: [config]
 #   151b:
@@ -29,6 +30,7 @@
 #     duration: 235
 #     requires:
 #       mds1_version: v2_15_64-124-g96d8987a36b9
+#       client_version: v2_15_64-124-g96d8987a36b9
 #       reason: mount without local config
 #     modifies: [fail_loc, config]
 # ...

@@ -3590,7 +3590,9 @@ sub process {
 		}
 
 # Check for added, moved or deleted files
+# Lustre: new subtest files are expected, and need no MAINTAINERS entry
 		if (!$reported_maintainer_file && !$in_commit_log &&
+		    $realfile !~ /\.ltsh$/ &&
 		    ($line =~ /^(?:new|deleted) file mode\s*\d+\s*$/ ||
 		     $line =~ /^rename (?:from|to) [\w\/\.\-]+\s*$/ ||
 		     ($line =~ /\{\s*([\w\/\.\-]*)\s*\=\>\s*([\w\/\.\-]*)\s*\}/ &&

@@ -13,6 +13,14 @@ LUSTRE=${LUSTRE:-$(cd $(dirname $0)/..; echo $PWD)}
 . $LUSTRE/tests/test-framework.sh
 CLEANUP=${CLEANUP:-:}
 SETUP=${SETUP:-:}
+# sanity-lnet.d/*.ltsh subtests set up LNet themselves, with no filesystem
+LTSH_SETUP=:
+LTSH_SERVERS=:
+LTSH_MOUNT=:
+LTSH_UMOUNT=:
+LTSH_CLEANUP=:
+LTSH_FORMAT=:
+LTSH_RESTORE_MOUNT=false
 PTLDEBUG="$PTLDEBUG neterror net nettrace malloc"
 init_test_env "$@"
 . ${CONFIG:=$LUSTRE/tests/cfg/$NAME.sh}
@@ -6977,30 +6985,6 @@ test_280() {
 	$LUSTRE_RMMOD
 }
 run_test 280 "Don't panic when request_module fails"
-
-test_290() {
-	[[ ${NETTYPE} == tcp* ]] || skip "Need tcp NETTYPE"
-	if (( $LINUX_VERSION_CODE < $(version_code 4.2.0) )); then
-		skip "Need kernel >= 4.2.0 for local net namespace"
-	fi
-
-	cleanup_lnet || error "Failed to unload modules before test execution"
-	setup_fakeif || error "Failed to add fake IF"
-	reinit_dlc || return $?
-
-	$LNETCTL net add --nid ${FAKE_IP}@tcp
-	sleep 1
-	accept_port=$(cat /sys/module/lnet/parameters/accept_port)
-	binding_found=$(ss -ltnup | awk -v ip="${FAKE_IP}" -v port="${accept_port}" '
-		$5 == ip ":" port { print }
-	')
-	if [[ -z "$binding_found" ]]; then
-		error "Explicit binding not found for ${FAKE_IP}:${accept_port}"
-	fi
-
-	cleanup_fakeif
-}
-run_test 290 "Check that lnet acceptor is using explicit address binding"
 
 test_291() {
 	[[ ${NETTYPE} == tcp* ]] ||

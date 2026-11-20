@@ -4,17 +4,20 @@
 # (see README-ltsh.md) into "path<TAB>value" lines, where path joins the
 # nested keys with ".".  A "[a, b]" list becomes "a b", while "- item"
 # lists and "|" text keep their lines, joined with "\n".  Problems are
-# printed with an "_error" path.
+# printed with an "_error" path.  A later header just before a
+# test_NNN() function holds the fields of that subtest, printed as
+# "subtests.NNN.<path>".
 #
 # usage: awk -f ltsh.awk $TESTSUITE.d/test_NNN.ltsh
 #
 # For sanity.d/test_230i.ltsh this prints, with <TAB> between the fields:
 #
-#   keywords<TAB>lmv dne migrate
+#   keywords<TAB>lmv dne migrate migrate_dir
 #   requires.mdtcount<TAB>2
 #   subtests.230i.summary<TAB>lfs migrate -m tolerates trailing slashes
 #   subtests.230i.commit<TAB>e110f9ed6ea5 ("LU-7576 ...")\n169738e30a7e ...
 #   subtests.230i.requires.mds1_version<TAB>v2_11_55-8-g169738e30a7e
+#   subtests.230i.requires.client_version<TAB>v2_11_55-8-g169738e30a7e
 #   subtests.230i.requires.reason<TAB>directory migration
 #
 function trim(s) {
@@ -68,13 +71,53 @@ function path(	i, p) {
 		p = p (i == 1 ? "" : ".") key[i]
 	return p
 }
-function emit(p, v) {
+function put(p, v) {
+	# keep every error found on the same line
+	if (p ~ /^_error/ && p in val)
+		v = val[p] "; " v
 	if (!(p in val))
 		order[++count] = p
 	val[p] = v
 }
+# a subtest header is kept until the test_NNN() after it gives its name
+function emit(p, v) {
+	if (doc == 1) {
+		put(p, v)
+		return
+	}
+	if (!(p in pval))
+		porder[++pcount] = p
+	pval[p] = v
+}
 function error(msg) {
-	emit("_error" NR, "line " NR ": " msg)
+	put("_error" NR, "line " NR ": " msg)
+}
+# attach the subtest header ending on line "end" to subtest "id"
+function attach(id, end,	i, p) {
+	for (p in val)
+		if (index(p, "subtests." id ".") == 1 || p == "subtests." id) {
+			put("_error" end, "line " end ": test_" id \
+			    " already has a header")
+			id = ""
+			break
+		}
+	for (i = 1; id != "" && i <= pcount; i++)
+		put("subtests." id "." porder[i], pval[porder[i]])
+	split("", pval)
+	pcount = 0
+	pending = 0
+}
+# start a header; a subtest header is pending until its test_NNN()
+function start_doc() {
+	if (pending)
+		put("_error" pend, "line " pend \
+		    ": header not followed by test_NNN()")
+	doc++
+	state = 1
+	depth = 0
+	split("", pval)
+	pcount = 0
+	pending = doc > 1
 }
 function flush_block() {
 	if (block == "")
@@ -83,14 +126,58 @@ function flush_block() {
 	block = ""
 }
 BEGIN { squote = "\047" }
-!/^#/ { exit }
+!/^#/ {
+	if (state == 1) {
+		# a header ends with "..." or at the end of its comment block
+		flush_block()
+		state = 2
+		pend = NR - 1
+	}
+	if (/^[ \t]*$/)
+		next
+	# a first header just before a test_NNN() without "subtests:" is
+	# that subtest's header, so it cannot also hold the file defaults
+	if (!code && doc == 1 && /^test_[A-Za-z0-9_]+ *\(\)/) {
+		first_test = pend
+		for (p in val)
+			if (p ~ /^subtests\./)
+				first_test = 0
+	}
+	code = 1
+	if (!pending)
+		next
+	if (match($0, /^test_[A-Za-z0-9_]+ *\(\)/))
+		attach(trim(substr($0, 6, index($0, "(") - 6)), pend)
+	else
+		put("_error" pend, "line " pend \
+		    ": header not followed by test_NNN()")
+	pending = 0
+	next
+}
 {
 	line = $0
 	sub(/^# ?/, "", line)
 }
-state == 0 { if (line ~ /^---[ \t]*$/) state = 1; next }
-state == 2 { next }
-line ~ /^(---|\.\.\.)[ \t]*$/ { flush_block(); state = 2; next }
+state != 1 {
+	if (line !~ /^---[ \t]*$/)
+		next
+	# the first header must be in the first comment block
+	if (doc == 0 && code)
+		next
+	start_doc()
+	next
+}
+line ~ /^(---|\.\.\.)[ \t]*$/ {
+	flush_block()
+	state = 2
+	pend = NR
+	# "---" ends a header with no "..." and starts the next one
+	if (line ~ /^---/) {
+		pend = NR - 1
+		start_doc()
+	}
+	next
+}
 block != "" {
 	match(line, /^ */)
 	if (line ~ /^[ \t]*$/) {
@@ -128,7 +215,12 @@ line ~ /^[ \t]*(#.*)?$/ { next }
 			error("quote \"" s "\", which " why)
 		s = scalar(s)
 		p = path()
-		emit(p, (p in val && val[p] != "") ? val[p] "\\n" s : s)
+		# a lookup would add an empty entry, so test with "in" first
+		if (doc == 1)
+			v = p in val ? val[p] : ""
+		else
+			v = p in pval ? pval[p] : ""
+		emit(p, v != "" ? v "\\n" s : s)
 		next
 	}
 	while (depth > 0 && indent[depth] >= ind)
@@ -166,8 +258,16 @@ line ~ /^[ \t]*(#.*)?$/ { next }
 }
 END {
 	flush_block()
-	if (state == 0)
-		emit("_error", "no YAML header found")
+	if (state == 1)
+		pend = NR
+	if (pending)
+		put("_error" pend, "line " pend \
+		    ": header not followed by test_NNN()")
+	if (doc == 0)
+		put("_error", "no YAML header found")
+	else if (doc > 1 && first_test)
+		put("_error" first_test, "line " first_test \
+		    ": missing file header before the first subtest header")
 	for (i = 1; i <= count; i++)
 		printf("%s\t%s\n", order[i], val[order[i]])
 }

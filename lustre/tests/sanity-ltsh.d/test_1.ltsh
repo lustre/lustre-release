@@ -29,6 +29,11 @@
 #     summary: too few MDS nodes
 #     requires:
 #       mdsnodes: 1000
+#   1j:
+#     summary: client kernel too old
+#     requires:
+#       linux_version: 99.0.0
+#       reason: a future kernel
 # ...
 
 test_1a() {
@@ -77,4 +82,8 @@ test_1h() {
 
 test_1i() {
 	error "not skipped for mdsnodes"
+}
+
+test_1j() {
+	error "not skipped for linux_version"
 }

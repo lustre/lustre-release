@@ -1,0 +1,33 @@
+# ---
+# keywords: [ltsh]
+# requires:
+#   mdtcount: 1
+# ...
+
+# ---
+# summary: header before the subtest
+# keywords:
+#   - header
+#   - list
+# ...
+test_8a() {
+	local keywords=" ${LTSH_META[8a:keywords]//$'\n'/ } "
+	local word
+
+	for word in ltsh header list; do
+		[[ "$keywords" == *" $word "* ]] ||
+			error "no $word in keywords '$keywords'"
+	done
+}
+
+# a header may be followed by a blank line before its subtest
+# ---
+# summary: subtest requires keys override those of the file
+# requires:
+#   mdtcount: 1000
+#   reason: too many MDTs
+# ...
+
+test_8b() {
+	error "not skipped for its own mdtcount"
+}

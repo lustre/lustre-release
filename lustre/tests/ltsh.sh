@@ -104,7 +104,7 @@ ltsh_load() {
 		ids=(${funcs[0]})
 		keys[${funcs[0]}]=""
 	elif (( ${#ids[@]} == 0 && ${#funcs[@]} > 1 )); then
-		errors+="$short: several test_NNN() need subtests: in header; "
+		errors+="$short: test_NNN() each need a header; "
 	elif (( ${#ids[@]} == 0 )); then
 		errors+="$short: no subtests; "
 	fi
@@ -385,7 +385,10 @@ ltsh_check_require() {
 		local op=">="
 		local ver=$value
 
-		[[ "$facet" =~ ^(mds1|ost1|mgs|client)$ && -n "${!var}" ]] || {
+		# the kernel of the client running the test, e.g. 5.14.0
+		[[ "$facet" != linux ]] || var=LINUX_VERSION_CODE
+		[[ "$facet" =~ ^(mds1|ost1|mgs|client|linux)$ &&
+		   -n "${!var}" ]] || {
 			echo "error: unknown $req"
 			return 1
 		}

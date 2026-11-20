@@ -138,7 +138,9 @@ format and every header field; read it first.
   (typical seconds), and `requires:` instead of the skip checks at the
   top of the function (`mdtcount`, `ostcount`, `mdsnodes`,
   `mds1_version`, `fstype`, free space or inodes), with `reason:` for
-  the skip message.
+  the skip message.  Always give `client_version:` too (README-ltsh.md).
+  With several subtests, each may have its own header just before its
+  function, after a file header with the shared keys.
 - Give `modifies:` and `observes:`, the shared state the subtest
   changes and reads, from the lists in README-ltsh.md, or `[]` for
   none.  Without both, the subtest is not run with `PARALLEL=yes`.
@@ -171,7 +173,9 @@ To move a subtest from `$TESTSUITE.sh` to a file:
   --match 'v[0-9]*' --exclude '*_0' --abbrev=12` of the commit that
   added the feature.
   Keep what the old check allowed: look for backports on the release
-  branches (e.g. b2_15) before tightening it.
+  branches (e.g. b2_15) before tightening it.  Add `client_version:`
+  of the last commit in `commit:` even if the subtest had no client
+  check.
 - Exceptions for some configurations only (`always_except`,
   `EXCEPT_SLOW` under a condition) stay in the suite.
 - Run the moved subtests together with their neighbours in the suite.

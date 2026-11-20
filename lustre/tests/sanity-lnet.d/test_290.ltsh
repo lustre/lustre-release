@@ -1,0 +1,40 @@
+# ---
+# summary: Check that lnet acceptor is using explicit address binding
+# commit:
+#   - '2e49bc7dd170 ("LU-18812 lnet: restrict IP addresses that socklnd listens on")'
+# description: >
+#   The LNet acceptor listened on all addresses.  It now listens only on
+#   the addresses of the configured NIs.  Add a NI on a fake interface
+#   in a local net namespace, and check that the acceptor port is bound
+#   to its address.
+# keywords: [lnet, socklnd, acceptor]
+# duration: 6
+# start: stopped
+# requires:
+#   linux_version: 4.2.0
+#   client_version: v2_16_57-24-g2e49bc7dd170
+#   reason: local net namespace
+# modifies: [lnet]
+# observes: []
+# ...
+
+test_290() {
+	[[ ${NETTYPE} == tcp* ]] || skip "Need tcp NETTYPE"
+
+	cleanup_lnet || error "Failed to unload modules before test execution"
+	setup_fakeif || error "Failed to add fake IF"
+	reinit_dlc || return $?
+
+	$LNETCTL net add --nid ${FAKE_IP}@tcp
+	sleep 1
+	accept_port=$(cat /sys/module/lnet/parameters/accept_port)
+	binding_found=$(ss -ltnup |
+		awk -v ip="${FAKE_IP}" -v port="${accept_port}" '
+			$5 == ip ":" port { print }
+		')
+	if [[ -z "$binding_found" ]]; then
+		error "Explicit binding not found for ${FAKE_IP}:${accept_port}"
+	fi
+
+	cleanup_fakeif
+}

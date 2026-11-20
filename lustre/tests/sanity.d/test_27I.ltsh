@@ -11,6 +11,7 @@
 # requires:
 #   ostcount: 2
 #   mds1_version: v2_12_52-112-gd8b08f467de9
+#   client_version: v2_12_52-112-gd8b08f467de9
 #   reason: root layout ignored if parent has a pool
 # modifies: [pools, layout]
 # observes: []
