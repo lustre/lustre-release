@@ -5641,15 +5641,26 @@ static int handle_yaml_config_ni(struct cYAML *tree, struct cYAML **show_rc,
 	seq_no = cYAML_get_object_item(tree, "seq_no");
 	while (cYAML_get_next_seq_item(local_nis, &local_ni) != NULL) {
 		INIT_LIST_HEAD(&nw_descr.nw_intflist);
-		intf = cYAML_get_object_item(local_ni, "interfaces");
-		if (intf == NULL)
+
+		rc = yaml_validate_conns_per_peer(local_ni, err_rc);
+		if (rc != LUSTRE_CFG_RC_NO_ERR)
+			return rc;
+
+		/* An NI without interfaces (e.g. GNILND) is still configured;
+		 * lustre_lnet_config_ni() rejects it for the other LNDs. The
+		 * lo NI (0@lo in 'net show' output) has none and is skipped.
+		 */
+		intf = cYAML_get_object_child(local_ni, "interfaces");
+		if (!intf && LNET_NETTYP(nw_descr.nw_id) == LOLND)
 			continue;
-		num_entries = yaml_copy_intf_info(intf, &nw_descr);
-		if (num_entries <= 0) {
-			cYAML_build_error(num_entries, -1, "ni", "add",
-					"bad interface list",
-					err_rc);
-			return LUSTRE_CFG_RC_BAD_PARAM;
+		if (intf) {
+			num_entries = yaml_copy_intf_info(intf, &nw_descr);
+			if (num_entries <= 0) {
+				cYAML_build_error(num_entries, -1, "ni", "add",
+						  "bad interface list",
+						  err_rc);
+				return LUSTRE_CFG_RC_BAD_PARAM;
+			}
 		}
 
 		memset(&tunables, 0, sizeof(tunables));
@@ -5660,10 +5671,6 @@ static int handle_yaml_config_ni(struct cYAML *tree, struct cYAML **show_rc,
 		tunables.lt_cmn.lct_max_tx_credits = -1;
 		tun_found_mask = yaml_extract_tunables(local_ni, &tunables,
 						      LNET_NETTYP(nw_descr.nw_id));
-
-		rc = yaml_validate_conns_per_peer(local_ni, err_rc);
-		if (rc != LUSTRE_CFG_RC_NO_ERR)
-			return rc;
 
 		if (!(tun_found_mask & FOUND_CMN_TUNABLES) &&
 				(net_tun_found_mask & FOUND_CMN_TUNABLES)) {

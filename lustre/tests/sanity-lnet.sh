@@ -3484,6 +3484,26 @@ EOF
 }
 run_test 172 "Check CPTs and tunables parsing when importing ip2nets"
 
+test_173() {
+	[[ ${NETTYPE} == tcp* ]] || skip "Test written for tcp"
+
+	reinit_dlc || return $?
+	add_net "${NETTYPE}" "${INTERFACES[0]}" || return $?
+
+	local yaml="$TMP/sanity-lnet-$testnum.yaml"
+
+	# 'net show' output has the lo net, with an NI without interfaces
+	$LNETCTL net show > $yaml || error "net show failed $?"
+	grep -q "net type: lo" $yaml || error "No lo net in 'net show'"
+	reinit_dlc || return $?
+
+	do_lnetctl import --old-api < $yaml || error "Import failed $?"
+	$LNETCTL net show --net ${NETTYPE} | grep -q "${INTERFACES[0]}" ||
+		error "${NETTYPE} net not configured"
+	reinit_dlc
+}
+run_test 173 "Import of 'net show' output with lo net (old API)"
+
 test_180() {
 	[[ $NETTYPE == o2ib* ]] || skip "Need o2ib NETTYPE"
 
@@ -4255,7 +4275,7 @@ check_nid_in_recovq() {
 # 5th at 14 + 2^4 = 30
 # e.g. after 10 seconds we would expect 3 pings to have been sent, and the
 # NI will have been enqueued for the 4th ping.
-# 
+#
 # If the recovery limit is 10 seconds, then after the 4th ping is sent
 # we expect the peer NI to have aged out, so it will not actually be
 # queued for a 5th ping.

@@ -3006,12 +3006,34 @@ __must_hold(&the_lnet.ln_api_mutex)
 	 * it around after we're done. Free it. Otherwise add that
 	 * net to the global the_lnet.ln_nets */
 	if (net_l != net) {
+		struct lnet_ioctl_config_lnd_cmn_tunables *cur, *req;
+
 		/*
 		 * TODO - note. currently the tunables can not be updated
 		 * once added
 		 */
-		if (memcmp(&net_l->net_tunables, &net->net_tunables, sizeof(net->net_tunables)))
-			CWARN("All tunables of NIs of a net should be the same\n");
+		cur = &net_l->net_tunables;
+		req = &net->net_tunables;
+		/* -1 means not set: the LND default is used. Only the ioctl
+		 * path without tunables leaves -1 here; netlink and ioctl
+		 * with tunables fill in defaults before.
+		 */
+		if ((req->lct_peer_timeout != -1 &&
+		     req->lct_peer_timeout != cur->lct_peer_timeout) ||
+		    (req->lct_peer_tx_credits != -1 &&
+		     req->lct_peer_tx_credits != cur->lct_peer_tx_credits) ||
+		    (req->lct_peer_rtr_credits != -1 &&
+		     req->lct_peer_rtr_credits != cur->lct_peer_rtr_credits) ||
+		    (req->lct_max_tx_credits != -1 &&
+		     req->lct_max_tx_credits != cur->lct_max_tx_credits))
+			CWARN("%s: All tunables of NIs of a net should be the same: requested peer_timeout %d, peer_credits %d, peer_buffer_credits %d, credits %d, in use %d, %d, %d, %d\n",
+			      libcfs_net2str(net->net_id),
+			      req->lct_peer_timeout, req->lct_peer_tx_credits,
+			      req->lct_peer_rtr_credits,
+			      req->lct_max_tx_credits,
+			      cur->lct_peer_timeout, cur->lct_peer_tx_credits,
+			      cur->lct_peer_rtr_credits,
+			      cur->lct_max_tx_credits);
 		lnet_net_free(net);
 	} else {
 		/*
