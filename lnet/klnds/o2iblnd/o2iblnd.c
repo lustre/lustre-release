@@ -2448,7 +2448,7 @@ kiblnd_destroy_tx_pool(struct kib_pool *pool)
 		CFS_FREE_PTR_ARRAY(tx->tx_frags,
 				   IBLND_MAX_RDMA_FRAGS);
 		CFS_FREE_PTR_ARRAY(tx->tx_wrq,
-				   IBLND_MAX_RDMA_FRAGS);
+				   IBLND_MAX_RDMA_FRAGS + 1);
 		if (tx->tx_sge != NULL) {
 			/* +1 is for the lnet header/message itself */
 			CFS_FREE_PTR_ARRAY(tx->tx_sge,
@@ -2534,8 +2534,9 @@ kiblnd_create_tx_pool(struct kib_poolset *ps, int size, struct kib_pool **pp_po)
 
 		sg_init_table(tx->tx_frags, IBLND_MAX_RDMA_FRAGS);
 
+		/* +1 is for the lnet header/message itself */
 		LIBCFS_CPT_ALLOC(tx->tx_wrq, lnet_cpt_table(), ps->ps_cpt,
-				 IBLND_MAX_RDMA_FRAGS *
+				 (IBLND_MAX_RDMA_FRAGS + 1) *
 				 sizeof(*tx->tx_wrq));
 		if (tx->tx_wrq == NULL)
 			break;
