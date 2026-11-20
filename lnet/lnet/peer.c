@@ -3203,7 +3203,7 @@ static bool find_primary(struct lnet_nid *nid,
 			if (nid_is_nid4(nid))
 				continue;
 			/* nid has already been copied in */
-			return true;
+			return !lnet_nid_is_lo(nid);
 		}
 		/* no large nids ... weird ... ignore the flag
 		 * and use first nid.
@@ -3213,7 +3213,7 @@ static bool find_primary(struct lnet_nid *nid,
 	if (pi->pi_nnis < 2)
 		return false;
 	lnet_nid4_to_nid(pbuf->pb_info.pi_ni[1].ns_nid, nid);
-	return true;
+	return !lnet_nid_is_lo(nid);
 }
 
 /* Handle a Reply message. This is the reply to a Ping message. */
@@ -3675,6 +3675,8 @@ __must_hold(&the_lnet.ln_api_mutex)
 	ping_iter_first(&pi, pbuf, NULL);
 	stp = ping_iter_next(&pi, &nid);
 	for (; stp; stp = ping_iter_next(&pi, &nid)) {
+		if (lnet_nid_is_lo(&nid))
+			continue;
 		for (j = 0; j < ncurnis; j++)
 			if (nid_same(&nid, &curnis[j]))
 				break;
@@ -3771,7 +3773,15 @@ __must_hold(&the_lnet.ln_api_mutex)
 	 * peer's lp_peer_nets list, and the peer NI for the primary NID should
 	 * be the first entry in its peer net's lpn_peer_nis list.
 	 */
-	find_primary(&nid, pbuf);
+	if (!find_primary(&nid, pbuf)) {
+		/* No usable primary NID in this buffer, so finish
+		 * without a reorder.
+		 */
+		CDEBUG(D_NET, "peer %s: no usable primary NID in buffer; skip reorder\n",
+		       libcfs_nidstr(&lp->lp_primary_nid));
+		rc = 0;
+		goto out;
+	}
 	lpni = lnet_peer_ni_find_locked(&nid);
 	if (!lpni) {
 		CERROR("Internal error: Failed to lookup peer NI for primary NID: %s\n",
@@ -4049,6 +4059,9 @@ __must_hold(&lp->lp_lock)
 	 * can show up with only the loopback NID in the ping buffer.
 	 */
 	if (!find_primary(&nid, pbuf)) {
+		CDEBUG(D_NET,
+		       "peer %s: no usable primary NID in ping buffer; discarding\n",
+		       libcfs_nidstr(&lp->lp_primary_nid));
 		kref_put(&pbuf->pb_refcnt, lnet_ping_buffer_free);
 		goto out;
 	}

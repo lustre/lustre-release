@@ -4687,6 +4687,24 @@ lnet_parse(struct lnet_ni *ni, struct lnet_hdr *hdr,
 		return -EPROTO;
 	}
 
+	if (!lnet_nid_is_lo(&ni->ni_nid)) {
+		if (lnet_nid_is_lo(from_nid) || lnet_nid_is_lo(&dest_nid)) {
+			CERROR("%s, src %s: loopback NID in %s header for %s\n",
+			       libcfs_nidstr(from_nid), libcfs_nidstr(&src_nid),
+			       lnet_msgtyp2str(type), libcfs_nidstr(&dest_nid));
+			return -EPROTO;
+		}
+		if (lnet_nid_is_lo(&src_nid)) {
+			/* The sender is the router, not the originator, so
+			 * drop the message without faulting the sender.
+			 */
+			CERROR("%s, src %s: dropping %s with loopback source NID\n",
+			       libcfs_nidstr(from_nid), libcfs_nidstr(&src_nid),
+			       lnet_msgtyp2str(type));
+			goto drop;
+		}
+	}
+
 	/* Only update net_last_alive for incoming GETs on the reserved portal
 	 * (i.e. incoming lnet/discovery pings).
 	 * This avoids situations where the router's own traffic results in NI

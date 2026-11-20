@@ -1050,6 +1050,12 @@ lnet_peer_net_set_sel_priority_locked(struct lnet_peer_net *lpn, __u32 priority)
 }
 
 static inline bool
+lnet_nid_is_lo(const struct lnet_nid *nid)
+{
+	return nid->nid_type == LOLND;
+}
+
+static inline bool
 lnet_peer_is_multi_rail(struct lnet_peer *lp)
 {
 	if (lp->lp_state & LNET_PEER_MULTI_RAIL)
