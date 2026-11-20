@@ -227,15 +227,13 @@ static inline bool lsme_inited(const struct lov_stripe_md_entry *lsme)
  * @lsme: layout component
  *
  * lsme_unpack() allocates no lov_oinfo for a component that is not
- * initialized, is released, or has a pattern this client cannot use, but
- * keeps its lsme_stripe_count.
+ * initialized or is released, but keeps its lsme_stripe_count.
  *
  * Return: number of valid entries in @lsme->lsme_oinfo
  */
 static inline u16 lsme_oinfo_count(const struct lov_stripe_md_entry *lsme)
 {
-	if (!lsme_inited(lsme) || lsme->lsme_pattern & LOV_PATTERN_F_RELEASED ||
-	    !lov_pattern_available(lsme->lsme_pattern))
+	if (!lsme_inited(lsme) || lsme->lsme_pattern & LOV_PATTERN_F_RELEASED)
 		return 0;
 
 	return lsme->lsme_stripe_count;

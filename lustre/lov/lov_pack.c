@@ -139,7 +139,7 @@ static ssize_t lov_lsm_pack_v1v3(const struct lov_stripe_md *lsm, void *buf,
 		lmm_objects[i].l_ost_gen = cpu_to_le32(loi->loi_ost_gen);
 		lmm_objects[i].l_ost_idx = cpu_to_le32(loi->loi_ost_idx);
 	}
-	/* no objects for a released file or an unknown pattern */
+	/* no objects for a released file */
 	memset(&lmm_objects[count], 0,
 	       (lsm->lsm_entries[0]->lsme_stripe_count - count) *
 	       sizeof(*lmm_objects));
