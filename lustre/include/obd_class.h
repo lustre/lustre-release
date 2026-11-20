@@ -17,7 +17,7 @@
 #define __CLASS_OBD_H
 
 #include <linux/kobject.h>
-#include <lustre_compat/linux/module.h>
+#include <linux/module.h>
 #include <obd_support.h>
 #include <lustre_import.h>
 #include <lustre_net.h>
