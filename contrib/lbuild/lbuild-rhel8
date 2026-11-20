@@ -108,9 +108,15 @@ find_linux_rpm-rhel8() {
 }
 
 kernel_srpm_location() {
+	local rocky="https://dl.rockylinux.org/pub/rocky/8.10/BaseOS"
 	local kdir
 
 	case $lnxrel in
+		*8_10)
+			# RHEL 8.10 sources are not on vault.centos.org
+			echo "$rocky/source/tree/Packages/k/"
+			return
+			;;
 		*8_5) kdir="8.5.2111" ;;
 		*8_4) kdir="8.4.2105" ;;
 		*8_3) kdir="8.3.2011" ;;
@@ -124,6 +130,16 @@ kernel_srpm_location() {
 }
 
 kernel_debuginfo_location() {
+	local rocky="https://dl.rockylinux.org/pub/rocky/8.10/BaseOS"
+
+	case $lnxrel in
+		*8_10)
+			echo "$rocky/$TARGET_ARCH/debug/tree/Packages/k/"
+			return
+			;;
+		*) ;;
+	esac
+
 	echo "http://debuginfo.centos.org/8/x86_64/Packages/"
 }
 
