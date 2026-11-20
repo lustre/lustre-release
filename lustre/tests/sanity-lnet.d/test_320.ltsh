@@ -1,0 +1,33 @@
+# ---
+# summary: Failed tx pool allocation is cleaned up
+# jira: LU-21266
+# description: >
+#   An allocation in kiblnd_create_tx_pool() fails, and the function
+#   destroys the pool before kiblnd_map_tx_pool() links the
+#   descriptors.  kiblnd_destroy_tx_pool() must not dereference an
+#   unlinked tx_list.  The net add fails, and a second net add
+#   without the fail_loc succeeds.
+# keywords: [o2iblnd, lnet]
+# duration: 5
+# start: stopped
+# modifies: [lnet, fail_loc]
+# ...
+
+test_320() {
+	[[ $NETTYPE == o2ib* ]] || skip "Need o2ib NETTYPE"
+
+	reinit_dlc || return $?
+
+	$LCTL set_param fail_loc=O2IBLND_TX_POOL_ALLOC,once ||
+		error "Failed to set fail_loc O2IBLND_TX_POOL_ALLOC"
+
+	do_lnetctl net add --net ${NETTYPE} --if ${INTERFACES[0]} &&
+		error "net add succeeded with the tx pool allocation failed"
+
+	$LCTL set_param fail_loc=0
+
+	do_lnetctl net add --net ${NETTYPE} --if ${INTERFACES[0]} ||
+		error "Failed to add net ${NETTYPE} with ${INTERFACES[0]}"
+
+	cleanup_lnet || error "Failed to cleanup LNet"
+}

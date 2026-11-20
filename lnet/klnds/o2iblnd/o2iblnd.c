@@ -2617,11 +2617,17 @@ kiblnd_create_tx_pool(struct kib_poolset *ps, int size, struct kib_pool **pp_po)
 
 	memset(tpo->tpo_tx_descs, 0, size * sizeof(struct kib_tx));
 
+	/* kiblnd_destroy_tx_pool() unlinks every descriptor */
+	for (i = 0; i < size; i++)
+		INIT_LIST_HEAD(&tpo->tpo_tx_descs[i].tx_list);
+
 	for (i = 0; i < size; i++) {
 		struct kib_tx *tx = &tpo->tpo_tx_descs[i];
 		int	  wrq_sge = *kiblnd_tunables.kib_wrq_sge;
 
 		tx->tx_pool = tpo;
+		if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(O2IBLND_TX_POOL_ALLOC)))
+			break;
 		if (ps->ps_net->ibn_fmr_ps != NULL) {
 			LIBCFS_CPT_ALLOC(tx->tx_pages,
 					 lnet_cpt_table(), ps->ps_cpt,
