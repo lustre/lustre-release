@@ -23,10 +23,6 @@
 #include <obd_class.h>
 
 
-static __u64 handle_base;
-#define HANDLE_INCR 7
-static DEFINE_SPINLOCK(handle_base_lock);
-
 static struct handle_bucket {
 	spinlock_t lock;
 	struct hlist_head	head;
@@ -50,42 +46,43 @@ static struct handle_bucket {
 #endif
 #define HANDLE_HASH_MASK (HANDLE_HASH_SIZE - 1)
 
-/*
- * Generate a unique 64bit cookie (hash) for a handle and insert it into
- * global (per-node) hash-table.
+/**
+ * class_handle_hash() - assign a cookie to a handle and hash it
+ * @h: handle to add to the global (per-node) hash table
+ * @owner: type tag checked again by class_handle2object()
+ *
+ * Draw the cookie from get_random_u64(). Zero is reserved for an
+ * unassigned handle and is skipped; a collision with a live handle in
+ * the same bucket is retried.
  */
 void class_handle_hash(struct portals_handle *h, const char *owner)
 {
 	struct handle_bucket *bucket;
+	struct portals_handle *tmp;
+	u64 cookie;
 
 	ENTRY;
 
 	LASSERT(h != NULL);
 	LASSERT(hlist_unhashed(&h->h_link));
 
-	/*
-	 * This is fast, but simplistic cookie generation algorithm, it will
-	 * need a re-do at some point in the future for security.
-	 */
-	spin_lock(&handle_base_lock);
-	handle_base += HANDLE_INCR;
-
-	if (unlikely(handle_base == 0)) {
-		/*
-		 * Cookie of zero is "dangerous", because in many places it's
-		 * assumed that 0 means "unassigned" handle, not bound to any
-		 * object.
-		 */
-		CWARN("The universe has been exhausted: cookie wrap-around.\n");
-		handle_base += HANDLE_INCR;
-	}
-	h->h_cookie = handle_base;
-	spin_unlock(&handle_base_lock);
-
 	h->h_owner = owner;
+again:
+	/* Zero means "unassigned" handle, not bound to any object. */
+	do {
+		cookie = get_random_u64();
+	} while (unlikely(cookie == 0));
 
-	bucket = &handle_hash[h->h_cookie & HANDLE_HASH_MASK];
+	bucket = &handle_hash[cookie & HANDLE_HASH_MASK];
 	spin_lock(&bucket->lock);
+	/* A random cookie can repeat. It must be unique among live handles. */
+	hlist_for_each_entry(tmp, &bucket->head, h_link) {
+		if (unlikely(tmp->h_cookie == cookie)) {
+			spin_unlock(&bucket->lock);
+			goto again;
+		}
+	}
+	h->h_cookie = cookie;
 	hlist_add_head_rcu(&h->h_link, &bucket->head);
 	spin_unlock(&bucket->lock);
 
@@ -171,9 +168,6 @@ int __init class_handle_init(void)
 		INIT_HLIST_HEAD(&bucket->head);
 		spin_lock_init(&bucket->lock);
 	}
-
-	get_random_bytes(&handle_base, sizeof(handle_base));
-	LASSERT(handle_base != 0ULL);
 
 	return 0;
 }
