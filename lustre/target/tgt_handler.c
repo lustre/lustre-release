@@ -354,9 +354,6 @@ static int tgt_request_preprocess(struct tgt_session_info *tsi,
 		}
 	}
 
-	if (flags & IS_MUTABLE && tgt_conn_flags(tsi) & OBD_CONNECT_RDONLY)
-		RETURN(-EROFS);
-
 	if (flags & HAS_KEY) {
 		struct ldlm_request *dlm_req;
 
@@ -389,6 +386,27 @@ static int tgt_request_preprocess(struct tgt_session_info *tsi,
 	}
 	tsi->tsi_preprocessed = 1;
 	RETURN(rc);
+}
+
+/**
+ * tgt_brw_write_refused() - Account grant of an OST_WRITE refused early
+ * @tsi: target session environment for this request
+ *
+ * A client that gets an error for a write counts the grant of the write as
+ * used, so account it also for a write refused before its grant is prepared.
+ */
+static void tgt_brw_write_refused(struct tgt_session_info *tsi)
+{
+	struct ptlrpc_request *req = tgt_ses_req(tsi);
+	struct ost_body *body = tsi->tsi_ost_body;
+
+	if (!body)
+		return;
+
+	/* as __tgt_brw_write() does before obd_preprw() */
+	if (lustre_msg_get_flags(req->rq_reqmsg) & (MSG_RESENT | MSG_REPLAY))
+		body->oa.o_valid &= ~OBD_MD_FLGRANT;
+	tgt_grant_refuse_write(tsi->tsi_env, req->rq_export, &body->oa);
 }
 
 /*
@@ -452,6 +470,12 @@ static int tgt_handle_request0(struct tgt_session_info *tsi,
 		RETURN(0);
 
 	rc = tgt_request_preprocess(tsi, h, req);
+	if (rc == 0 && h->th_flags & IS_MUTABLE &&
+	    tgt_conn_flags(tsi) & OBD_CONNECT_RDONLY) {
+		rc = -EROFS;
+		if (h->th_opc == OST_WRITE)
+			tgt_brw_write_refused(tsi);
+	}
 	/* pack reply if reply format is fixed */
 	if (rc == 0 && h->th_flags & HAS_REPLY) {
 		/* Pack reply */
@@ -1141,9 +1165,13 @@ EXPORT_SYMBOL(tgt_adapt_sptlrpc_conf);
 
 int tgt_connect(struct tgt_session_info *tsi)
 {
-	struct ptlrpc_request	*req = tgt_ses_req(tsi);
-	struct obd_connect_data	*reply;
-	int			 rc;
+	struct ptlrpc_request *req = tgt_ses_req(tsi);
+	struct obd_connect_data *reply;
+	struct lu_nodemap *nm = NULL;
+	const char *type;
+	__u64 rdonly = 0;
+	bool is_mdt;
+	int rc;
 
 	ENTRY;
 
@@ -1155,33 +1183,35 @@ int tgt_connect(struct tgt_session_info *tsi)
 	if (rc)
 		GOTO(out, rc);
 
+	type = tsi->tsi_exp->exp_obd->obd_type->typ_name;
+	is_mdt = strcmp(type, LUSTRE_MDT_NAME) == 0;
+	if (is_mdt || strcmp(type, LUSTRE_OST_NAME) == 0) {
+		nm = nodemap_get_from_exp(tsi->tsi_exp);
+		if (!IS_ERR_OR_NULL(nm) && nm->nmf_readonly_mount)
+			rdonly = OBD_CONNECT_RDONLY;
+	}
+
 	/* To avoid exposing partially initialized connection flags, changes up
 	 * to this point have been staged in reply->ocd_connect_flags. Now that
 	 * connection handling has completed successfully, atomically update
 	 * the connect flags in the shared export data structure. LU-1623 */
 	reply = req_capsule_server_get(tsi->tsi_pill, &RMF_CONNECT_DATA);
 	spin_lock(&tsi->tsi_exp->exp_lock);
-	*exp_connect_flags_ptr(tsi->tsi_exp) = reply->ocd_connect_flags;
+	*exp_connect_flags_ptr(tsi->tsi_exp) = reply->ocd_connect_flags |
+					       rdonly;
 	if (reply->ocd_connect_flags & OBD_CONNECT_FLAGS2)
 		*exp_connect_flags2_ptr(tsi->tsi_exp) =
 			reply->ocd_connect_flags2;
 	tsi->tsi_exp->exp_connect_data.ocd_brw_size = reply->ocd_brw_size;
 	spin_unlock(&tsi->tsi_exp->exp_lock);
 
-	if (strcmp(tsi->tsi_exp->exp_obd->obd_type->typ_name,
-		   LUSTRE_MDT_NAME) == 0) {
-		struct lu_nodemap *nm = NULL;
-
+	if (is_mdt) {
 		if (CFS_FAIL_CHECK(OBD_FAIL_MDS_CONNECT_ACCESS))
-			GOTO(out, rc = -EACCES);
+			GOTO(put_nm, rc = -EACCES);
 
 		rc = req_check_sepol(tsi->tsi_pill);
 		if (rc)
-			GOTO(out, rc);
-
-		if (tsi->tsi_pill->rc_req->rq_export)
-			nm =
-			 nodemap_get_from_exp(tsi->tsi_pill->rc_req->rq_export);
+			GOTO(put_nm, rc);
 
 		if (reply->ocd_connect_flags & OBD_CONNECT_FLAGS2 &&
 		    reply->ocd_connect_flags2 & OBD_CONNECT2_ENCRYPT) {
@@ -1198,21 +1228,16 @@ int tgt_connect(struct tgt_session_info *tsi)
 				GOTO(put_nm, rc = -EACCES);
 		}
 
-		if (!(reply->ocd_connect_flags & OBD_CONNECT_RDONLY)) {
-			bool readonly = false;
-
-			if (!IS_ERR_OR_NULL(nm))
-				readonly = nm->nmf_readonly_mount;
-			if (unlikely(readonly))
-				GOTO(put_nm, rc = -EROFS);
-		}
+		if (unlikely(rdonly) &&
+		    !(reply->ocd_connect_flags & OBD_CONNECT_RDONLY))
+			GOTO(put_nm, rc = -EROFS);
+	}
 
 put_nm:
-		if (!IS_ERR_OR_NULL(nm))
-			nodemap_putref(nm);
-		if (rc)
-			GOTO(out, rc);
-	}
+	if (!IS_ERR_OR_NULL(nm))
+		nodemap_putref(nm);
+	if (rc)
+		GOTO(out, rc);
 
 	RETURN(0);
 out:
@@ -3195,18 +3220,12 @@ out:
 int tgt_brw_write(struct tgt_session_info *tsi)
 {
 	struct ptlrpc_request *req = tgt_ses_req(tsi);
-	struct ost_body *body = tsi->tsi_ost_body;
 	int rc;
 
 	tsi->tsi_grant_prepared = false;
 	rc = __tgt_brw_write(tsi);
-	if (rc < 0 && !tsi->tsi_grant_prepared && !req->rq_no_reply && body) {
-		/* as __tgt_brw_write() does before obd_preprw() */
-		if (lustre_msg_get_flags(req->rq_reqmsg) &
-		    (MSG_RESENT | MSG_REPLAY))
-			body->oa.o_valid &= ~OBD_MD_FLGRANT;
-		tgt_grant_refuse_write(tsi->tsi_env, req->rq_export, &body->oa);
-	}
+	if (rc < 0 && !tsi->tsi_grant_prepared && !req->rq_no_reply)
+		tgt_brw_write_refused(tsi);
 
 	return rc;
 }
