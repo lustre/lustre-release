@@ -4455,7 +4455,8 @@ lnet_parse_reply(struct lnet_ni *ni, struct lnet_msg *msg)
 
 	/* NB handles only looked up by creator (no flips) */
 	md = lnet_wire_handle2md(&hdr->msg.reply.dst_wmd);
-	if (md == NULL || md->md_threshold == 0 || md->md_me != NULL) {
+	if (md == NULL || md->md_threshold == 0 || md->md_me != NULL ||
+	    !(md->md_flags & LNET_MD_FLAG_GET_SENT)) {
 		CNETERR("%s: Dropping REPLY from %s for %s MD %#llx.%#llx\n",
 			libcfs_nidstr(&ni->ni_nid), libcfs_idstr(&src),
 			(md == NULL) ? "invalid" : "inactive",
@@ -4521,7 +4522,8 @@ lnet_parse_ack(struct lnet_ni *ni, struct lnet_msg *msg)
 
 	/* NB handles only looked up by creator (no flips) */
 	md = lnet_wire_handle2md(&hdr->msg.ack.dst_wmd);
-	if (md == NULL || md->md_threshold == 0 || md->md_me != NULL) {
+	if (md == NULL || md->md_threshold == 0 || md->md_me != NULL ||
+	    !(md->md_flags & LNET_MD_FLAG_ACK_REQ)) {
 		/* Don't moan; this is expected */
 		CDEBUG(D_NET,
 		       "%s: Dropping ACK from %s to %s MD %#llx.%#llx\n",
@@ -5196,6 +5198,7 @@ LNetPut(struct lnet_nid *self, struct lnet_handle_md mdh,
 			the_lnet.ln_interface_cookie;
 		msg->msg_hdr.msg.put.ack_wmd.wh_object_cookie =
 			md->md_lh.lh_cookie;
+		md->md_flags |= LNET_MD_FLAG_ACK_REQ;
 	} else {
 		msg->msg_hdr.msg.put.ack_wmd.wh_interface_cookie =
 			LNET_WIRE_HANDLE_COOKIE_NONE;
@@ -5436,6 +5439,7 @@ LNetGet(struct lnet_nid *self, struct lnet_handle_md mdh,
 		the_lnet.ln_interface_cookie;
 	msg->msg_hdr.msg.get.return_wmd.wh_object_cookie =
 		md->md_lh.lh_cookie;
+	md->md_flags |= LNET_MD_FLAG_GET_SENT;
 
 	lnet_res_unlock(cpt);
 

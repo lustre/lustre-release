@@ -248,6 +248,8 @@ struct lnet_libmd {
 #define LNET_MD_FLAG_HANDLING	 BIT(3)
 
 #define LNET_MD_FLAG_P2PDMA	 BIT(5) /**< P2PDMA / GPU device memory */
+#define LNET_MD_FLAG_GET_SENT	 BIT(6) /**< may receive a REPLY */
+#define LNET_MD_FLAG_ACK_REQ	 BIT(7) /**< may receive an ACK */
 
 static inline bool lnet_md_is_p2p(struct lnet_libmd *md)
 {

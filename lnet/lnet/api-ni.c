@@ -11457,6 +11457,7 @@ LNetGetForce(struct lnet_ni *ni, struct lnet_handle_md mdh,
 		the_lnet.ln_interface_cookie;
 	msg->msg_hdr.msg.get.return_wmd.wh_object_cookie =
 		md->md_lh.lh_cookie;
+	md->md_flags |= LNET_MD_FLAG_GET_SENT;
 
 	msg->msg_hdr.src_nid = ni->ni_nid;
 	msg->msg_hdr.src_pid = the_lnet.ln_pid;
