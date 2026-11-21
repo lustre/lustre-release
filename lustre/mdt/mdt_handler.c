@@ -6913,7 +6913,6 @@ static void mdt_fini(const struct lu_env *env, struct mdt_device *m)
 	mdt_stack_pre_fini(env, m, md2lu_dev(m->mdt_child));
 
 	mdt_restriper_stop(m);
-	ping_evictor_stop();
 
 	/* Remove the HSM /proc entry so the coordinator cannot be
 	 * restarted by a user while it's shutting down.
@@ -7263,8 +7262,6 @@ static int mdt_init0(const struct lu_env *env, struct mdt_device *m,
 	ptlrpc_init_client(LDLM_CB_REQUEST_PORTAL, LDLM_CB_REPLY_PORTAL,
 			   "mdt_ldlm_client", m->mdt_ldlm_client);
 
-	ping_evictor_start();
-
 	/* recovery will be started upon mdt_prepare() when the whole stack is
 	 * complete and ready to serve the requests
 	 */
@@ -7281,12 +7278,10 @@ static int mdt_init0(const struct lu_env *env, struct mdt_device *m,
 
 	rc = mdt_restriper_start(m);
 	if (rc)
-		GOTO(err_ping_evictor, rc);
+		GOTO(err_procfs, rc);
 
 	RETURN(0);
 
-err_ping_evictor:
-	ping_evictor_stop();
 err_procfs:
 	mdt_tunables_fini(m);
 err_recovery:

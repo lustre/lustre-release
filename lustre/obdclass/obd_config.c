@@ -1003,6 +1003,9 @@ int class_cleanup(struct obd_device *obd, struct lustre_cfg *lcfg)
 	set_bit(OBDF_STOPPING, obd->obd_flags);
 	spin_unlock(&obd->obd_dev_lock);
 
+	if (cancel_work_sync(&obd->obd_evict_work))
+		class_decref(obd, "evictor", obd);
+
 	/* wait for already-arrived-connections to finish. */
 	wait_var_event(&obd->obd_conn_inprogress,
 		       atomic_read(&obd->obd_conn_inprogress) == 0);

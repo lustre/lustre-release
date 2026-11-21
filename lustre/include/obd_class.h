@@ -439,6 +439,7 @@ void obd_export_timed_fini(struct obd_export *exp, void **data);
 void obd_export_timed_add(struct obd_export *exp, void **data);
 void obd_export_timed_del(struct obd_export *exp);
 struct obd_export *obd_export_timed_get(struct obd_device *obd, bool last);
+void obd_export_timed_evict(struct obd_device *obd);
 
 struct obd_type *class_search_type(const char *name);
 #ifdef CONFIG_LUSTRE_FS_SERVER

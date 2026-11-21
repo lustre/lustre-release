@@ -261,7 +261,6 @@ END {
 	not_interesting[i++]="schedule,osp_precreate_thread"
 	not_interesting[i++]="schedule,osp_send_update_thread"
 	not_interesting[i++]="schedule,osp_sync_process_queues,llog_process_thread,llog_process_or_fork,llog_cat_process_cb,llog_process_thread,llog_process_or_fork,llog_cat_process_or_fork,llog_cat_process,osp_sync_thread"
-	not_interesting[i++]="schedule,ping_evictor_main"
 	not_interesting[i++]="schedule,pipe_wait,pipe_read,__vfs_read,vfs_read,ksys_read"
 	not_interesting[i++]="schedule,poll_do_select"
 	not_interesting[i++]="schedule,ptlrpc_hr_main"

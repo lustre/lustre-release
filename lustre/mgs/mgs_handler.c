@@ -1589,8 +1589,6 @@ static int mgs_init0(const struct lu_env *env, struct mgs_device *mgs,
 		GOTO(err_lproc, rc);
 	}
 
-	ping_evictor_start();
-
 	CDEBUG(D_INFO, "MGS %s started\n", obd->obd_name);
 
 	/* device stack is not yet fully setup to keep no objects behind */
@@ -1761,8 +1759,6 @@ static struct lu_device *mgs_device_fini(const struct lu_env *env,
 	LASSERT(mgs->mgs_bottom);
 
 	class_disconnect_exports(obd);
-
-	ping_evictor_stop();
 
 	mutex_lock(&mgs->mgs_health_mutex);
 	ptlrpc_unregister_service(mgs->mgs_service);

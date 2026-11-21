@@ -1358,24 +1358,20 @@ void ptlrpc_update_export_timer(struct ptlrpc_request *req)
 				       exp->exp_obd->obd_eviction_timer);
 			}
 		}
+	} else if (current_time > exp->exp_obd->obd_eviction_timer) {
+		/*
+		 * The second timer expired.  The evictor won't evict anyone
+		 * who we've heard from recently, so we don't have to check
+		 * before we start it.
+		 */
+		exp->exp_obd->obd_eviction_timer = 0;
+		evict = true;
 	}
 	spin_unlock(&exp->exp_obd->obd_dev_lock);
 
-	if (evict) {
-		/* Evict stale clients */
-		ping_evictor_wake(exp);
-	} else {
-		if (ktime_get_real_seconds() >
-		    exp->exp_obd->obd_eviction_timer) {
-			/*
-			 * The evictor won't evict anyone who we've heard from
-			 * recently, so we don't have to check before we start
-			 * it.
-			 */
-			if (!ping_evictor_wake(exp))
-				exp->exp_obd->obd_eviction_timer = 0;
-		}
-	}
+	/* Evict stale clients */
+	if (evict)
+		obd_export_timed_evict(exp->exp_obd);
 
 	EXIT;
 err:

@@ -304,8 +304,6 @@ static int oss_device_init(const struct lu_env *env, struct lu_device *lu,
 		GOTO(out_seq, rc);
 	}
 
-	ping_evictor_start();
-
 	RETURN(0);
 
 out_seq:
@@ -332,8 +330,6 @@ static struct lu_device *oss_device_free(const struct lu_env *env,
 	struct ost_obd *ost = obd2ost(obd);
 
 	ENTRY;
-
-	ping_evictor_stop();
 
 	/* there is no recovery for OST OBD, all recovery is controlled by
 	 * obdfilter OBD

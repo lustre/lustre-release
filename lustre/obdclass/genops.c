@@ -17,6 +17,7 @@
 #define DEBUG_SUBSYSTEM S_CLASS
 
 #include <linux/delay.h>
+#include <linux/fs_struct.h>
 #include <linux/pid_namespace.h>
 #include <linux/stringhash.h>
 #include <linux/rbtree.h>
@@ -37,6 +38,7 @@ static struct rhashtable obd_devs_name_hash;
 static struct kmem_cache *obd_device_cachep;
 static struct kobj_type class_ktype;
 static struct workqueue_struct *zombie_wq;
+static struct workqueue_struct *obd_evict_wq;
 
 static void obd_zombie_export_add(struct obd_export *exp);
 static void obd_zombie_import_add(struct obd_import *imp);
@@ -346,6 +348,8 @@ out_put:
 } /* class_unregister_type */
 EXPORT_SYMBOL(class_unregister_type);
 
+static void obd_export_evict_work(struct work_struct *work);
+
 /**
  * class_newdev() - Create a new obd device.
  * @type_name: obd device type string.
@@ -416,7 +420,7 @@ struct obd_device *class_newdev(const char *type_name, const char *name,
 	INIT_LIST_HEAD(&newdev->obd_req_replay_queue);
 	INIT_LIST_HEAD(&newdev->obd_lock_replay_queue);
 	INIT_LIST_HEAD(&newdev->obd_final_req_queue);
-	INIT_LIST_HEAD(&newdev->obd_evict_list);
+	INIT_WORK(&newdev->obd_evict_work, obd_export_evict_work);
 	INIT_LIST_HEAD(&newdev->obd_lwp_list);
 
 	llog_group_init(&newdev->obd_olg);
@@ -1190,6 +1194,101 @@ struct obd_export *obd_export_timed_get(struct obd_device *obd, bool last)
 				exp_timed_chain);
 }
 EXPORT_SYMBOL(obd_export_timed_get);
+
+/* Evict the exports of @obd whose deadline has passed. */
+static void obd_export_evict_expired(struct obd_device *obd)
+{
+	time64_t current_time = ktime_get_real_seconds();
+	struct obd_export *exp;
+
+	CDEBUG(D_HA, "%s: evicting timed out exports\n", obd->obd_name);
+
+	/*
+	 * Exports can't be deleted out of the list while we hold
+	 * the obd lock (class_unlink_export), which means we can't
+	 * lose the last ref on the export.  If they've already been
+	 * removed from the list, we won't find them here.
+	 */
+	spin_lock(&obd->obd_dev_lock);
+	while ((exp = obd_export_timed_get(obd, false))) {
+		/* List is sorted, so everyone below is ok */
+		if (current_time <= exp->exp_deadline)
+			break;
+
+		class_export_get(exp);
+		spin_unlock(&obd->obd_dev_lock);
+		LCONSOLE_WARN("%s: haven't heard from client %s (at %s) in %lld seconds. I think it's dead, and I am evicting it. exp %p, cur %lld deadline %lld last %lld\n",
+			      obd->obd_name,
+			      obd_uuid2str(&exp->exp_client_uuid),
+			      obd_export_nid2str(exp),
+			      ktime_get_real_seconds() -
+			      exp->exp_last_request_time,
+			      exp, current_time, exp->exp_deadline,
+			      exp->exp_last_request_time);
+
+		if (do_dump_on_eviction(obd, DUMP_PINGER))
+			libcfs_debug_dumplog();
+
+		class_fail_export(exp);
+		class_export_put(exp);
+		spin_lock(&obd->obd_dev_lock);
+	}
+	spin_unlock(&obd->obd_dev_lock);
+}
+
+static void obd_export_evict_work(struct work_struct *work)
+{
+	struct obd_device *obd = container_of(work, struct obd_device,
+					      obd_evict_work);
+	struct lu_env env;
+	int rc;
+
+	if (test_bit(OBDF_STOPPING, obd->obd_flags))
+		GOTO(out, rc = 0);
+
+	/* osd_create() changes current->fs->umask, keep it off init_fs */
+	rc = unshare_fs_struct();
+	if (rc)
+		GOTO(out, rc);
+
+	if (!strcmp(obd->obd_type->typ_name, LUSTRE_OSP_NAME))
+		CFS_FAIL_TIMEOUT(OBD_FAIL_OBD_PAUSE_EVICTOR,
+				 PING_INTERVAL + PING_EVICT_TIMEOUT);
+
+	rc = lu_env_init(&env, LCT_DT_THREAD | LCT_MD_THREAD);
+	if (rc)
+		GOTO(out, rc);
+	rc = lu_env_add(&env);
+	if (rc)
+		GOTO(out_fini, rc);
+
+	obd_export_evict_expired(obd);
+
+	lu_env_remove(&env);
+out_fini:
+	lu_env_fini(&env);
+out:
+	/* the next expired deadline queues the work again */
+	if (rc)
+		CERROR("%s: cannot set up to evict exports: rc = %d\n",
+		       obd->obd_name, rc);
+	class_decref(obd, "evictor", obd);
+}
+
+/**
+ * obd_export_timed_evict() - evict the timed out exports of @obd
+ * @obd: device to check
+ *
+ * The eviction can block, so it runs from a work item.  The work holds
+ * a reference on @obd until it is done.
+ */
+void obd_export_timed_evict(struct obd_device *obd)
+{
+	class_incref(obd, "evictor", obd);
+	if (!queue_work(obd_evict_wq, &obd->obd_evict_work))
+		class_decref(obd, "evictor", obd);
+}
+EXPORT_SYMBOL(obd_export_timed_evict);
 
 void class_unlink_export(struct obd_export *exp)
 {
@@ -2020,19 +2119,31 @@ void obd_stale_export_adjust(struct obd_export *exp)
 }
 EXPORT_SYMBOL(obd_stale_export_adjust);
 
-/* start destroy zombie import/export thread */
+/* start the zombie import/export and export evictor workqueues */
 int __init obd_zombie_impexp_init(void)
 {
 	zombie_wq = cfs_cpt_bind_workqueue("obd_zombid", cfs_cpt_tab,
 					   0, CFS_CPT_ANY,
 					   cfs_cpt_number(cfs_cpt_tab));
+	if (IS_ERR(zombie_wq))
+		return PTR_ERR(zombie_wq);
 
-	return IS_ERR(zombie_wq) ? PTR_ERR(zombie_wq) : 0;
+	/* eviction frees locks and exports, so it must run under pressure */
+	obd_evict_wq = alloc_workqueue("obd_evict",
+				       WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!obd_evict_wq) {
+		destroy_workqueue(zombie_wq);
+		return -ENOMEM;
+	}
+
+	return 0;
 }
 
-/* stop destroy zombie import/export thread */
+/* stop the zombie import/export and export evictor workqueues */
 void obd_zombie_impexp_stop(void)
 {
+	/* eviction can add zombie exports */
+	destroy_workqueue(obd_evict_wq);
 	destroy_workqueue(zombie_wq);
 	LASSERT(list_empty(&obd_stale_exports));
 }
