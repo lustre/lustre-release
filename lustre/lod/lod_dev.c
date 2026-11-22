@@ -2771,6 +2771,13 @@ static int lod_llog_cancel(const struct lu_env *env, struct lod_device *lod)
 	int rc;
 	int rc2;
 
+	/*
+	 * Only the recovery thread can replace the update llogs. In other
+	 * threads, distribute transactions write to the update llogs.
+	 */
+	if (lut->lut_obd->obd_recovery_data.trd_processing_task != current->pid)
+		return -EOPNOTSUPP;
+
 	rc = lodname2mdt_index(lod2obd(lod)->obd_name, (__u32 *)&index);
 	if (rc < 0)
 		return rc;

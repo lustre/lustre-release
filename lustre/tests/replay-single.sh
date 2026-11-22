@@ -5049,6 +5049,34 @@ test_122b() {
 }
 run_test 122b "DNE: stop MDT in recovery abort, no replay of committed updates"
 
+test_122c() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 to refuse a live update llog cancel"
+
+	local mdt=$(mdtname_from_index 0)
+	local before
+	local after
+	local out
+
+	before=$(do_facet mds1 $LCTL --device $mdt llog_print update_log) ||
+		error "llog_print update_log failed"
+	# distribute transactions write to the update llogs of a running MDT
+	out=$(do_facet mds1 $LCTL --device $mdt \
+		llog_cancel --catalog=update_log --log_idx=1 2>&1) &&
+		error "llog_cancel of update_log on a running MDT succeeded"
+	[[ "$out" =~ "Operation not supported" ]] ||
+		error "llog_cancel did not refuse the cancel: '$out'"
+	after=$(do_facet mds1 $LCTL --device $mdt llog_print update_log) ||
+		error "llog_print update_log failed"
+	[[ "$before" == "$after" ]] ||
+		error "update llogs changed: '$before' to '$after'"
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	$LFS mkdir -i 1 $DIR/$tdir/remote || error "remote mkdir failed"
+}
+run_test 122c "DNE: refuse a cancel of the update llogs on a running MDT"
+
 test_130a() {
 	[ "$MDS1_VERSION" -lt $(version_code 2.10.90) ] &&
 		skip "Do not support Data-on-MDT before 2.11"
