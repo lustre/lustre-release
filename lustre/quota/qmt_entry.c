@@ -104,6 +104,83 @@ int qmt_lqe_set_default(const struct lu_env *env, struct qmt_pool_info *pool,
 	RETURN(rc);
 }
 
+struct qmt_lqe_arr {
+	struct lquota_entry	**qla_lqes;
+	unsigned int		  qla_cnt;
+	unsigned int		  qla_size;
+	int			  qla_rc;
+};
+
+static int qmt_lqe_arr_add_cb(struct cfs_hash *hs, struct cfs_hash_bd *bd,
+			      struct hlist_node *hnode, void *data)
+{
+	struct qmt_lqe_arr *arr = data;
+	struct lquota_entry *lqe;
+
+	if (arr->qla_cnt == arr->qla_size) {
+		struct lquota_entry **lqes;
+		unsigned int size = arr->qla_size * 2;
+
+		OBD_ALLOC_LARGE(lqes, size * sizeof(*lqes));
+		if (!lqes) {
+			arr->qla_rc = -ENOMEM;
+			return 1;
+		}
+		memcpy(lqes, arr->qla_lqes, arr->qla_cnt * sizeof(*lqes));
+		OBD_FREE_LARGE(arr->qla_lqes, arr->qla_size * sizeof(*lqes));
+		arr->qla_lqes = lqes;
+		arr->qla_size = size;
+	}
+
+	lqe = hlist_entry(hnode, struct lquota_entry, lqe_hash);
+	lqe_getref(lqe);
+	arr->qla_lqes[arr->qla_cnt++] = lqe;
+
+	return 0;
+}
+
+/**
+ * qmt_site_for_each() - Call @cb on each lqe of @site with no hash lock held
+ * @env: the environment passed by the caller
+ * @site: lquota site whose entries are walked
+ * @cb: called on each entry; a non-zero return stops the walk
+ * @data: passed to @cb
+ *
+ * cfs_hash_for_each() holds the bucket rw_sem across its callback, so a
+ * lookup from the callback in the same bucket waits behind a queued writer.
+ *
+ * Return: 0, the first non-zero return of @cb, or -ENOMEM
+ */
+int qmt_site_for_each(const struct lu_env *env, struct lquota_site *site,
+		      qmt_lqe_iter_cb_t cb, void *data)
+{
+	struct qmt_pool_info *qpi = site->lqs_parent;
+	struct qmt_lqe_arr arr = { NULL };
+	unsigned int i;
+	int rc = 0;
+
+	arr.qla_size = cfs_hash_size_get(site->lqs_hash) + 16;
+	OBD_ALLOC_LARGE(arr.qla_lqes, arr.qla_size * sizeof(*arr.qla_lqes));
+	if (arr.qla_lqes)
+		cfs_hash_for_each(site->lqs_hash, qmt_lqe_arr_add_cb, &arr);
+	else
+		arr.qla_rc = -ENOMEM;
+	if (arr.qla_rc)
+		CWARN("%s: pool %s: cannot collect all quota entries: rc = %d\n",
+		      qpi->qpi_qmt->qmt_svname, qpi->qpi_name, arr.qla_rc);
+	if (!arr.qla_lqes)
+		return arr.qla_rc;
+
+	for (i = 0; i < arr.qla_cnt; i++) {
+		if (!rc)
+			rc = cb(env, arr.qla_lqes[i], data);
+		lqe_putref(arr.qla_lqes[i]);
+	}
+	OBD_FREE_LARGE(arr.qla_lqes, arr.qla_size * sizeof(*arr.qla_lqes));
+
+	return rc ?: arr.qla_rc;
+}
+
 /*
  * Update a lquota entry. This is done by reading quota settings from the global
  * index. The lquota entry must be write locked.

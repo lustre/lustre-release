@@ -169,25 +169,15 @@ static int qmt_get_min(const struct lu_env *env, struct qmt_device *qmt,
 	RETURN(rc);
 }
 
-struct qmt_entry_iter_data {
-	const struct lu_env *qeid_env;
-	struct qmt_device   *qeid_qmt;
-};
-
-static int qmt_entry_iter_cb(struct cfs_hash *hs, struct cfs_hash_bd *bd,
-			     struct hlist_node *hnode, void *d)
+static int qmt_entry_iter_cb(const struct lu_env *env,
+			     struct lquota_entry *lqe, void *data)
 {
-	struct qmt_entry_iter_data *iter = (struct qmt_entry_iter_data *)d;
-	struct lquota_entry	*lqe;
-
-	lqe = hlist_entry(hnode, struct lquota_entry, lqe_hash);
-	LASSERT(kref_read(&lqe->lqe_ref) > 0);
+	struct qmt_device *qmt = data;
 
 	if (lqe->lqe_id.qid_uid == 0 || !lqe->lqe_is_default)
 		return 0;
 
-	return qmt_set_with_lqe(iter->qeid_env, iter->qeid_qmt, lqe, 0, 0, 0, 0,
-				true, true);
+	return qmt_set_with_lqe(env, qmt, lqe, 0, 0, 0, 0, true, true);
 }
 
 static void qmt_set_id_notify(const struct lu_env *env, struct qmt_device *qmt,
@@ -222,25 +212,16 @@ lqes_fini:
 	qti_lqes_fini(env);
 }
 
-struct qmt_entry_iter_lqa {
-	const struct lu_env *qeil_env;
-	struct qmt_pool_info *qeil_qpi;
-};
-
-static int qmt_entry_iter_lqa_cb(struct cfs_hash *hs, struct cfs_hash_bd *bd,
-			     struct hlist_node *hnode, void *d)
+static int qmt_entry_iter_lqa_cb(const struct lu_env *env,
+				 struct lquota_entry *lqe, void *data)
 {
-	struct qmt_entry_iter_lqa *iter = (struct qmt_entry_iter_lqa *)d;
-	const struct lu_env *env = iter->qeil_env;
-	struct qmt_pool_info *qpi = iter->qeil_qpi;
+	struct qmt_pool_info *qpi = data;
 	struct qmt_pool_info *res;
-	struct lquota_entry *lqe, *lqe_gl;
+	struct lquota_entry *lqe_gl;
 	bool need_notify = false;
 	int i, rc = 0;
 
 	LASSERT(qpi->qpi_lqa);
-	lqe = hlist_entry(hnode, struct lquota_entry, lqe_hash);
-	LASSERT(kref_read(&lqe->lqe_ref) > 0);
 
 	LQUOTA_DEBUG(lqe, "Check that lqe relates to LQA: %s", qpi->qpi_name);
 
@@ -331,17 +312,14 @@ out_pools:
 static void qmt_set_lqa_notify(const struct lu_env *env, struct qmt_device *qmt,
 			       struct lquota_entry *lqe)
 {
-	struct qmt_entry_iter_lqa iter_data;
 	struct qmt_pool_info *qpi;
 
 	qpi = qmt_pool_lookup_glb(env, qmt, lqe_rtype(lqe));
 	if (IS_ERR(qpi))
 		return;
 
-	iter_data.qeil_env = env;
-	iter_data.qeil_qpi = lqe2qpi(lqe);
-	cfs_hash_for_each(qpi->qpi_site[lqe_qtype(lqe)]->lqs_hash,
-			       qmt_entry_iter_lqa_cb, &iter_data);
+	qmt_site_for_each(env, qpi->qpi_site[lqe_qtype(lqe)],
+			  qmt_entry_iter_lqa_cb, lqe2qpi(lqe));
 
 	qpi_putref(env, qpi);
 }
@@ -496,13 +474,9 @@ out_nolock:
 		if (lqe->lqe_is_global)
 			qmt_glb_lock_notify(env, lqe, ver);
 		if (lqe->lqe_id.qid_uid == 0) {
-			struct qmt_entry_iter_data iter_data;
-
 			LQUOTA_DEBUG(lqe, "notify all lqe with default quota");
-			iter_data.qeid_env = env;
-			iter_data.qeid_qmt = qmt;
-			cfs_hash_for_each(lqe->lqe_site->lqs_hash,
-					       qmt_entry_iter_cb, &iter_data);
+			qmt_site_for_each(env, lqe->lqe_site,
+					  qmt_entry_iter_cb, qmt);
 			/* Always notify slaves with default values. Don't
 			 * care about overhead as will be sent only not changed
 			 * values(see qmt_id_lock_cb for details).*/

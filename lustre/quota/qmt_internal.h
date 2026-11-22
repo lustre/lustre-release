@@ -532,6 +532,10 @@ qmt_lqe_lookup(const struct lu_env *env, struct lquota_site *site,
 extern const struct lquota_entry_operations qmt_lqe_ops;
 int qmt_lqe_set_default(const struct lu_env *env, struct qmt_pool_info *pool,
 			struct lquota_entry *lqe, bool create_record);
+typedef int (*qmt_lqe_iter_cb_t)(const struct lu_env *env,
+				 struct lquota_entry *lqe, void *data);
+int qmt_site_for_each(const struct lu_env *env, struct lquota_site *site,
+		      qmt_lqe_iter_cb_t cb, void *data);
 struct thandle *qmt_trans_start_with_slv(const struct lu_env *,
 					 struct lquota_entry *,
 					 struct dt_object *,

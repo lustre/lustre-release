@@ -1268,15 +1268,9 @@ out:
 	RETURN(rc);
 }
 
-static int qmt_site_recalc_cb(struct cfs_hash *hs, struct cfs_hash_bd *bd,
-			      struct hlist_node *hnode, void *data)
+static int qmt_site_recalc_cb(const struct lu_env *env,
+			      struct lquota_entry *lqe, void *data)
 {
-	struct lquota_entry	*lqe;
-	struct lu_env *env = data;
-
-	lqe = hlist_entry(hnode, struct lquota_entry, lqe_hash);
-	LASSERT(kref_read(&lqe->lqe_ref) > 0);
-
 	lqe_write_lock(lqe);
 	if (lqe->lqe_granted != lqe->lqe_recalc_granted) {
 		struct qmt_device *qmt = lqe2qpi(lqe)->qpi_qmt;
@@ -1328,6 +1322,18 @@ out_stop:
 out:
 	lqe->lqe_recalc_granted = 0;
 	lqe_write_unlock(lqe);
+
+	return 0;
+}
+
+/* Only the pool recalc thread uses lqe_recalc_granted, so no lqe lock */
+static int qmt_site_recalc_reset_cb(struct cfs_hash *hs, struct cfs_hash_bd *bd,
+				    struct hlist_node *hnode, void *data)
+{
+	struct lquota_entry *lqe;
+
+	lqe = hlist_entry(hnode, struct lquota_entry, lqe_hash);
+	lqe->lqe_recalc_granted = 0;
 
 	return 0;
 }
@@ -1466,8 +1472,10 @@ static int qmt_pool_recalc(void *args)
 		/* Now go trough the site hash and compare lqe_granted
 		 * with lqe_calc_granted. Write new value if disagree */
 
-		cfs_hash_for_each(pool->qpi_site[qtype]->lqs_hash,
-				  qmt_site_recalc_cb, &env);
+		if (qmt_site_for_each(&env, pool->qpi_site[qtype],
+				      qmt_site_recalc_cb, NULL))
+			cfs_hash_for_each(pool->qpi_site[qtype]->lqs_hash,
+					  qmt_site_recalc_reset_cb, NULL);
 	}
 	GOTO(out_stop, rc);
 out_stop:
