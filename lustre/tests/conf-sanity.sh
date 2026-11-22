@@ -5402,6 +5402,54 @@ test_73i() {
 }
 run_test 73i "stale request does not undo an export re-key"
 
+test_73m() {
+	remote_servers || skip "need servers on remote nodes"
+	(( $CLIENT_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need client version >= 2.17.62 to keep Lustre peers"
+
+	cleanup
+	LOAD_MODULES_REMOTE=true load_modules
+	stack_trap "cleanup_73c"
+
+	# The servers have discovery off, and the client has it on. The
+	# client adds the server NIDs with LNetAddPeer(). A ping reply then
+	# tells the client that the servers have discovery off.
+	local server_nodes="$(comma_list $(tgts_nodes) \
+			      $(facet_active_host mgs))"
+
+	do_nodes $server_nodes "$LNETCTL lnet configure" ||
+		error "configure failed on $server_nodes rc=$?"
+	do_nodes $server_nodes "$LNETCTL set discovery 0" ||
+		error "discovery off failed on $server_nodes rc=$?"
+	$LNETCTL lnet configure || error "configure failed rc=$?"
+	$LNETCTL set discovery 1 || error "discovery on failed rc=$?"
+
+	start_mgsmds || error "start mgsmds failed"
+	start_ost || error "start ost failed"
+
+	mount_client $MOUNT || error "mount client failed"
+	wait_clients_import_ready "$HOSTNAME" "ost1,$(get_facets MDS),mgs"
+	dd if=/dev/zero of=$MOUNT/$tfile bs=1M count=4 ||
+		error "write failed"
+
+	# If LNet deletes a peer that Lustre added, traffic makes the peer
+	# again as a non-Multi-Rail peer.
+	local facet
+	local nid
+	local peer
+
+	for facet in mgs ost1; do
+		nid=$(do_facet $facet $LCTL list_nids | head -1)
+		peer=$($LNETCTL peer show --nid $nid)
+		echo "$facet: $peer"
+		grep -q "primary nid: $nid\$" <<< "$peer" ||
+			error "$facet peer primary NID is not $nid"
+		grep -q "Multi-Rail: true" <<< "$peer" ||
+			error "LNet deleted the $facet peer that Lustre added"
+	done
+}
+run_test 73m "discovery off on servers does not delete Lustre peers"
+
 # LU-15246
 test_74() {
 	(( $MDS1_VERSION >= $(version_code 2.15.57.16) )) ||

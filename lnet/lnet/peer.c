@@ -2935,9 +2935,12 @@ void lnet_peer_push_event(struct lnet_event *ev)
 		       libcfs_nidstr(&lp->lp_primary_nid));
 		/*
 		 * Mark the peer for deletion if we already know about it
-		 * and it's going from discovery set to no discovery set
+		 * and it's going from discovery set to no discovery set.
+		 * Keep a peer with a locked primary NID. See
+		 * lnet_discovery_event_reply().
 		 */
 		if (!(lp->lp_state & (LNET_PEER_NO_DISCOVERY |
+				      LNET_PEER_LOCK_PRIMARY |
 				      LNET_PEER_DISCOVERING)) &&
 		     lp->lp_state & LNET_PEER_DISCOVERED) {
 			CDEBUG(D_NET, "Marking %s:0x%x for deletion\n",
@@ -3279,21 +3282,23 @@ lnet_discovery_event_reply(struct lnet_peer *lp, struct lnet_event *ev)
 		       lnet_peer_discovery_disabled ? "disabled" : "enabled");
 
 		/* Detect whether this peer has toggled discovery from on to
-		 * off and whether we can delete and re-create the peer. Peers
-		 * that were manually configured cannot be deleted by discovery.
-		 * We need to delete this peer and re-create it if the peer was
-		 * not configured manually, is currently considered DD capable,
-		 * and either:
-		 * 1. We've already discovered the peer (the peer has toggled
-		 *    the discovery feature from on to off), or
-		 * 2. The peer is considered MR, but it was not user configured
-		 *    (this was a "temporary" peer created via the kernel APIs
-		 *     that we're discovering for the first time)
+		 * off. If so, delete the peer and re-create it the next time
+		 * the peer is discovered.
+		 *
+		 * Keep a Multi-Rail peer that is not yet discovered. Such a
+		 * peer is normally one that LNetAddPeer() made. LNetAddPeer()
+		 * adds the peer again for each configuration record, and each
+		 * delete can move the primary NID.
+		 *
+		 * Also keep a peer that has a locked primary NID or that the
+		 * user configured. Discovery does not add or delete NIDs
+		 * of a peer with discovery off. Thus such a peer keeps the
+		 * NID list from its last discovery.
 		 */
 		if (!(lp->lp_state & (LNET_PEER_CONFIGURED |
+				      LNET_PEER_LOCK_PRIMARY |
 				      LNET_PEER_NO_DISCOVERY)) &&
-		    (lp->lp_state & (LNET_PEER_DISCOVERED |
-				     LNET_PEER_MULTI_RAIL))) {
+		    (lp->lp_state & LNET_PEER_DISCOVERED)) {
 			CDEBUG(D_NET, "Marking %s:0x%x for deletion\n",
 			       libcfs_nidstr(&lp->lp_primary_nid),
 			       lp->lp_state);
