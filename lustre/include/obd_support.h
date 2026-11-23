@@ -816,6 +816,7 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_OSP_INVALID_LOGID		0x2106
 #define OBD_FAIL_OSP_CON_EVENT_DELAY		0x2107
 #define OBD_FAIL_OSP_FAIL_SEQ_ALLOC		0x2109
+#define OBD_FAIL_OSP_LLOG_CREATE_RACE		0x210a
 
 /* barrier */
 #define OBD_FAIL_MGS_BARRIER_READ_NET		0x2200

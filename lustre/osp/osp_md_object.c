@@ -62,6 +62,9 @@ static int osp_create_interpreter(const struct lu_env *env,
 				  void *data, int index, int rc)
 {
 	struct osp_device *osp = lu2osp_dev(obj->opo_obj.do_lu.lo_dev);
+	struct list_head xattrs;
+
+	INIT_LIST_HEAD(&xattrs);
 
 	spin_lock(&obj->opo_lock);
 	if (rc != 0 && rc != -EEXIST) {
@@ -71,11 +74,24 @@ static int osp_create_interpreter(const struct lu_env *env,
 	obj->opo_creating = 0;
 	spin_unlock(&obj->opo_lock);
 
+	if (CFS_FAIL_PRECHECK(OBD_FAIL_OSP_LLOG_CREATE_RACE) && rc == 0) {
+		schedule_timeout_uninterruptible(
+			cfs_time_seconds(cfs_fail_val));
+		atomic_set(&osp_llog_create_race, 1);
+	}
+
 	/*
 	 * invalidate opo cache for the object after the object is created, so
-	 * attr_get will try to get attr from remote object.
+	 * attr_get will try to get attr from remote object. Keep it if the
+	 * create succeeded and writes are still queued on the object (it is
+	 * on an update's invalidate list): the cached la_size is then the
+	 * only record of those appends.
 	 */
-	osp_obj_invalidate_cache(obj);
+	spin_lock(&obj->opo_lock);
+	if (rc != 0 || list_empty(&obj->opo_invalidate_cb_list))
+		__osp_obj_invalidate_cache(obj, &xattrs);
+	spin_unlock(&obj->opo_lock);
+	osp_obj_free_xattrs(&xattrs);
 
 	/*
 	 * currently reads from objects being created
@@ -1219,10 +1235,10 @@ static ssize_t osp_md_write(const struct lu_env *env, struct dt_object *dt,
 	/* XXX: how about the write error happened later? */
 	*pos += buf->lb_len;
 
+	spin_lock(&obj->opo_lock);
 	if (obj->opo_attr.la_valid & LA_SIZE && obj->opo_attr.la_size < *pos)
 		obj->opo_attr.la_size = *pos;
 
-	spin_lock(&obj->opo_lock);
 	if (list_empty(&obj->opo_invalidate_cb_list)) {
 		lu_object_get(&obj->opo_obj.do_lu);
 

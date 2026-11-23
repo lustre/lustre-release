@@ -365,6 +365,7 @@ struct osp_object {
 extern const struct lu_object_operations osp_lu_obj_ops;
 extern const struct dt_object_operations osp_md_obj_ops;
 extern const struct dt_body_operations osp_md_body_ops;
+extern atomic_t osp_llog_create_race;
 
 struct osp_thread_info {
 	struct lu_buf		 osi_lb;
@@ -786,6 +787,9 @@ int osp_xattr_del(const struct lu_env *env, struct dt_object *dt,
 		  const char *name, struct thandle *th);
 int osp_invalidate(const struct lu_env *env, struct dt_object *dt);
 bool osp_check_stale(struct dt_object *dt);
+void __osp_obj_invalidate_cache(struct osp_object *obj,
+				struct list_head *xattrs);
+void osp_obj_free_xattrs(struct list_head *xattrs);
 void osp_obj_invalidate_cache(struct osp_object *obj);
 
 int osp_trans_stop(const struct lu_env *env, struct dt_device *dt,

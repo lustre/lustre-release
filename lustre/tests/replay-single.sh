@@ -5285,6 +5285,54 @@ test_137c() {
 }
 run_test 137c "DNE: create under striped dir, fail MDT1/MDT2"
 
+test_138() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for OBD_FAIL_OSP_LLOG_CREATE_RACE"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+
+	local hold=3
+	local mark="replay-single test_138"
+
+	$LFS mkdir -i 0 $DIR/$tdir || error "mkdir $DIR/$tdir failed"
+	$LFS mkdir -i 1 $DIR/$tdir/src || error "mkdir src failed"
+	$LFS mkdir -i 0 $DIR/$tdir/a || error "mkdir a failed"
+	$LFS mkdir -i 0 $DIR/$tdir/b || error "mkdir b failed"
+	touch $DIR/$tdir/src/f1 $DIR/$tdir/src/f2 || error "touch failed"
+
+	fail mds1
+
+	replay_barrier mds1
+	do_facet mds1 "$LCTL mark $mark"
+	#define OBD_FAIL_OSP_LLOG_CREATE_RACE	0x210a
+	do_facet mds1 "$LCTL set_param fail_val=$hold fail_loc=0x210a"
+
+	ln $DIR/$tdir/src/f1 $DIR/$tdir/a/l1 &
+	local pid=$!
+	sleep $((hold + 1))
+	ln $DIR/$tdir/src/f2 $DIR/$tdir/b/l2 || error "ln l2 failed"
+	wait $pid || error "ln l1 failed"
+	do_facet mds1 "$LCTL set_param fail_loc=0"
+
+	fail mds1
+
+	do_facet mds1 "dmesg | sed -n '/$mark/,\$p'" |
+		grep -E "missed desired record|get update log failed" &&
+		error "update log replay failed on mds1"
+
+	local i
+	for i in 1 2; do
+		local dir=$([ $i -eq 1 ] && echo a || echo b)
+		[ "$($LFS path2fid $DIR/$tdir/$dir/l$i)" == \
+		  "$($LFS path2fid $DIR/$tdir/src/f$i)" ] ||
+			error "$dir/l$i does not point at src/f$i"
+		local nlink=$(stat -c %h $DIR/$tdir/src/f$i)
+
+		(( nlink == 2 )) || error "src/f$i nlink $nlink != 2"
+	done
+}
+run_test 138 "replay of new remote update llog with racing appends"
+
 test_160() {
 	(( $MDS1_VERSION >= $(version_code 2.17.57) )) ||
 		skip "need MDS >= 2.17.57 for merged recovery statistics"

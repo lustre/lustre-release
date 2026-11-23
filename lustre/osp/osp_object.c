@@ -1313,27 +1313,42 @@ int osp_xattr_del(const struct lu_env *env, struct dt_object *dt,
 	return 0;
 }
 
-void osp_obj_invalidate_cache(struct osp_object *obj)
+void __osp_obj_invalidate_cache(struct osp_object *obj,
+				struct list_head *xattrs)
 {
 	struct osp_xattr_entry *oxe;
 	struct osp_xattr_entry *tmp;
+
+	list_for_each_entry_safe(oxe, tmp, &obj->opo_xattr_list, oxe_list) {
+		oxe->oxe_ready = 0;
+		list_move(&oxe->oxe_list, xattrs);
+	}
+	obj->opo_attr.la_valid = 0;
+}
+
+void osp_obj_free_xattrs(struct list_head *xattrs)
+{
+	struct osp_xattr_entry *oxe;
+	struct osp_xattr_entry *tmp;
+
+	list_for_each_entry_safe(oxe, tmp, xattrs, oxe_list) {
+		list_del_init(&oxe->oxe_list);
+		osp_oac_xattr_put(oxe);
+	}
+}
+
+void osp_obj_invalidate_cache(struct osp_object *obj)
+{
 	struct list_head tmplist;
 
 	INIT_LIST_HEAD(&tmplist);
 
 	spin_lock(&obj->opo_lock);
-	list_for_each_entry_safe(oxe, tmp, &obj->opo_xattr_list, oxe_list) {
-		oxe->oxe_ready = 0;
-		list_move(&oxe->oxe_list, &tmplist);
-	}
-	obj->opo_attr.la_valid = 0;
+	__osp_obj_invalidate_cache(obj, &tmplist);
 	spin_unlock(&obj->opo_lock);
 
 	/* free outside of the spinlock as VMALLOC_FREE() can sleep */
-	list_for_each_entry_safe(oxe, tmp, &tmplist, oxe_list) {
-		list_del_init(&oxe->oxe_list);
-		osp_oac_xattr_put(oxe);
-	}
+	osp_obj_free_xattrs(&tmplist);
 }
 
 /**

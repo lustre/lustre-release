@@ -48,6 +48,8 @@
 #include <lustre_net.h>
 #include "osp_internal.h"
 
+atomic_t osp_llog_create_race = ATOMIC_INIT(0);
+
 /*
  * The argument for the interpreter callback of osp request.
  */
@@ -1508,6 +1510,12 @@ int osp_send_update_thread(void *arg)
 			rc = -EIO;
 			osp_trans_callback(env, our->our_th, rc);
 		} else {
+			if (CFS_FAIL_PRECHECK(OBD_FAIL_OSP_LLOG_CREATE_RACE) &&
+			    atomic_cmpxchg(&osp_llog_create_race, 1, 0) == 1) {
+				schedule_timeout_uninterruptible(
+					cfs_time_seconds(cfs_fail_val));
+				cfs_fail_loc = 0;
+			}
 			rc = osp_send_update_req(env, osp, our);
 		}
 
