@@ -4836,10 +4836,77 @@ void ll_compute_rootsquash_state(struct ll_sb_info *sbi)
 	spin_unlock(&squash->rsi_lock);
 }
 
+/**
+ * ll_linkea_read() - Read the linkEA of an inode
+ * @inode: inode to read the linkEA of
+ * @ldata: linkea data to set up for walking the entries
+ * @buf: buffer for the linkEA, freed by the caller with lu_buf_free()
+ *
+ * Return:
+ * * %0 on success
+ * * %-ENODATA if the inode has no linkEA entries
+ * * %-EUCLEAN if the linkEA is larger than the xattr holding it
+ * * other negative errno on failure
+ */
+int ll_linkea_read(struct inode *inode, struct linkea_data *ldata,
+		   struct lu_buf *buf)
+{
+	int len;
+	int rc;
+
+	rc = linkea_data_new(ldata, buf);
+	if (rc < 0)
+		return rc;
+
+	len = ll_xattr_list(inode, XATTR_NAME_LINK, XATTR_TRUSTED_T,
+			    buf->lb_buf, buf->lb_len, OBD_MD_FLXATTR);
+	if (len < 0)
+		return len;
+	if (len < sizeof(*ldata->ld_leh))
+		return -ENODATA;
+
+	rc = linkea_init_with_rec(ldata);
+	if (rc < 0)
+		return rc;
+
+	/* the linkEA comes from the MDT, so do not walk past the xattr */
+	if (ldata->ld_leh->leh_len > len)
+		return -EUCLEAN;
+
+	return 0;
+}
+
+/**
+ * ll_linkea_entry_unpack() - Unpack the current linkEA entry
+ * @ldata: linkea data set up by ll_linkea_read()
+ * @ln: name of the entry, pointing into the linkEA buffer
+ * @parent_fid: parent FID of the entry
+ *
+ * Return:
+ * * %0 on success
+ * * %-EUCLEAN if the entry does not fit in the linkEA
+ */
+int ll_linkea_entry_unpack(struct linkea_data *ldata, struct lu_name *ln,
+			   struct lu_fid *parent_fid)
+{
+	char *end = (char *)ldata->ld_leh + ldata->ld_leh->leh_len;
+	char *lee = (char *)ldata->ld_lee;
+
+	if (lee + sizeof(*ldata->ld_lee) > end)
+		return -EUCLEAN;
+
+	linkea_entry_unpack(ldata->ld_lee, &ldata->ld_reclen, ln, parent_fid);
+	if (ldata->ld_reclen <= sizeof(*ldata->ld_lee) ||
+	    lee + ldata->ld_reclen > end)
+		return -EUCLEAN;
+
+	return 0;
+}
+
 /*
  * ll_linkea_decode() - Parse linkea content to extract information about a
  * given hardlink
- * @ldata: Initialized linkea data
+ * @ldata: linkea data set up by ll_linkea_read()
  * @linkno: Link identifier
  * @parent_fid: The entry's parent FID
  * @ln: Entry name destination buffer
@@ -4856,25 +4923,22 @@ static int ll_linkea_decode(struct linkea_data *ldata, unsigned int linkno,
 
 	ENTRY;
 
-	rc = linkea_init_with_rec(ldata);
-	if (rc < 0)
-		RETURN(rc);
-
 	if (linkno >= ldata->ld_leh->leh_reccount)
 		/* beyond last link */
 		RETURN(-ENODATA);
 
 	linkea_first_entry(ldata);
 	for (idx = 0; ldata->ld_lee != NULL; idx++) {
-		linkea_entry_unpack(ldata->ld_lee, &ldata->ld_reclen, ln,
-				    parent_fid);
+		rc = ll_linkea_entry_unpack(ldata, ln, parent_fid);
+		if (rc < 0)
+			RETURN(rc);
 		if (idx == linkno)
 			break;
 
 		linkea_next_entry(ldata);
 	}
 
-	if (idx < linkno)
+	if (ldata->ld_lee == NULL)
 		RETURN(-ENODATA);
 
 	RETURN(0);
@@ -4923,12 +4987,7 @@ int ll_getparent(struct file *file, struct getparent __user *arg)
 	if (ldata == NULL)
 		RETURN(-ENOMEM);
 
-	rc = linkea_data_new(ldata, &buf);
-	if (rc < 0)
-		GOTO(ldata_free, rc);
-
-	rc = ll_xattr_list(inode, XATTR_NAME_LINK, XATTR_TRUSTED_T, buf.lb_buf,
-			   buf.lb_len, OBD_MD_FLXATTR);
+	rc = ll_linkea_read(inode, ldata, &buf);
 	if (rc < 0)
 		GOTO(lb_free, rc);
 
@@ -4950,7 +5009,6 @@ int ll_getparent(struct file *file, struct getparent __user *arg)
 
 lb_free:
 	lu_buf_free(&buf);
-ldata_free:
 	OBD_FREE(ldata, sizeof(*ldata));
 
 	RETURN(rc);

@@ -7348,6 +7348,30 @@ test_102a() {
 }
 run_test 102a "Test open by handle of unlinked file"
 
+# Open directory $1 by handle on $MOUNT2, which has no dentry for it, so
+# the VFS reconnects it to the namespace by finding its name in each
+# parent with ll_get_name().  Check that no parent was read ($2 = false),
+# or that one was read ($2 = true).
+# usage: test_102_open_dir <dir> <readdir>
+test_102_open_dir() {
+	local dir=$1
+	local readdir=$2
+
+	cancel_lru_locks mdc
+	$LCTL set_param -n mdc.*.stats=clear
+	check_fhandle_syscalls $dir $MOUNT2 ||
+		error "check_fhandle_syscalls $dir failed"
+
+	local pages=$(calc_stats mdc.*.stats mds_readpage)
+
+	echo "${dir#$DIR/}: $pages mds_readpage RPCs"
+	if $readdir; then
+		(( pages > 0 )) || error "${dir#$DIR/}: no readdir"
+	else
+		(( pages == 0 )) || error "${dir#$DIR/}: $pages readdir RPCs"
+	fi
+}
+
 test_102b() {
 	local encdir=$DIR/$tdir/encdir
 	local subdir=$encdir/sub
@@ -7376,23 +7400,74 @@ test_102b() {
 	mount_client $MOUNT2 ${MOUNT_OPTS},test_dummy_encryption ||
 		error "mount $MOUNT2 with test_dummy_encryption failed"
 
-	# registered last, so LIFO removes the encrypted tree while the key
-	# is still loaded
 	stack_trap "rm -rf $DIR/$tdir"
 
-	mkdir -p $subdir || error "mkdir $subdir failed"
+	# a long name has a digested no-key name
+	local long=$tfile.$(printf "%060d" 0)
 
-	cancel_lru_locks mdc
+	mkdir -p $subdir $encdir/$long || error "mkdir $subdir failed"
 
-	# ll_get_name() is only reached for a disconnected directory handle,
-	# and needs the parent's crypt info loaded on the mount doing the
-	# reconnect, so walk it there first
-	ls $DIR2/$tdir/encdir > /dev/null || error "cannot list encdir on $DIR2"
+	# the linkEA has the encrypted name, decoded as readdir does
+	test_102_open_dir $subdir false
+	test_102_open_dir $encdir/$long false
 
-	check_fhandle_syscalls $subdir $MOUNT2 ||
-		error "check_fhandle_syscalls on an encrypted dir failed"
+	# without the key, the no-key name is found from the linkEA
+	local key=$(keyctl show | awk '$7 ~ "^fscrypt:" { print $1 }')
+
+	[[ -n "$key" ]] || error "no fscrypt key in session keyring"
+	keyctl revoke $key || error "keyctl revoke $key failed"
+	keyctl reap
+	cancel_lru_locks
+	echo 3 > /proc/sys/vm/drop_caches
+
+	# $tdir is encrypted too, so encdir also has a no-key name
+	local nokeydir=($DIR/$tdir/*)
+	local names=($(ls ${nokeydir[0]}))
+	local name
+
+	[[ ${nokeydir[*]} != $encdir ]] || error "plaintext encdir with no key"
+	(( ${#names[*]} == 2 )) || error "found '${names[*]}' in encdir"
+	[[ ! " ${names[*]} " =~ " sub " ]] || error "plaintext name with no key"
+	for name in "${names[@]}"; do
+		# no-key open of a long name fails with ENODATA (LU-21304)
+		[[ $name == +* ]] && continue
+		test_102_open_dir ${nokeydir[0]}/$name false
+	done
 }
 run_test 102b "open by handle of a dir inside an encrypted dir"
+
+test_102c() {
+	# each parent is new to $MOUNT2, so its name is looked up there
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	mkdir -p $DIR/$tdir/plain/sub || error "mkdir plain/sub failed"
+	test_102_open_dir $DIR/$tdir/plain/sub false
+
+	if (( MDSCOUNT > 1 )); then
+		$LFS mkdir -i 1 $DIR/$tdir/remote ||
+			error "mkdir remote failed"
+		$LFS mkdir -i 0 $DIR/$tdir/remote/sub ||
+			error "mkdir remote/sub failed"
+		test_102_open_dir $DIR/$tdir/remote/sub false
+
+		# the linkEA of a name in a striped dir has the stripe FID
+		$LFS mkdir -c $MDSCOUNT $DIR/$tdir/striped ||
+			error "mkdir striped failed"
+		mkdir $DIR/$tdir/striped/sub || error "mkdir striped/sub failed"
+		test_102_open_dir $DIR/$tdir/striped/sub false
+	fi
+
+	# without a linkEA, the name is found by reading the parent
+	$LFS mkdir -i 0 $DIR/$tdir/nolinkea || error "mkdir nolinkea failed"
+	#define OBD_FAIL_LFSCK_NO_LINKEA	0x161d
+	do_facet mds1 $LCTL set_param fail_loc=0x161d
+	$LFS mkdir -i 0 $DIR/$tdir/nolinkea/sub
+	local rc=$?
+
+	do_facet mds1 $LCTL set_param fail_loc=0
+	(( rc == 0 )) || error "mkdir nolinkea/sub failed"
+	test_102_open_dir $DIR/$tdir/nolinkea/sub true
+}
+run_test 102c "open by handle of a dir finds its name from linkEA"
 
 # Compare file size between first & second mount, ensuring the client correctly
 # glimpses even with unused speculative locks - LU-11670

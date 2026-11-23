@@ -2148,6 +2148,10 @@ void ll_xattr_fini(void);
 int ll_page_sync_io(const struct lu_env *env, struct cl_io *io,
 		    struct cl_page *page, enum cl_req_type crt);
 
+int ll_linkea_read(struct inode *inode, struct linkea_data *ldata,
+		   struct lu_buf *buf);
+int ll_linkea_entry_unpack(struct linkea_data *ldata, struct lu_name *ln,
+			   struct lu_fid *parent_fid);
 int ll_getparent(struct file *file, struct getparent __user *arg);
 
 /* lcommon_cl.c */

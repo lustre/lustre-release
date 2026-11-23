@@ -71,12 +71,13 @@ struct inode *search_inode_for_lustre(struct super_block *sb,
 
 	op_data->op_fid1 = *fid;
 	op_data->op_mode = eadatalen;
-	op_data->op_valid = OBD_MD_FLEASIZE | OBD_MD_FLDIREA | OBD_MD_MEA;
+	op_data->op_valid = OBD_MD_FLEASIZE | OBD_MD_FLDIREA | OBD_MD_MEA |
+			    OBD_MD_ENCCTX;
 
 	/* mds_fid2dentry ignores f_type */
 	rc = md_getattr(sbi->ll_md_exp, op_data, &req);
-	OBD_FREE_PTR(op_data);
 	if (rc) {
+		OBD_FREE_PTR(op_data);
 		/*
 		 * Suppress erroneous/confusing messages when NFS
 		 * is out of sync and requests old data.
@@ -86,6 +87,18 @@ struct inode *search_inode_for_lustre(struct super_block *sb,
 		RETURN(ERR_PTR(rc));
 	}
 	rc = ll_prep_inode(&inode, &req->rq_pill, sb, NULL);
+	/* get the encryption context as a lookup does, so ll_get_name() can
+	 * decode the names in an encrypted directory reached by file handle
+	 */
+	if (!rc && op_data->op_file_encctx_size) {
+		int rc2 = ll_set_encflags(inode, op_data->op_file_encctx,
+					  op_data->op_file_encctx_size, false);
+
+		if (rc2)
+			CDEBUG(D_SEC, "%s: no enc ctx for "DFID": rc = %d\n",
+			       sbi->ll_fsname, PFID(fid), rc2);
+	}
+	OBD_FREE_PTR(op_data);
 	ptlrpc_req_put(req);
 	if (rc)
 		RETURN(ERR_PTR(rc));
@@ -322,6 +335,136 @@ ll_nfs_get_name_filldir(struct dir_context *ctx, const char *name, int namelen,
 #endif
 }
 
+/* a name in a striped directory is linked to the stripe that holds it */
+static bool ll_dir_fid_match(struct inode *dir, const struct lu_fid *fid)
+{
+	struct ll_inode_info *lli = ll_i2info(dir);
+	bool match = false;
+	int i;
+
+	if (lu_fid_eq(fid, &lli->lli_fid))
+		return true;
+
+	down_read(&lli->lli_lsm_sem);
+	if (ll_dir_striped_locked(dir)) {
+		struct lmv_stripe_md *lsm = &lli->lli_lsm_obj->lso_lsm;
+
+		for (i = 0; i < lsm->lsm_md_stripe_count && !match; i++)
+			match = lu_fid_eq(fid, &lsm->lsm_md_oinfo[i].lmo_fid);
+	}
+	up_read(&lli->lli_lsm_sem);
+
+	return match;
+}
+
+/**
+ * ll_get_name_copy() - Copy a name from the MDT as the VFS sees it
+ * @dir: parent directory
+ * @name: buffer of NAME_MAX + 1 bytes for the name
+ * @ln: name as stored on the MDT
+ * @fid: FID of the entry, for the no-key name of a long encrypted name
+ *
+ * An encrypted name is decoded as readdir does: to the plaintext name with
+ * the key, otherwise to the no-key name that a lookup also accepts.
+ *
+ * Return:
+ * * %0 on success
+ * * %-ENAMETOOLONG if the name does not fit in @name
+ * * other negative errno on failure
+ */
+static int ll_get_name_copy(struct inode *dir, char *name,
+			    const struct lu_name *ln, struct lu_fid *fid)
+{
+	struct llcrypt_str dname = LLTR_INIT((char *)ln->ln_name,
+					     ln->ln_namelen);
+	struct llcrypt_str lltr = LLTR_INIT(NULL, 0);
+	int rc = 0;
+
+	if (IS_ENCRYPTED(dir)) {
+		rc = llcrypt_fname_alloc_buffer(dir, NAME_MAX, &lltr);
+		if (rc < 0)
+			return rc;
+
+		rc = ll_fname_disk_to_usr(dir, 0, 0, &dname, &lltr, fid);
+		if (rc < 0)
+			GOTO(out, rc);
+		dname = lltr;
+	}
+
+	if (dname.len > NAME_MAX)
+		GOTO(out, rc = -ENAMETOOLONG);
+
+	memcpy(name, dname.name, dname.len);
+	name[dname.len] = '\0';
+out:
+	llcrypt_fname_free_buffer(&lltr);
+
+	return rc;
+}
+
+/**
+ * ll_get_name_linkea() - Find the name of @child in @dir from its linkEA
+ * @dir: parent directory
+ * @name: buffer of NAME_MAX + 1 bytes for the name
+ * @child: inode to find the name of
+ *
+ * Return:
+ * * %0 on success
+ * * %-ENOENT if @child was unlinked
+ * * %-ENODATA if the linkEA has no name of @child in @dir
+ * * other negative errno on failure
+ */
+static int ll_get_name_linkea(struct inode *dir, char *name,
+			      struct inode *child)
+{
+	struct linkea_data ldata = { NULL };
+	struct lu_buf buf = LU_BUF_NULL;
+	struct lu_fid parent_fid;
+	struct lu_name ln;
+	int rc;
+
+	ENTRY;
+
+	rc = ll_linkea_read(child, &ldata, &buf);
+	if (rc < 0)
+		GOTO(out, rc);
+
+	linkea_first_entry(&ldata);
+	while (ldata.ld_lee) {
+		rc = ll_linkea_entry_unpack(&ldata, &ln, &parent_fid);
+		if (rc < 0)
+			GOTO(out, rc);
+
+		if (ll_dir_fid_match(dir, &parent_fid)) {
+			rc = ll_get_name_copy(dir, name, &ln,
+					      &ll_i2info(child)->lli_fid);
+			GOTO(out, rc);
+		}
+		linkea_next_entry(&ldata);
+	}
+	rc = -ENODATA;
+	EXIT;
+out:
+	lu_buf_free(&buf);
+
+	return rc;
+}
+
+/**
+ * ll_get_name() - Find the name of @child in directory @dentry (NFS)
+ * @dentry: parent directory
+ * @name: buffer of NAME_MAX + 1 bytes for the name
+ * @child: dentry to find the name of
+ *
+ * The name of a directory is taken from its linkEA.  Reading a large directory
+ * to find the entry takes a long time, and holds up all other threads
+ * reconnecting NFS file handles in that directory (LU-20514), so it is
+ * only done if the linkEA has no name in @dentry.
+ *
+ * Return:
+ * * %0 on success
+ * * negative errno on failure
+ */
 static int ll_get_name(struct dentry *dentry, char *name, struct dentry *child)
 {
 	struct inode *dir = dentry->d_inode;
@@ -345,14 +488,36 @@ static int ll_get_name(struct dentry *dentry, char *name, struct dentry *child)
 	if (!dir->i_fop)
 		GOTO(out, rc = -EINVAL);
 
+	/* load the key, if there is one, to return the plaintext name */
+	if (IS_ENCRYPTED(dir)) {
+		rc = llcrypt_prepare_readdir(dir);
+		if (rc && rc != -ENOKEY)
+			GOTO(out, rc);
+	}
+
+	/* the cached linkEA of a file may still have a name unlinked by
+	 * another client, which does not happen for a directory
+	 */
+	if (S_ISDIR(child->d_inode->i_mode)) {
+		rc = ll_get_name_linkea(dir, name, child->d_inode);
+		/* an unlinked child is not in any directory (no xattr cache) */
+		if (rc == 0 || rc == -ENOENT)
+			GOTO(out, rc);
+
+		CDEBUG(D_INODE, "%s: "DFID" not in "DFID" linkEA: rc = %d\n",
+		       lgd.lgd_sbi->ll_fsname, PFID(ll_inode2fid(dir)),
+		       PFID(&lgd.lgd_fid), rc);
+	}
+
 	op_data = ll_prep_md_op_data(NULL, dir, dir, NULL, 0, 0,
 				     LUSTRE_OPC_ANY, dir);
 	if (IS_ERR(op_data))
 		GOTO(out, rc = PTR_ERR(op_data));
 
-	inode_lock(dir);
+	/* readdir only needs the shared lock, and lookups can run with it */
+	inode_lock_shared(dir);
 	rc = ll_dir_read(dir, &pos, op_data, &lgd.ctx, NULL, &lgd.lgd_lde);
-	inode_unlock(dir);
+	inode_unlock_shared(dir);
 	ll_finish_md_op_data(op_data);
 	if (!rc && !lgd.lgd_found)
 		rc = -ENOENT;
