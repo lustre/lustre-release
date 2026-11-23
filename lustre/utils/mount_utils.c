@@ -20,7 +20,6 @@
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
-#include <config.h>
 #include <linux/lnet/nidstr.h>
 #include <linux/lustre/lustre_ver.h>
 #include <sys/mount.h>

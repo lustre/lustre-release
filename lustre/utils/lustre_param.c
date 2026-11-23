@@ -49,7 +49,6 @@
 #include <sys/time.h>
 #include <errno.h>
 #include <string.h>
-#include <lstddef.h>
 
 #include "obdctl.h"
 #include <stdio.h>

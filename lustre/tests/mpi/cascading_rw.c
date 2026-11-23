@@ -11,7 +11,6 @@
  * Author: You Feng <youfeng@clusterfs.com>
  */
 
-#include <config.h>
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
