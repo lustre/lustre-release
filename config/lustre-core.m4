@@ -4768,7 +4768,7 @@ AC_CHECK_HEADERS([netdb.h endian.h])
 
 # lustre/utils/llverfs.c lustre/utils/libmount_utils_ldiskfs.c
 AS_IF([test "x$enable_utils" = xyes -a "x$enable_ldiskfs" = xyes], [
-	PKG_CHECK_MODULES([EXT2FS], [ext2fs >= 1.47.3-wc2])
+	LB_CHECK_PKG([EXT2FS], [ext2fs >= 1.47.3-wc2])
 ])
 
 # lustre/tests/statx_test.c
@@ -4861,14 +4861,13 @@ AS_IF([test "x$enable_pgstat_track" = xyes], [
 	AC_SUBST(ENABLE_PGSTAT_TRACK, no)
 ])
 
-PKG_PROG_PKG_CONFIG
 AC_MSG_CHECKING([systemd unit file directory])
 AC_ARG_WITH([systemdsystemunitdir],
 	[AS_HELP_STRING([--with-systemdsystemunitdir=DIR],
 		[Directory for systemd service files])],
 	[], [with_systemdsystemunitdir=auto])
 AS_IF([test "x$with_systemdsystemunitdir" = "xyes" -o "x$with_systemdsystemunitdir" = "xauto"],
-	[def_systemdsystemunitdir=$($PKG_CONFIG --variable=systemdsystemunitdir systemd)
+	[def_systemdsystemunitdir=$($PKGCONF --variable=systemdsystemunitdir systemd)
 	AS_IF([test "x$def_systemdsystemunitdir" = "x"],
 		[AS_IF([test "x$with_systemdsystemunitdir" = "xyes"],
 		[AC_MSG_ERROR([systemd support requested but pkg-config unable to query systemd package])])
@@ -4885,7 +4884,7 @@ AC_ARG_WITH([bash-completion-dir],
 	[],
 	[with_bash_completion_dir=yes])
 AS_IF([test "x$with_bash_completion_dir" = "xyes"], [
-	BASH_COMPLETION_DIR="`pkg-config --variable=completionsdir bash-completion`"
+	BASH_COMPLETION_DIR="`$PKGCONF --variable=completionsdir bash-completion`"
 	AS_IF([test "x$BASH_COMPLETION_DIR" = "x"], [
 		[BASH_COMPLETION_DIR="/usr/share/bash-completion/completions"]
 	])

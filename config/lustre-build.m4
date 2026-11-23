@@ -9,6 +9,28 @@
 #
 
 #
+# LB_CHECK_PKG(VARIABLE-PREFIX, MODULES, [ACTION-IF-FOUND], [ACTION-IF-NOT-FOUND])
+#
+# Autoconf equivalent of PKG_CHECK_MODULES, using $PKGCONF.
+# Sets VARIABLE-PREFIX_CFLAGS and VARIABLE-PREFIX_LIBS from pkg-config output,
+# and calls AC_SUBST on both.
+#
+AC_DEFUN([LB_CHECK_PKG], [
+AC_MSG_CHECKING([for $2])
+AS_IF([$PKGCONF --exists "$2"], [
+	$1_CFLAGS=$($PKGCONF --cflags "$2")
+	$1_LIBS=$($PKGCONF --libs "$2")
+	AC_SUBST([$1_CFLAGS])
+	AC_SUBST([$1_LIBS])
+	AC_MSG_RESULT([yes])
+	m4_default([$3], [:])
+], [
+	AC_MSG_RESULT([no])
+	m4_default([$4], [AC_MSG_ERROR([Package requirements ($2) were not met])])
+])
+]) # LB_CHECK_PKG
+
+#
 # LB_CANONICAL_SYSTEM
 #
 # fixup $target_os for use in other places

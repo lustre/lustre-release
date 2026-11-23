@@ -1176,7 +1176,7 @@ AS_IF([test "x$PKGCONF" = "x"],
 	[AC_MSG_ERROR([pkg-config package is required to configure Lustre])])
 
 AS_IF([test "x$enable_dist" = xno], [
-	PKG_CHECK_MODULES(LIBNL3, [libnl-genl-3.0 >= 3.1])
+	LB_CHECK_PKG([LIBNL3], [libnl-genl-3.0 >= 3.1])
 ])
 
 AC_CHECK_LIB([nl-3], [nla_get_s32], [
