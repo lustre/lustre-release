@@ -403,6 +403,50 @@ out:
 }
 
 /**
+ * ll_get_name_check() - Check that @name in @dir is still the entry of @fid
+ * @dir: parent directory
+ * @name: name to look up, as the VFS sees it
+ * @fid: FID that the name should have
+ *
+ * The cached linkEA of a file may still have a name that another client has
+ * unlinked, since the MDT does not revoke the XATTR lock of a file when it
+ * unlinks a name of the file.
+ *
+ * Return:
+ * * %0 if @name in @dir is the entry of @fid
+ * * %-ENOENT if it is not
+ * * other negative errno on failure
+ */
+static int ll_get_name_check(struct inode *dir, const char *name,
+			     const struct lu_fid *fid)
+{
+	struct ptlrpc_request *req = NULL;
+	struct md_op_data *op_data;
+	struct mdt_body *body;
+	int rc;
+
+	op_data = ll_prep_md_op_data(NULL, dir, NULL, name, strlen(name), 0,
+				     LUSTRE_OPC_ANY, NULL);
+	if (IS_ERR(op_data))
+		return PTR_ERR(op_data);
+
+	/* only the FID: no MDT locks, except for a long no-key name */
+	op_data->op_valid = OBD_MD_FLID;
+	rc = md_getattr_name(ll_i2mdexp(dir), op_data, &req);
+	ll_finish_md_op_data(op_data);
+	if (rc)
+		return rc;
+
+	body = req_capsule_server_get(&req->rq_pill, &RMF_MDT_BODY);
+	if (!body || !(body->mbo_valid & OBD_MD_FLID) ||
+	    !lu_fid_eq(&body->mbo_fid1, fid))
+		rc = -ENOENT;
+	ptlrpc_req_put(req);
+
+	return rc;
+}
+
+/**
  * ll_get_name_linkea() - Find the name of @child in @dir from its linkEA
  * @dir: parent directory
  * @name: buffer of NAME_MAX + 1 bytes for the name
@@ -411,7 +455,7 @@ out:
  * Return:
  * * %0 on success
  * * %-ENOENT if @child was unlinked
- * * %-ENODATA if the linkEA has no name of @child in @dir
+ * * %-ENODATA if the linkEA has no current name of @child in @dir
  * * other negative errno on failure
  */
 static int ll_get_name_linkea(struct inode *dir, char *name,
@@ -438,7 +482,15 @@ static int ll_get_name_linkea(struct inode *dir, char *name,
 		if (ll_dir_fid_match(dir, &parent_fid)) {
 			rc = ll_get_name_copy(dir, name, &ln,
 					      &ll_i2info(child)->lli_fid);
-			GOTO(out, rc);
+			if (!rc && !S_ISDIR(child->i_mode)) {
+				rc = ll_get_name_check(dir, name,
+						&ll_i2info(child)->lli_fid);
+				if (CFS_FAIL_CHECK(OBD_FAIL_LLITE_NFS_STALE))
+					rc = -ENOENT;
+			}
+			/* another hard link in @dir may still exist */
+			if (rc != -ENOENT)
+				GOTO(out, rc);
 		}
 		linkea_next_entry(&ldata);
 	}
@@ -456,10 +508,12 @@ out:
  * @name: buffer of NAME_MAX + 1 bytes for the name
  * @child: dentry to find the name of
  *
- * The name of a directory is taken from its linkEA.  Reading a large directory
- * to find the entry takes a long time, and holds up all other threads
- * reconnecting NFS file handles in that directory (LU-20514), so it is
- * only done if the linkEA has no name in @dentry.
+ * The name is taken from the linkEA of @child, and for a file checked by a
+ * lookup.  Reading a large directory to find the entry takes a long time,
+ * and holds up all other threads reconnecting NFS file handles in that
+ * directory, so it is only done if no current name of @child in @dentry is
+ * found from its linkEA, e.g. all names are stale, or if the linkEA or a
+ * lookup gives an error.
  *
  * Return:
  * * %0 on success
@@ -495,19 +549,16 @@ static int ll_get_name(struct dentry *dentry, char *name, struct dentry *child)
 			GOTO(out, rc);
 	}
 
-	/* the cached linkEA of a file may still have a name unlinked by
-	 * another client, which does not happen for a directory
+	rc = ll_get_name_linkea(dir, name, child->d_inode);
+	/* an unlinked child is not in any directory (no xattr cache), but a
+	 * stale cached linkEA of a file gives -ENODATA and reads @dir
 	 */
-	if (S_ISDIR(child->d_inode->i_mode)) {
-		rc = ll_get_name_linkea(dir, name, child->d_inode);
-		/* an unlinked child is not in any directory (no xattr cache) */
-		if (rc == 0 || rc == -ENOENT)
-			GOTO(out, rc);
+	if (rc == 0 || rc == -ENOENT)
+		GOTO(out, rc);
 
-		CDEBUG(D_INODE, "%s: "DFID" not in "DFID" linkEA: rc = %d\n",
-		       lgd.lgd_sbi->ll_fsname, PFID(ll_inode2fid(dir)),
-		       PFID(&lgd.lgd_fid), rc);
-	}
+	CDEBUG(D_INODE, "%s: "DFID" not in "DFID" linkEA: rc = %d\n",
+	       lgd.lgd_sbi->ll_fsname, PFID(ll_inode2fid(dir)),
+	       PFID(&lgd.lgd_fid), rc);
 
 	op_data = ll_prep_md_op_data(NULL, dir, dir, NULL, 0, 0,
 				     LUSTRE_OPC_ANY, dir);

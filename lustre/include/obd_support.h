@@ -667,6 +667,8 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_LLITE_READPAGE_PAUSE		    0x1422
 #define OBD_FAIL_LLITE_PANIC_ON_ESTALE		    0x1423
 #define OBD_FAIL_LLITE_READPAGE_PAUSE2		    0x1424
+/* out of order to avoid conflicts with patches in gap before 0x1420 */
+#define OBD_FAIL_LLITE_NFS_STALE		    0x141e
 #define OBD_FAIL_LOV_MIRROR_INIT		    0x1425
 #define OBD_FAIL_LOV_COMP_MAGIC			    0x1426
 #define OBD_FAIL_LOV_COMP_PATTERN		    0x1427

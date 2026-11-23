@@ -7469,6 +7469,75 @@ test_102c() {
 }
 run_test 102c "open by handle of a dir finds its name from linkEA"
 
+# reconnect the NFS handle of $dir/h, after skipping its first linkEA name
+test_102d_reconnect() {
+	local dir=$1
+	local nfsdir=$2
+	local fd
+
+	touch $DIR/$dir/f || error "touch $dir/f failed"
+	ln $DIR/$dir/f $DIR/$dir/g || error "ln $dir/f g failed"
+	ln $DIR/$dir/f $DIR/$dir/h || error "ln $dir/f h failed"
+
+	# a write to an open file sends only its file handle
+	exec {fd}>>$nfsdir/$dir/h || error "NFS open $dir/h failed"
+	stack_trap "exec $fd>&- || true"
+
+	# the NFS server drops its dentries, so it has to reconnect the handle
+	cancel_lru_locks mdc
+	echo 2 > /proc/sys/vm/drop_caches
+	$LCTL set_param -n mdc.*.stats=clear
+	# the first linkEA name is taken as unlinked, as it could be in a
+	# stale linkEA cached on the NFS server
+	#define OBD_FAIL_LLITE_NFS_STALE	0x141e
+	$LCTL set_param fail_loc=0x8000141e
+	echo data >&$fd || error "NFS write $dir/h failed"
+	exec {fd}>&- || error "NFS close $dir/h failed"
+
+	local fail_loc=$($LCTL get_param -n fail_loc)
+	local pages=$(calc_stats mdc.*.stats mds_readpage)
+
+	$LCTL set_param fail_loc=0
+	echo "$dir/h: $pages mds_readpage RPCs, fail_loc=$fail_loc"
+	(( fail_loc & 0x40000000 )) || error "no linkEA name of $dir/h skipped"
+	(( pages == 0 )) || error "$pages readdir RPCs to find name of $dir/h"
+	(( $(stat -c %s $DIR/$dir/h) == 5 )) || error "write to $dir/h lost"
+}
+
+test_102d() {
+	local nfsdir=$TMP/$tdir.nfs
+	local started=false
+
+	command -v exportfs > /dev/null || skip "no exportfs (nfs-utils)"
+	if ! systemctl -q is-active nfs-server; then
+		systemctl start nfs-server || skip "cannot start nfs-server"
+		started=true
+	fi
+	$started && stack_trap "systemctl stop nfs-server"
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	mkdir $DIR/$tdir/dir || error "mkdir $tdir/dir failed"
+	if (( MDSCOUNT > 1 )); then
+		$LFS mkdir -c $MDSCOUNT $DIR/$tdir/striped ||
+			error "mkdir $tdir/striped failed"
+	fi
+
+	# knfsd reconnects a file handle to its parent only with subtree_check
+	exportfs -o rw,sync,no_root_squash,subtree_check,fsid=$RANDOM \
+		127.0.0.1:$MOUNT || error "exportfs $MOUNT failed"
+	stack_trap "exportfs -u 127.0.0.1:$MOUNT"
+	mkdir -p $nfsdir || error "mkdir $nfsdir failed"
+	stack_trap "rmdir $nfsdir"
+	mount -t nfs -o vers=3,actimeo=600,lookupcache=all 127.0.0.1:$MOUNT \
+		$nfsdir || error "NFS mount of $MOUNT failed"
+	stack_trap "umount -f $nfsdir || umount -l $nfsdir"
+
+	test_102d_reconnect $tdir/dir $nfsdir
+	# the name in a striped directory is checked on the MDT of its stripe
+	(( MDSCOUNT < 2 )) || test_102d_reconnect $tdir/striped $nfsdir
+}
+run_test 102d "NFS reconnect of a hard linked file finds its name"
+
 # Compare file size between first & second mount, ensuring the client correctly
 # glimpses even with unused speculative locks - LU-11670
 test_103() {
