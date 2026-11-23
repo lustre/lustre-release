@@ -3597,6 +3597,23 @@ static inline unsigned int ec_raidset_count(const struct ec_split_comp *split)
 }
 
 /**
+ * ec_parity_stripe_count() - Stripe count of the parity of a data component
+ * @stripe_count: data stripe count
+ * @k: data stripes per raid set, not zero
+ * @p: parity stripes per raid set
+ *
+ * Return: @p parity stripes for each raid set of the data.
+ */
+static inline unsigned int ec_parity_stripe_count(int stripe_count, int k,
+						  int p)
+{
+	struct ec_split_comp sc;
+
+	ec_split_stripes(stripe_count, k, &sc);
+	return ec_raidset_count(&sc) * p;
+}
+
+/**
  * ec_raidset_first() - First data object of a raid set
  * @split: split from ec_split_stripes()
  * @set: raid set in the row

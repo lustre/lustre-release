@@ -4979,11 +4979,10 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 			 * resync that follows the merge allocates it against
 			 * the full layout.
 			 */
-			ec_split_stripes(data_stripe_count,
-					 lod_comp->llc_dstripe_count, &sc);
 			lod_comp->llc_stripe_count =
-				ec_raidset_count(&sc) *
-				lod_comp->llc_cstripe_count;
+				ec_parity_stripe_count(data_stripe_count,
+						lod_comp->llc_dstripe_count,
+						lod_comp->llc_cstripe_count);
 			GOTO(out, rc = 0);
 		} else {
 			/*

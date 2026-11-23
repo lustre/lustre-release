@@ -2285,6 +2285,263 @@ static void lfsck_layout_update_lcm(struct lov_comp_md_v1 *lcm,
 	}
 }
 
+/* the component of mirror @mirror_id with the extent of @lcme */
+static struct lov_comp_md_entry_v1 *
+lfsck_layout_mirror_find_extent(struct lov_comp_md_v1 *lcm, __u16 mirror_id,
+				struct lov_comp_md_entry_v1 *lcme)
+{
+	__u16 count = le16_to_cpu(lcm->lcm_entry_count);
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct lov_comp_md_entry_v1 *tmp = &lcm->lcm_entries[i];
+
+		if (mirror_id_of(le32_to_cpu(tmp->lcme_id)) == mirror_id &&
+		    tmp->lcme_extent.e_start == lcme->lcme_extent.e_start &&
+		    tmp->lcme_extent.e_end == lcme->lcme_extent.e_end)
+			return tmp;
+	}
+
+	return NULL;
+}
+
+/* both components are instantiated, which sets their stripe counts */
+static bool lfsck_layout_comps_inited(struct lov_comp_md_entry_v1 *a,
+				      struct lov_comp_md_entry_v1 *b)
+{
+	return le32_to_cpu(a->lcme_flags) & le32_to_cpu(b->lcme_flags) &
+	       LCME_FL_INIT;
+}
+
+/* @parity has the layout LOD gives the parity of @data with k + p raid sets */
+static bool lfsck_layout_parity_fits(struct lov_comp_md_v1 *lcm,
+				     struct lov_comp_md_entry_v1 *parity,
+				     struct lov_comp_md_entry_v1 *data,
+				     __u8 k, __u8 p)
+{
+	struct lov_mds_md_v1 *lmm = (void *)lcm +
+				    le32_to_cpu(parity->lcme_offset);
+	struct lov_mds_md_v1 *dlmm = (void *)lcm +
+				     le32_to_cpu(data->lcme_offset);
+	__u16 count = le16_to_cpu(dlmm->lmm_stripe_count);
+
+	if (le32_to_cpu(lmm->lmm_pattern) &
+	    (LOV_PATTERN_MDT | LOV_PATTERN_F_RELEASED) ||
+	    lmm->lmm_stripe_size != dlmm->lmm_stripe_size)
+		return false;
+
+	return !lfsck_layout_comps_inited(parity, data) ||
+	       le16_to_cpu(lmm->lmm_stripe_count) ==
+	       ec_parity_stripe_count(count, k, p);
+}
+
+/* the EC data component, with the extent of @lcme, that links to its mirror,
+ * or NULL if none or more than one does
+ */
+static struct lov_comp_md_entry_v1 *
+lfsck_layout_ec_data(struct lov_comp_md_v1 *lcm,
+		     struct lov_comp_md_entry_v1 *lcme)
+{
+	__u16 count = le16_to_cpu(lcm->lcm_entry_count);
+	struct lov_comp_md_entry_v1 *data = NULL;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct lov_comp_md_entry_v1 *tmp = &lcm->lcm_entries[i];
+
+		if (!(le32_to_cpu(tmp->lcme_flags) & LCME_FL_PARITY) &&
+		    tmp->lcme_extent.e_start == lcme->lcme_extent.e_start &&
+		    tmp->lcme_extent.e_end == lcme->lcme_extent.e_end &&
+		    lfsck_layout_comp_linked(tmp, lcme)) {
+			if (data)
+				return NULL;
+			data = tmp;
+		}
+	}
+
+	return data;
+}
+
+/*
+ * Whether mirror @mirror_id, which EC data links to but none of whose objects
+ * shows parity, holds the parity of data mirror @data_id.  Each component must
+ * have the layout LOD gives the parity of the data component with its extent,
+ * with the stripe count once both are instantiated.
+ * A component written with EC fields of its own was written as data, so it is
+ * not parity.  The data mirror must link only to this mirror, and be in sync
+ * for the parity to be resynced from it.  Every data component that links to
+ * the mirror must have its component found already, since a component found
+ * later becomes parity with the others.  With every raid set 1+1, parity would
+ * be a plain copy of the data and adds nothing, so it is left plain.
+ */
+static bool lfsck_layout_parity_likely(struct lov_comp_md_v1 *lcm,
+				       __u16 mirror_id, __u16 *data_id)
+{
+	__u16 count = le16_to_cpu(lcm->lcm_entry_count);
+	bool one_one = true;
+	int i;
+
+	*data_id = 0;
+	for (i = 0; i < count; i++) {
+		struct lov_comp_md_entry_v1 *lcme = &lcm->lcm_entries[i];
+		struct lov_comp_md_entry_v1 *data;
+		struct lov_mds_md_v1 *lmm;
+		struct lov_mds_md_v1 *dlmm;
+
+		if (mirror_id_of(le32_to_cpu(lcme->lcme_id)) != mirror_id)
+			continue;
+
+		data = lfsck_layout_ec_data(lcm, lcme);
+		if (!data || lfsck_layout_link_id(lcme) ||
+		    lcme->lcme_dstripe_count || lcme->lcme_cstripe_count ||
+		    (*data_id &&
+		     *data_id != mirror_id_of(le32_to_cpu(data->lcme_id))))
+			return false;
+
+		*data_id = mirror_id_of(le32_to_cpu(data->lcme_id));
+		if (!lfsck_layout_parity_fits(lcm, lcme, data,
+					      data->lcme_dstripe_count,
+					      data->lcme_cstripe_count))
+			return false;
+
+		if (!lfsck_layout_comps_inited(lcme, data))
+			continue;
+
+		/* one parity stripe for each data stripe */
+		lmm = (void *)lcm + le32_to_cpu(lcme->lcme_offset);
+		dlmm = (void *)lcm + le32_to_cpu(data->lcme_offset);
+		if (lmm->lmm_stripe_count != dlmm->lmm_stripe_count ||
+		    data->lcme_cstripe_count != 1)
+			one_one = false;
+	}
+
+	if (!*data_id || one_one ||
+	    lfsck_layout_mirror_find(lcm, *data_id, LCME_FL_STALE))
+		return false;
+
+	for (i = 0; i < count; i++) {
+		struct lov_comp_md_entry_v1 *lcme = &lcm->lcm_entries[i];
+		__u16 link_id = lfsck_layout_link_id(lcme);
+
+		if (mirror_id_of(le32_to_cpu(lcme->lcme_id)) != *data_id ||
+		    !link_id)
+			continue;
+
+		if (link_id != mirror_id ||
+		    !lfsck_layout_mirror_find_extent(lcm, mirror_id, lcme))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * A parity component found after its mirror became parity takes parity from
+ * the others in lfsck_layout_parity_mirrors(), whatever its layout.  If that
+ * does not fit the data it protects, the mirror is not usable as parity, so
+ * make it a plain mirror, stale as lfsck_layout_update_lcm() makes a mirror
+ * that data links to.  The stripe counts are compared only once both are
+ * instantiated.
+ */
+static void lfsck_layout_parity_misfits(struct lov_comp_md_v1 *lcm)
+{
+	__u16 count = le16_to_cpu(lcm->lcm_entry_count);
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct lov_comp_md_entry_v1 *lcme = &lcm->lcm_entries[i];
+		__u16 mirror_id = mirror_id_of(le32_to_cpu(lcme->lcme_id));
+		struct lov_comp_md_entry_v1 *data;
+		int j;
+
+		if (!(le32_to_cpu(lcme->lcme_flags) & LCME_FL_PARITY) ||
+		    !lfsck_layout_link_id(lcme) ||
+		    !lfsck_layout_ec_geometry_valid(lcme->lcme_dstripe_count,
+						    lcme->lcme_cstripe_count))
+			continue;
+
+		data = lfsck_layout_mirror_find_extent(lcm,
+					lfsck_layout_link_id(lcme), lcme);
+		if (!data ||
+		    le32_to_cpu(data->lcme_flags) & LCME_FL_PARITY ||
+		    lfsck_layout_parity_fits(lcm, lcme, data,
+					     lcme->lcme_dstripe_count,
+					     lcme->lcme_cstripe_count))
+			continue;
+
+		CDEBUG(D_LFSCK,
+		       "component %#x does not fit the parity of %#x, mirror %u is not parity\n",
+		       le32_to_cpu(lcme->lcme_id), le32_to_cpu(data->lcme_id),
+		       mirror_id);
+		for (j = 0; j < count; j++) {
+			struct lov_comp_md_entry_v1 *tmp = &lcm->lcm_entries[j];
+			struct lov_mds_md_v1 *lmm;
+			__u32 pattern;
+
+			if (mirror_id_of(le32_to_cpu(tmp->lcme_id)) !=
+			    mirror_id)
+				continue;
+
+			tmp->lcme_flags &= ~cpu_to_le32(LCME_FL_PARITY);
+			tmp->lcme_flags |= cpu_to_le32(LCME_FL_STALE);
+			tmp->lcme_dstripe_count = 0;
+			tmp->lcme_cstripe_count = 0;
+			lfsck_layout_set_link_id(tmp, 0);
+			lmm = (void *)lcm + le32_to_cpu(tmp->lcme_offset);
+			pattern = le32_to_cpu(lmm->lmm_pattern);
+			lmm->lmm_pattern = cpu_to_le32((pattern &
+							~LOV_PATTERN_PARITY) |
+						       LOV_PATTERN_RAID0);
+		}
+	}
+}
+
+/*
+ * A mirror that EC data links to, none of whose objects shows parity (they
+ * keep the PFID in LMA, or lost the EC fields), may hold the parity or a plain
+ * copy of the data.  If its layout is that of the parity, make it parity, as
+ * an object showing parity would, and lfsck_layout_stale_parity() makes it
+ * stale, so that it is not read before a resync writes the parity from the
+ * data.  Even if it was a plain copy, that protects the data at least as well.
+ * Otherwise it is left a plain mirror, stale as lfsck_layout_update_lcm()
+ * makes it.
+ */
+static void lfsck_layout_infer_parity(struct lov_comp_md_v1 *lcm)
+{
+	__u16 count = le16_to_cpu(lcm->lcm_entry_count);
+	bool inferred = false;
+	int i;
+
+	lfsck_layout_parity_misfits(lcm);
+	for (i = 0; i < count; i++) {
+		struct lov_comp_md_entry_v1 *lcme = &lcm->lcm_entries[i];
+		__u16 mirror_id = mirror_id_of(le32_to_cpu(lcme->lcme_id));
+		struct lov_mds_md_v1 *lmm;
+		__u16 data_id;
+
+		/* once per mirror */
+		if (lfsck_layout_mirror_find(lcm, mirror_id, 0) != lcme ||
+		    lfsck_layout_mirror_find(lcm, mirror_id, LCME_FL_PARITY) ||
+		    !lfsck_layout_parity_likely(lcm, mirror_id, &data_id))
+			continue;
+
+		CDEBUG(D_LFSCK, "mirror %u holds the parity of mirror %u\n",
+		       mirror_id, data_id);
+		/* as if its object showed parity, which the rest of the mirror
+		 * and the geometry of the data then follow
+		 */
+		lcme->lcme_flags |= cpu_to_le32(LCME_FL_PARITY);
+		lfsck_layout_set_link_id(lcme, data_id);
+		lmm = (void *)lcm + le32_to_cpu(lcme->lcme_offset);
+		lmm->lmm_pattern = cpu_to_le32(lfsck_layout_parity_pattern(
+						le32_to_cpu(lmm->lmm_pattern)));
+		inferred = true;
+	}
+
+	if (inferred)
+		lfsck_layout_parity_mirrors(lcm);
+}
+
 /* an orphan joins component @lcme, which an object without the EC fields may
  * have created
  */
@@ -2309,6 +2566,7 @@ static void lfsck_layout_fill_comp(struct lov_comp_md_v1 *lcm,
 	lfsck_layout_parity_mirrors(lcm);
 	lfsck_layout_update_lcm(lcm, lcme, rec->lor_layout_version,
 				rec->lor_range);
+	lfsck_layout_infer_parity(lcm);
 	lfsck_layout_stale_parity(lcm);
 }
 
@@ -2423,6 +2681,7 @@ static int lfsck_layout_add_comp(const struct lu_env *env,
 	lfsck_layout_parity_mirrors(lcm);
 	lfsck_layout_update_lcm(lcm, lcme, rec->lor_layout_version,
 				rec->lor_range);
+	lfsck_layout_infer_parity(lcm);
 	lfsck_layout_stale_parity(lcm);
 
 	rc = lfsck_layout_refill_lovea(env, lfsck, handle, parent, cfid, buf,

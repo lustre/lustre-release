@@ -7126,9 +7126,25 @@ lfsck_shrink_ff() {
 		error "setfattr on $objpath failed"
 }
 
+# set the EC code stripe count in the trusted.fid of OST object $2 on $1 to $3
+lfsck_ff_cstripe() {
+	local facet=$1
+	local objpath=$(ost_fid2_objpath $facet $2)
+	local path=$(facet_mntpt $facet)/$objpath
+	local ff=$(do_facet $facet "getfattr -n trusted.fid -e hex $path" |
+		   awk -F= '/^trusted.fid=/ { print $2 }')
+
+	(( ${#ff} == 122 )) || error "no EC fields in $objpath trusted.fid: $ff"
+	# ff_cstripe_count is byte 57, after "0x"
+	do_facet $facet "setfattr -n trusted.fid \
+		-v ${ff:0:116}$(printf %02x $3)${ff:118} $path" ||
+		error "setfattr on $objpath failed"
+}
+
 # drop the EC fields of object $EC_SHRINK_OBJ (default 0, counted by OST index)
 # of the last parity component of EC file $1 (mode parity), of all its parity
-# objects (mode allparity), or of all its data objects (mode data)
+# objects (mode allparity), or of all its data objects (mode data), or set the
+# EC code stripe count of all its data objects to $EC_FF_CSTRIPE (mode datageom)
 lfsck_ec_shrink() {
 	local file=$1
 	local mode=$2
@@ -7148,7 +7164,7 @@ lfsck_ec_shrink() {
 	else
 		local want='!/parity/'
 
-		[[ "$mode" == "data" ]] || want='/parity/'
+		[[ "$mode" == data* ]] || want='/parity/'
 		for id in $($LFS getstripe $file |
 			    awk "/lcme_id:/ { id = \$2 }
 				 /lcme_flags:/ && $want { print id }"); do
@@ -7157,6 +7173,14 @@ lfsck_ec_shrink() {
 		done
 	fi
 	(( ${#objs[@]} > 0 )) || error "no $mode object found in $file"
+
+	local change=lfsck_shrink_ff
+	local what="Drop EC fields of $mode object"
+
+	if [[ "$mode" == "datageom" ]]; then
+		change=lfsck_ff_cstripe
+		what="Set $EC_FF_CSTRIPE code stripes in data object"
+	fi
 
 	cancel_lru_locks osc
 	for facet in $(for obj in "${objs[@]}"; do
@@ -7170,8 +7194,8 @@ lfsck_ec_shrink() {
 
 			[[ ost$((${obj%%,*} + 1)) == $facet ]] || continue
 			ofid=${ofid%]*}
-			echo "Drop EC fields of $mode object $ofid on $facet"
-			lfsck_shrink_ff $facet $ofid
+			echo "$what $ofid on $facet"
+			$change $facet $ofid $EC_FF_CSTRIPE
 		done
 		unmount_fstype $facet
 		start $facet $(ostdevname ${facet#ost}) $OST_MOUNT_OPTS ||
@@ -7183,8 +7207,8 @@ lfsck_ec_shrink() {
 }
 
 # create $DIR/$tdir/f0 with EC layout "$@", write and resync it, then have
-# LFSCK rebuild it from its OST objects into $EC_ORPHAN. EC_SHRINK_FF=parity,
-# allparity or data has lfsck_ec_shrink drop EC fields before the rebuild.
+# LFSCK rebuild it from its OST objects into $EC_ORPHAN. EC_SHRINK_FF lists
+# the lfsck_ec_shrink modes that change the objects before the rebuild.
 lfsck_ec_orphan() {
 	local file=$DIR/$tdir/f0
 
@@ -7210,7 +7234,11 @@ lfsck_ec_orphan() {
 
 	EC_BEFORE=$(ec_layout_summary $file)
 	echo "$EC_BEFORE"
-	[[ -z "$EC_SHRINK_FF" ]] || lfsck_ec_shrink $file $EC_SHRINK_FF
+	local mode
+
+	for mode in $EC_SHRINK_FF; do
+		lfsck_ec_shrink $file $mode
+	done
 
 	lfsck_orphan_rebuild $file
 
@@ -7307,7 +7335,7 @@ test_52() {
 }
 run_test 52 "LFSCK links data to parity when data objects lack EC fields"
 
-test_53() {
+test_53a() {
 	need_ff_comp_flags
 	(( OSTCOUNT >= 4 )) || skip_env "needs >= 4 OSTs for EC 2+2"
 	[[ "$ost1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only"
@@ -7326,7 +7354,92 @@ test_53() {
 		rm -f $EC_ORPHAN || error "(9) Fail to remove orphan"
 	done
 }
-run_test 53 "LFSCK rebuilds a parity component from mixed filter_fid sizes"
+run_test 53a "LFSCK rebuilds a parity component from mixed filter_fid sizes"
+
+test_53b() {
+	need_ff_comp_flags
+	(( OSTCOUNT >= 4 )) || skip_env "needs >= 4 OSTs for EC 2+2"
+	[[ "$ost1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only"
+
+	echo "#####"
+	echo "LFSCK rebuilds the parity mirror of an EC file none of whose"
+	echo "parity objects has the EC fields, as the mirror the data links to"
+	echo "has the layout of its parity: 2+1, 2+2 that could be a copy, and"
+	echo "PFL with both"
+	echo "#####"
+
+	local layouts=("-E -1 -c 2 --ec 2+1" "-E -1 -c 2 --ec 2+2"
+		       "-E 4M -c 2 --ec 2+1 -E -1 -c 2 --ec 2+2")
+	local layout
+
+	for layout in "${layouts[@]}"; do
+		EC_SHRINK_FF=allparity lfsck_ec_rebuild $layout
+		rm -f $EC_ORPHAN || error "(9) Fail to remove orphan"
+	done
+}
+run_test 53b "LFSCK rebuilds parity that no object shows from its layout"
+
+# the mirror that held the parity of the original file is a plain stale mirror
+# of the rebuilt file, and the data reads correctly before and after a resync
+lfsck_ec_check_plain() {
+	local ids=$(awk '/lcme_id:/ { id = $2 }
+			 /lcme_flags:.*parity/ { print id }' <<< "$EC_BEFORE")
+	local id
+
+	[[ -n "$ids" ]] || error "(5) no parity component in the original file"
+	$LFS getstripe $EC_ORPHAN
+	for id in $ids; do
+		local flags=$($LFS getstripe -I$id $EC_ORPHAN |
+			      awk '/lcme_flags:/ { print $2 }')
+
+		[[ "$flags" =~ "stale" ]] ||
+			error "(6) component $id not stale: $flags"
+		[[ ! "$flags" =~ "parity" ]] ||
+			error "(6.1) component $id is parity: $flags"
+	done
+	cancel_lru_locks osc
+	[[ $(md5sum < $EC_ORPHAN) == "$EC_SUM" ]] ||
+		error "(7) Rebuilt file data differs"
+	$LFS mirror resync $EC_ORPHAN ||
+		error "(8) Fail to resync rebuilt file"
+	cancel_lru_locks osc
+	[[ $(md5sum < $EC_ORPHAN) == "$EC_SUM" ]] ||
+		error "(9) Resynced file data differs"
+	rm -f $EC_ORPHAN || error "(10) Fail to remove orphan"
+}
+
+test_53c() {
+	need_ff_comp_flags
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs for EC"
+	[[ "$ost1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only"
+
+	echo "#####"
+	echo "LFSCK keeps a plain stale mirror that the data links to when none"
+	echo "of its objects has the EC fields and its stripe count is not that"
+	echo "of the parity the data names"
+	echo "#####"
+
+	EC_FF_CSTRIPE=2 EC_SHRINK_FF="allparity datageom" \
+		lfsck_ec_orphan -E -1 -c 2 --ec 2+1
+	lfsck_ec_check_plain
+}
+run_test 53c "LFSCK keeps a mirror plain if its layout is not parity"
+
+test_53d() {
+	need_ff_comp_flags
+	(( OSTCOUNT >= 2 )) || skip_env "needs >= 2 OSTs for EC"
+	[[ "$ost1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only"
+
+	echo "#####"
+	echo "LFSCK keeps a plain stale mirror that 1+1 EC data links to when"
+	echo "none of its objects has the EC fields, as parity adds nothing to"
+	echo "a copy"
+	echo "#####"
+
+	EC_SHRINK_FF=allparity lfsck_ec_orphan -E -1 -c 1 --ec 1+1
+	lfsck_ec_check_plain
+}
+run_test 53d "LFSCK keeps a mirror that 1+1 data links to plain"
 
 test_54() {
 	need_ff_comp_flags
