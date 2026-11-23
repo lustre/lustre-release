@@ -1802,6 +1802,7 @@ int lod_parse_striping(const struct lu_env *env, struct lod_object *lo,
 	} else if (magic == LOV_MAGIC_FOREIGN) {
 		size_t length;
 
+		lo->ldo_flr_state = LCM_FL_NONE;
 		foreign = (struct lov_foreign_md *)buf->lb_buf;
 		length = offsetof(typeof(*foreign), lfm_value);
 		if (buf->lb_len < length ||
@@ -1822,6 +1823,7 @@ int lod_parse_striping(const struct lu_env *env, struct lod_object *lo,
 		comp_cnt = 1;
 		lo->ldo_layout_gen = le16_to_cpu(lmm->lmm_layout_gen);
 		lo->ldo_is_composite = 0;
+		lo->ldo_flr_state = LCM_FL_NONE;
 	}
 
 	rc = lod_alloc_comp_entries(lo, mirror_cnt, comp_cnt);

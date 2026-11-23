@@ -3860,6 +3860,75 @@ test_50e() {
 }
 run_test 50e "truncate(0) replaces layout only if primary mirror inactive"
 
+# Print the number of closes this client was told need a resync
+close_need_resync_count() {
+	$LCTL get_param -n llite.*.stats |
+		awk '/^close_need_resync / { sum += $2 } END { print sum + 0 }'
+}
+
+test_51() {
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for close resync flag"
+
+	local tf=$DIR/$tfile
+	local before
+	local after
+
+	# a cached open handle would delay the CLOSE RPC
+	disable_opencache
+	stack_trap restore_opencache
+
+	$LFS mirror create -N2 $tf || error "create mirrored $tf failed"
+	dd if=/dev/zero of=$tf bs=1M count=1 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "first resync $tf failed"
+	verify_flr_state $tf "ro"
+	dd if=/dev/zero of=$tf.plain bs=4k count=1 || error "dd plain failed"
+
+	# the last close after a write must report the stale mirror
+	before=$(close_need_resync_count)
+	$MULTIOP $tf oO_WRONLY:w4096c || error "write $tf failed"
+	verify_flr_state $tf "wp"
+	after=$(close_need_resync_count)
+	(( after == before + 1 )) || error "write close: $after != $before + 1"
+
+	# after an MDT restart the layout is not cached, so the state comes
+	# from the layout read on open: the stale file is reported again, a
+	# plain file is not
+	fail mds1
+
+	local old_debug=$(do_facet mds1 $LCTL get_param -n debug)
+
+	stack_trap "do_facet mds1 \"$LCTL set_param -n debug='$old_debug'\""
+	do_facet mds1 $LCTL set_param -n debug=+inode
+	do_facet mds1 $LCTL clear
+
+	before=$after
+	$MULTIOP $tf oO_WRONLY:c || error "stale open/close $tf failed"
+	after=$(close_need_resync_count)
+	(( after == before + 1 )) || error "stale close: $after != $before + 1"
+	do_facet mds1 $LCTL dk | grep -q "needs resync on last close" ||
+		error "stale close was not logged"
+
+	before=$after
+	$MULTIOP $tf.plain oO_WRONLY:w4096c || error "write $tf.plain failed"
+	after=$(close_need_resync_count)
+	(( after == before )) || error "plain close: $after != $before"
+
+	# a stale file unlinked while open is not reported on its last close
+	$LFS mirror create -N2 $tf.unlink || error "create $tf.unlink failed"
+	$MULTIOP $tf.unlink oO_WRONLY:uw4096c || error "unlink+write failed"
+	after=$(close_need_resync_count)
+	(( after == before )) || error "unlinked close: $after != $before"
+
+	# resync, then a write open without a write does not report it
+	$LFS mirror resync $tf || error "resync $tf failed"
+	verify_flr_state $tf "ro"
+	$MULTIOP $tf oO_WRONLY:c || error "open/close $tf failed"
+	after=$(close_need_resync_count)
+	(( after == before )) || error "resync close: $after != $before"
+}
+run_test 51 "close reply reports a file that needs resync"
+
 test_60a() {
 	$LCTL get_param osc.*.import | grep -q 'connect_flags:.*seek' ||
 		skip "OST does not support SEEK_HOLE"

@@ -1423,6 +1423,10 @@ lov_mds_md_max_stripe_count(__kernel_size_t buf_size, __u32 lmm_magic)
 #define OBD_MD_FLXATTR       (0x0000001000000000ULL) /* xattr */
 #define OBD_MD_FLXATTRLS     (0x0000002000000000ULL) /* xattr list */
 #define OBD_MD_FLXATTRRM     (0x0000004000000000ULL) /* xattr remove */
+/* CLOSE reply only: a stale mirror or parity needs resync.  Shares the bit
+ * of OBD_MD_FLXATTRRM, which is only used in setxattr requests.
+ */
+#define OBD_MD_CLOSE_NEED_RESYNC OBD_MD_FLXATTRRM
 #define OBD_MD_FLACL         (0x0000008000000000ULL) /* ACL */
 #define OBD_MD_FLAGSTATFS    (0x0000010000000000ULL) /* aggregated statfs */
 /*	OBD_MD_FLMDSCAPA     (0x0000020000000000ULL) obsolete 2.7.54 */

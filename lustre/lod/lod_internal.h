@@ -265,6 +265,9 @@ struct lod_mirror_entry {
 	__u16	lme_end;
 };
 
+/* ldo_flr_hint holds a valid FLR state */
+#define LOD_FLR_HINT_VALID	0x8000
+
 struct lod_object {
 	/* common fields for both files and directories */
 	struct dt_object		ldo_obj;
@@ -285,6 +288,10 @@ struct lod_object {
 			__u32		ldo_is_composite:1,
 					ldo_flr_state:4,
 					ldo_comp_cached:1;
+			/* FLR state seen when the layout xattr was read
+			 * without being cached, or'd with LOD_FLR_HINT_VALID
+			 */
+			__u16		ldo_flr_hint;
 		};
 		/* directory stripe (LMV) */
 		struct {

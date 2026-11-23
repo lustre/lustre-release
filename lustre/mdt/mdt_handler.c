@@ -7945,7 +7945,7 @@ static int mdt_export_cleanup(struct obd_export *exp)
 				ma->ma_attr_flags |= MDS_KEEP_ORPHAN;
 			}
 			ma->ma_valid |= MA_FORCE_LOG;
-			mdt_mfd_close(info, mfd);
+			mdt_mfd_close(info, mfd, NULL);
 		}
 	}
 	mdt_hsm_agent_unregister(info, &exp->exp_client_uuid);

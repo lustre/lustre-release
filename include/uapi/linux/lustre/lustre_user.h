@@ -2040,6 +2040,7 @@ enum la_valid {
 	LA_LBLOCKS	= 1 << 18,	/* 0x40000 */
 	LA_BTIME	= 1 << 19,	/* 0x80000 */
 	LA_DIRENT_CNT	= 1 << 20,     /* 0x100000 */
+	LA_FLR_STATE	= 1 << 21,     /* 0x200000 MDS internal, from LOD */
 	/**
 	 * Attributes must be transmitted to OST objects
 	 */

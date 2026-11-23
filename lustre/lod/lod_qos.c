@@ -3667,6 +3667,7 @@ int lod_use_defined_striping(const struct lu_env *env,
 	 * be able to refresh it having a more recent generation */
 	if (magic == LOV_MAGIC_V1 || magic == LOV_MAGIC_V3) {
 		mo->ldo_is_composite = 0;
+		mo->ldo_flr_state = LCM_FL_NONE;
 		comp_cnt = 1;
 		mirror_cnt = 0;
 		mo->ldo_layout_gen = le16_to_cpu(v1->lmm_layout_gen);
@@ -3683,6 +3684,8 @@ int lod_use_defined_striping(const struct lu_env *env,
 	} else if (magic == LOV_MAGIC_FOREIGN) {
 		struct lov_foreign_md *foreign;
 		size_t length;
+
+		mo->ldo_flr_state = LCM_FL_NONE;
 
 		if (buf->lb_len < offsetof(typeof(*foreign), lfm_value)) {
 			CDEBUG(D_LAYOUT,

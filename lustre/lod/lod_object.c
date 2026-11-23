@@ -1091,11 +1091,34 @@ static int lod_attr_get(const struct lu_env *env,
 			struct dt_object *dt,
 			struct lu_attr *attr)
 {
+	struct lod_object *lo = lod_dt_obj(dt);
+	int rc;
+
 	/* Note: for striped directory, client will merge attributes
 	 * from all of the sub-stripes see lmv_merge_attr(), and there
 	 * no MDD logic depend on directory nlink/size/time, so we can
 	 * always use master inode nlink and size for now. */
-	return dt_attr_get(env, dt_object_child(dt), attr);
+	attr->la_valid &= ~LA_FLR_STATE;
+	rc = dt_attr_get(env, dt_object_child(dt), attr);
+
+	/* The FLR state is known while the file layout is cached, or from
+	 * the last read of the layout xattr.  It is read without
+	 * ldo_layout_mutex, so it is only a hint.
+	 */
+	if (rc == 0 && S_ISREG(lo->ldo_obj.do_lu.lo_header->loh_attr)) {
+		__u16 hint = READ_ONCE(lo->ldo_flr_hint);
+
+		if (lo->ldo_comp_cached) {
+			attr->la_flr_state = lo->ldo_flr_state &
+					     LCM_FL_FLR_MASK;
+			attr->la_valid |= LA_FLR_STATE;
+		} else if (hint & LOD_FLR_HINT_VALID) {
+			attr->la_flr_state = hint & LCM_FL_FLR_MASK;
+			attr->la_valid |= LA_FLR_STATE;
+		}
+	}
+
+	return rc;
 }
 
 void lod_adjust_stripe_size(struct lod_layout_component *comp,
@@ -1482,6 +1505,34 @@ static int lod_attr_set(const struct lu_env *env,
 	RETURN(rc);
 }
 
+/**
+ * lod_flr_hint_set() - remember the FLR state of a layout xattr just read
+ * @lo: regular file object
+ * @lcm: layout xattr
+ * @len: length of the layout xattr
+ *
+ * The MDT reads the layout xattr of a file on open without LOD parsing it,
+ * so remember its FLR state for lod_attr_get().  This saves a second read of
+ * the layout to check for a stale mirror on close (LU-20852).
+ */
+static void lod_flr_hint_set(struct lod_object *lo,
+			     const struct lov_comp_md_v1 *lcm, int len)
+{
+	__u16 hint = LOD_FLR_HINT_VALID;
+
+	if (lo->ldo_comp_cached || len < (int)sizeof(lcm->lcm_magic))
+		return;
+
+	if (lcm->lcm_magic == cpu_to_le32(LOV_MAGIC_COMP_V1)) {
+		if (len < (int)sizeof(*lcm))
+			return;
+		/* as lod_parse_striping() does */
+		if (le16_to_cpu(lcm->lcm_mirror_count) > 0)
+			hint |= le16_to_cpu(lcm->lcm_flags) & LCM_FL_FLR_MASK;
+	}
+	WRITE_ONCE(lo->ldo_flr_hint, hint);
+}
+
 /*
  * Implementation of dt_object_operations::do_xattr_get.
  *
@@ -1577,6 +1628,8 @@ static int lod_xattr_get(const struct lu_env *env, struct dt_object *dt,
 			lcm->lcm_magic = cpu_to_le32(LOV_MAGIC_COMP_V1);
 		if (lcm->lcm_magic == cpu_to_le32(LOV_MAGIC_COMP_V1))
 			lod_lovea_scrub(lcm, rc);
+		if (S_ISREG(dt->do_lu.lo_header->loh_attr))
+			lod_flr_hint_set(lod_dt_obj(dt), lcm, rc);
 	}
 
 	if (rc != -ENODATA || !S_ISDIR(dt->do_lu.lo_header->loh_attr & S_IFMT))
@@ -5693,6 +5746,8 @@ static int lod_xattr_set(const struct lu_env *env,
 			lod_striping_free(env, lod_dt_obj(dt));
 
 			rc = lod_sub_xattr_set(env, next, buf, name, fl, th);
+			/* drop a hint set from the old layout meanwhile */
+			WRITE_ONCE(lo->ldo_flr_hint, 0);
 		} else if (fl & LU_XATTR_SPLIT) {
 			rc = lod_sub_xattr_set(env, next, buf, name, fl, th);
 			if (rc)
@@ -11451,6 +11506,9 @@ void lod_striping_free_nolock(const struct lu_env *env, struct lod_object *lo)
 	__u32 obj_attr = lo->ldo_obj.do_lu.lo_header->loh_attr;
 	int i, j;
 	ENTRY;
+
+	if (S_ISREG(obj_attr))
+		WRITE_ONCE(lo->ldo_flr_hint, 0);
 
 	if (unlikely(lo->ldo_is_foreign)) {
 		if (S_ISREG(obj_attr)) {

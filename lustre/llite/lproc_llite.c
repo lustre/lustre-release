@@ -2998,6 +2998,8 @@ static const struct llite_file_opcode {
 	{ LPROC_LL_HYBRID_READSIZE_SWITCH, LPROCFS_TYPE_REQS,
 		"hybrid_readsize_switch" },
 	{ LPROC_LL_SPLICE,	LPROCFS_TYPE_LATENCY,	"splice" },
+	/* last close of a file with a stale mirror or parity (LU-20852) */
+	{ LPROC_LL_CLOSE_NEED_RESYNC, LPROCFS_TYPE_REQS, "close_need_resync" },
 };
 
 void ll_stats_ops_tally(struct ll_sb_info *sbi, int op, long count)

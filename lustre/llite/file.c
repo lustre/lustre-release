@@ -150,6 +150,7 @@ static int ll_close_inode_openhandle(struct inode *inode,
 	const struct ll_inode_info *lli = ll_i2info(inode);
 	struct md_op_data *op_data;
 	struct ptlrpc_request *req = NULL;
+	struct mdt_body *body = NULL;
 	int rc;
 
 	ENTRY;
@@ -257,14 +258,22 @@ static int ll_close_inode_openhandle(struct inode *inode,
 		CERROR("%s: inode "DFID" mdc close failed: rc = %d\n",
 		       md_exp->exp_obd->obd_name, PFID(&lli->lli_fid), rc);
 
-	if (rc == 0 && op_data->op_bias & bias) {
-		struct mdt_body *body;
-
+	if (rc == 0)
 		body = req_capsule_server_get(&req->rq_pill, &RMF_MDT_BODY);
-		if (!(body->mbo_valid & OBD_MD_CLOSE_INTENT_EXECED))
+
+	/* last close of a file with a stale mirror or parity (LU-20852) */
+	if (body && body->mbo_valid & OBD_MD_CLOSE_NEED_RESYNC) {
+		CDEBUG(D_INODE, "%s: "DFID" needs resync after close\n",
+		       ll_i2sbi(inode)->ll_fsname, PFID(&lli->lli_fid));
+		ll_stats_ops_tally(ll_i2sbi(inode), LPROC_LL_CLOSE_NEED_RESYNC,
+				   1);
+	}
+
+	if (rc == 0 && op_data->op_bias & bias) {
+		if (!body || !(body->mbo_valid & OBD_MD_CLOSE_INTENT_EXECED))
 			rc = -EBUSY;
 
-		if (bias & MDS_PCC_ATTACH) {
+		if (body && bias & MDS_PCC_ATTACH) {
 			struct pcc_param *param = data;
 
 			param->pa_layout_gen = body->mbo_layout_gen;

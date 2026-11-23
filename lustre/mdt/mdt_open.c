@@ -493,7 +493,7 @@ static int mdt_mfd_open(struct mdt_thread_info *info, struct mdt_object *p,
 			la->la_valid = 0;
 			ma->ma_valid |= MA_FLAGS;
 			ma->ma_attr_flags |= MDS_RECOV_OPEN;
-			mdt_mfd_close(info, old_mfd);
+			mdt_mfd_close(info, old_mfd, NULL);
 			ma->ma_attr_flags &= ~MDS_RECOV_OPEN;
 			ma->ma_valid &= ~MA_FLAGS;
 		} else {
@@ -517,7 +517,7 @@ static int mdt_mfd_open(struct mdt_thread_info *info, struct mdt_object *p,
 		class_handle_unhash(&mfd->mfd_open_handle);
 		list_del_init(&mfd->mfd_list);
 		spin_unlock(&med->med_open_lock);
-		mdt_mfd_close(info, mfd);
+		mdt_mfd_close(info, mfd, NULL);
 	} else {
 		spin_lock(&med->med_open_lock);
 		list_add_tail(&mfd->mfd_list, &med->med_open_head);
@@ -2670,13 +2670,55 @@ static int mdt_mfd_closed(struct mdt_file_data *mfd)
 	return ((mfd == NULL) || MFD_CLOSED(mfd->mfd_open_flags));
 }
 
-int mdt_mfd_close(struct mdt_thread_info *info, struct mdt_file_data *mfd)
+/**
+ * mdt_close_check_resync() - tell the client a closed file needs a resync
+ * @info: thread info
+ * @o: object being closed
+ * @repbody: CLOSE reply body
+ *
+ * Called after mo_close() on the last close of a file opened for write.  If
+ * the file is FLR or erasure coded and its layout is still WRITE_PENDING or
+ * SYNC_PENDING, some mirror or parity component is stale.  Set
+ * OBD_MD_CLOSE_NEED_RESYNC in the reply so the client can resync the file
+ * while its data is likely still in the client cache (LU-20852).  Clients
+ * that do not know the flag ignore it.
+ *
+ * mdd_close() fetched the attributes, which include the FLR state if LOD
+ * has the layout cached or read it since it was last changed, as it does on
+ * open.  Otherwise skip the check, so a close does not read the layout.
+ */
+static void mdt_close_check_resync(struct mdt_thread_info *info,
+				   struct mdt_object *o,
+				   struct mdt_body *repbody)
+{
+	struct md_attr *ma = &info->mti_attr;
+	u32 flr_state;
+
+	/* an unlinked file was destroyed by mo_close() */
+	if (lu_object_is_dying(&o->mot_header) ||
+	    !(ma->ma_attr.la_valid & LA_FLR_STATE))
+		return;
+
+	flr_state = ma->ma_attr.la_flr_state & ~LCM_FL_PCC_RDONLY;
+	if (flr_state != LCM_FL_WRITE_PENDING &&
+	    flr_state != LCM_FL_SYNC_PENDING)
+		return;
+
+	repbody->mbo_valid |= OBD_MD_CLOSE_NEED_RESYNC;
+	/* The below message is checked in sanity-flr test_51 */
+	CDEBUG(D_INODE, "%s: "DFID" needs resync on last close, state %#x\n",
+	       mdt_obd_name(info->mti_mdt), PFID(mdt_object_fid(o)), flr_state);
+}
+
+int mdt_mfd_close(struct mdt_thread_info *info, struct mdt_file_data *mfd,
+		  struct mdt_body *repbody)
 {
 	struct mdt_object *o = mfd->mfd_object;
 	struct md_object *next = mdt_object_child(o);
 	struct md_attr *ma = &info->mti_attr;
 	struct lu_fid *ofid = &info->mti_tmp_fid1;
 	bool rdonly = mdt_rdonly(info->mti_exp);
+	bool last_close;
 	int rc = 0;
 	int rc2;
 	u64 open_flags;
@@ -2795,7 +2837,7 @@ int mdt_mfd_close(struct mdt_thread_info *info, struct mdt_file_data *mfd)
 	ma->ma_valid &= ~MA_INODE;
 
 	LASSERT(atomic_read(&o->mot_open_count) > 0);
-	atomic_dec(&o->mot_open_count);
+	last_close = atomic_dec_and_test(&o->mot_open_count);
 	mdt_handle_last_unlink(info, o, ma);
 
 	if (!MFD_CLOSED(open_flags)) {
@@ -2809,6 +2851,9 @@ int mdt_mfd_close(struct mdt_thread_info *info, struct mdt_file_data *mfd)
 		}
 		if (mdt_dom_check_for_discard(info, o))
 			mdt_dom_discard_data(info, o);
+		if (repbody && last_close && open_flags & MDS_FMODE_WRITE &&
+		    S_ISREG(lu_object_attr(&o->mot_obj)))
+			mdt_close_check_resync(info, o, repbody);
 	}
 
 	/* adjust open and lease count */
@@ -2847,7 +2892,7 @@ int mdt_close_internal(struct mdt_thread_info *info, struct ptlrpc_request *req,
 		class_handle_unhash(&mfd->mfd_open_handle);
 		list_del_init(&mfd->mfd_list);
 		spin_unlock(&med->med_open_lock);
-		ret = mdt_mfd_close(info, mfd);
+		ret = mdt_mfd_close(info, mfd, repbody);
 	}
 
 	RETURN(rc ? rc : ret);
