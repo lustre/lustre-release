@@ -2596,6 +2596,8 @@ lmv_getattr_name(struct obd_export *exp, struct md_op_data *op_data,
 {
 	struct obd_device *obd = exp->exp_obd;
 	struct lmv_obd *lmv = &obd->u.lmv;
+	const char *name = op_data->op_name;
+	size_t namelen = op_data->op_namelen;
 	struct lmv_tgt_desc *tgt;
 	struct mdt_body *body;
 	int rc;
@@ -2609,7 +2611,7 @@ retry:
 	else
 		tgt = lmv_locate_tgt(lmv, op_data);
 	if (IS_ERR(tgt))
-		RETURN(PTR_ERR(tgt));
+		GOTO(out, rc = PTR_ERR(tgt));
 
 	CDEBUG(D_INODE, "GETATTR_NAME for "DNAME" on "DFID" -> mds #%u\n",
 		encode_fn_opdata(op_data),
@@ -2624,7 +2626,7 @@ retry:
 	}
 
 	if (rc)
-		RETURN(rc);
+		GOTO(out, rc);
 
 	body = req_capsule_server_get(&(*preq)->rq_pill, &RMF_MDT_BODY);
 	LASSERT(body != NULL);
@@ -2640,6 +2642,12 @@ retry:
 
 		goto retry;
 	}
+out:
+	/* the name was dropped to retry by FID on the remote MDT, but the
+	 * caller may need it to free an encrypted name (MF_OPNAME_KMALLOCED)
+	 */
+	op_data->op_name = name;
+	op_data->op_namelen = namelen;
 
 	RETURN(rc);
 }

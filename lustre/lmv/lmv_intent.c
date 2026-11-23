@@ -461,6 +461,8 @@ lmv_intent_lookup(struct obd_export *exp, struct md_op_data *op_data,
 {
 	struct obd_device *obd = exp->exp_obd;
 	struct lmv_obd *lmv = &obd->u.lmv;
+	const char *name = op_data->op_name;
+	size_t namelen = op_data->op_namelen;
 	struct lmv_tgt_desc *tgt = NULL;
 	struct mdt_body *body;
 	int rc;
@@ -477,6 +479,10 @@ lmv_intent_lookup(struct obd_export *exp, struct md_op_data *op_data,
 
 retry:
 	if (op_data->op_flags & MF_GETATTR_BY_FID) {
+		/* the name is cleared below, restore it for a retry */
+		op_data->op_name = name;
+		op_data->op_namelen = namelen;
+
 		/* getattr by FID, replace fid1 with stripe FID,
 		 * NB, don't replace if name is "/", because it may be a subtree
 		 * mount, and if it's a striped directory, fid1 will be replaced
@@ -489,7 +495,7 @@ retry:
 		    strncmp(op_data->op_name, "/", 1) != 0) {
 			tgt = lmv_locate_tgt(lmv, op_data);
 			if (IS_ERR(tgt))
-				RETURN(PTR_ERR(tgt));
+				GOTO(out, rc = PTR_ERR(tgt));
 		}
 
 		/* name is used to locate stripe target, clear it here
@@ -511,7 +517,7 @@ retry:
 		tgt = lmv_fid2tgt(lmv, &op_data->op_fid1);
 	}
 	if (IS_ERR(tgt))
-		RETURN(PTR_ERR(tgt));
+		GOTO(out, rc = PTR_ERR(tgt));
 
 	CDEBUG(D_INODE, "LOOKUP_INTENT with fid1="DFID", fid2="DFID
 	       ", name='%s' -> mds #%u\n",
@@ -543,7 +549,7 @@ retry:
 			goto retry;
 		}
 
-		RETURN(rc);
+		GOTO(out, rc);
 	}
 
 	if (*reqp == NULL) {
@@ -556,9 +562,9 @@ retry:
 						   extra_lock_flags,
 						   op_data->op_suppgids);
 			if (rc != 0)
-				RETURN(rc);
+				GOTO(out, rc);
 		}
-		RETURN(rc);
+		GOTO(out, rc);
 	} else if (it_disposition(it, DISP_LOOKUP_NEG) &&
 		   lmv_dir_retry_check_update(op_data)) {
 		ptlrpc_req_put(*reqp);
@@ -570,7 +576,7 @@ retry:
 	}
 
 	if (!it_has_reply_body(it))
-		RETURN(0);
+		GOTO(out, rc = 0);
 
 	/*
 	 * MDS has returned success. Probably name has been resolved in
@@ -578,7 +584,7 @@ retry:
 	 */
 	body = req_capsule_server_get(&(*reqp)->rq_pill, &RMF_MDT_BODY);
 	if (body == NULL)
-		RETURN(-EPROTO);
+		GOTO(out, rc = -EPROTO);
 
 	/* Not cross-ref case, just get out of here. */
 	if (unlikely((body->mbo_valid & OBD_MD_MDS))) {
@@ -587,11 +593,17 @@ retry:
 				       op_data->op_file_secctx_name,
 				       op_data->op_file_secctx_name_size);
 		if (rc != 0)
-			RETURN(rc);
+			GOTO(out, rc);
 		body = req_capsule_server_get(&(*reqp)->rq_pill, &RMF_MDT_BODY);
 		if (body == NULL)
-			RETURN(-EPROTO);
+			GOTO(out, rc = -EPROTO);
 	}
+out:
+	/* the name was dropped for the getattr by FID, but the caller may
+	 * need it to free an encrypted name (MF_OPNAME_KMALLOCED)
+	 */
+	op_data->op_name = name;
+	op_data->op_namelen = namelen;
 
 	RETURN(rc);
 }
