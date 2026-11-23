@@ -607,8 +607,8 @@ struct osd_it_quota {
 #define MAX_BLOCKS_PER_PAGE (PAGE_SIZE / 512)
 
 struct osd_iobuf {
-	wait_queue_head_t  dr_wait;
-	atomic_t	   dr_numreqs;  /* number of reqs being processed */
+	/* number of reqs being processed, waited on with osd_iobuf_wait() */
+	atomic_t	   dr_numreqs;
 	int                dr_max_pages;
 	int                dr_npages;
 	unsigned int	   dr_pextents; /* number block extents */
@@ -629,6 +629,27 @@ struct osd_iobuf {
 	unsigned int	   dr_start_pg_wblks;
 	struct inode	  *dr_inode;
 };
+
+/*
+ * Wait for all bios submitted for @iobuf to complete.
+ *
+ * The completion side (osd_bio_fini()) can still be inside the wakeup when
+ * the waiter sees dr_numreqs == 0 and moves on to reinitialize the iobuf for
+ * the next request, or to free the osd_thread_info that contains it.  So the
+ * wait queue must not live in the iobuf: use the hashed variable wait queues,
+ * which the completion side only reaches through the address of dr_numreqs.
+ */
+static inline void osd_iobuf_wait(struct osd_iobuf *iobuf)
+{
+	might_sleep();
+	/* acquire: dr_error and dr_elapsed are read after this returns */
+	if (atomic_read_acquire(&iobuf->dr_numreqs) == 0)
+		return;
+
+	___wait_var_event(&iobuf->dr_numreqs,
+			  atomic_read_acquire(&iobuf->dr_numreqs) == 0,
+			  TASK_UNINTERRUPTIBLE, 0, 0, io_schedule());
+}
 
 #define osd_dirty_inode(inode, flag)  (inode)->i_sb->s_op->dirty_inode((inode), flag)
 #define osd_i_blocks(inode, size) ((size) >> (inode)->i_blkbits)

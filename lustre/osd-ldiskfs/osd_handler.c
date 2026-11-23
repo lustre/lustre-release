@@ -2390,8 +2390,7 @@ static int osd_trans_stop(const struct lu_env *env, struct dt_device *dt,
 	 * IMPORTANT: we have to wait till any IO submited by the thread is
 	 * completed otherwise iobuf may be corrupted by different request
 	 */
-	io_wait_event(iobuf->dr_wait,
-		      atomic_read(&iobuf->dr_numreqs) == 0);
+	osd_iobuf_wait(iobuf);
 
 	if (!rc)
 		rc = iobuf->dr_error;

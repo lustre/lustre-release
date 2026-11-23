@@ -101,7 +101,6 @@ static int __osd_init_iobuf(struct osd_device *d, struct osd_iobuf *iobuf,
 		 iobuf->dr_init_at);
 	LASSERT(pages <= PTLRPC_MAX_BRW_PAGES);
 
-	init_waitqueue_head(&iobuf->dr_wait);
 	atomic_set(&iobuf->dr_numreqs, 0);
 	iobuf->dr_npages = 0;
 	iobuf->dr_lextents = 0;
@@ -228,8 +227,13 @@ void osd_bio_fini(struct bio *bio)
 		iobuf->dr_elapsed = ktime_sub(now, iobuf->dr_start_time);
 		iobuf->dr_elapsed_valid = 1;
 	}
+	/*
+	 * Once dr_numreqs reaches 0 the service thread may reuse or free the
+	 * iobuf, so do not touch it after the decrement: wake_up_var() only
+	 * uses the address as a key into the hashed wait queues.
+	 */
 	if (atomic_dec_and_test(&iobuf->dr_numreqs))
-		wake_up(&iobuf->dr_wait);
+		wake_up_var(&iobuf->dr_numreqs);
 
 	/* Completed bios used to be chained off iobuf->dr_bios and freed in
 	 * filter_clear_dreq().  It was then possible to exhaust the biovec-256
@@ -548,10 +552,8 @@ out:
 	 * parallel and wait for IO completion once transaction is stopped
 	 * see osd_trans_stop() for more details -bzzz
 	 */
-	if (iobuf->dr_rw == 0 || CFS_FAIL_CHECK(OBD_FAIL_OST_INTEGRITY_FAULT)) {
-		io_wait_event(iobuf->dr_wait,
-			      atomic_read(&iobuf->dr_numreqs) == 0);
-	}
+	if (iobuf->dr_rw == 0 || CFS_FAIL_CHECK(OBD_FAIL_OST_INTEGRITY_FAULT))
+		osd_iobuf_wait(iobuf);
 
 	if (rc == 0)
 		rc = iobuf->dr_error;
