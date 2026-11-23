@@ -1483,7 +1483,7 @@ static ssize_t layout_pattern_types_store(struct kobject *kobj,
 	rc = cfs_str2mask(buffer, lov_pattern_bit2str, &mask,
 			  LOV_LAYOUT_PATTERN_TYPES_217,
 			  MDT_LAYOUT_PATTERN_TYPES,
-			  mdt_layout_pattern_types_default());
+			  MDT_LAYOUT_PATTERN_TYPES);
 	if (rc)
 		return rc;
 

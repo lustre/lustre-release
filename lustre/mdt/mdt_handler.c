@@ -7218,7 +7218,7 @@ static int mdt_init0(const struct lu_env *env, struct mdt_device *m,
 
 	m->mdt_enable_strict_som = 1;
 
-	m->mdt_layout_pattern_types = mdt_layout_pattern_types_default();
+	m->mdt_layout_pattern_types = MDT_LAYOUT_PATTERN_TYPES;
 
 	/* XXX: to support suppgid for ACL, we enable identity_upcall
 	 * by default, otherwise, maybe got unexpected -EACCESS.

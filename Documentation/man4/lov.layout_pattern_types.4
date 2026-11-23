@@ -1,4 +1,4 @@
-.TH LOV.LAYOUT_PATTERN_TYPES 4 2026-11-10 "Lustre" "Lustre Kernel Interfaces"
+.TH LOV.LAYOUT_PATTERN_TYPES 4 2026-12-04 "Lustre" "Lustre Kernel Interfaces"
 .SH NAME
 lov.layout_pattern_types \- layout pattern types negotiated with the MDS
 .SH SYNOPSIS
@@ -22,7 +22,7 @@ is always present for client LOV devices.
 .TP
 .B Default
 .br
-.RB layout_pattern_types= raid0,mdt,overstriped,hole,released
+.RB layout_pattern_types= raid0,parity,mdt,overstriped,hole,released
 .SH DESCRIPTION
 The comma-separated list of file layout pattern types that this client and
 the MDS agreed on when the client connected, which is the intersection of
@@ -51,6 +51,8 @@ erasure coding can be used.
 in this list means that both ends support erasure coded FLR mirrors,
 see
 .BR lfs-mirror-create (1).
+Creating them also needs
+.BR llite.enable_erasure_coding (4).
 .SH MODULES
 This parameter is in the following modules:
 .EX
@@ -62,9 +64,7 @@ change to
 .BR mdt.layout_pattern_types (4)
 or an MDS upgrade takes effect on the next reconnect.  Files whose layout
 the client already holds keep the previous list until their layout lock is
-dropped.  The client's own
-.BR lustre.enable_flr_ec (4)
-setting is read when the filesystem is mounted.
+dropped.
 .SH EXAMPLES
 Check whether this client negotiated EC layouts:
 .EX
@@ -80,6 +80,6 @@ filesystem package since release 2.18.0.
 .\" Added in commit v2_17_60
 .SH SEE ALSO
 .BR lfs-mirror-create (1),
-.BR lustre.enable_flr_ec (4),
+.BR llite.enable_erasure_coding (4),
 .BR mdt.layout_pattern_types (4),
 .BR lctl-get_param (8)

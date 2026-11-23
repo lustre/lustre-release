@@ -52,10 +52,6 @@ check_runas_id $RUNAS_ID $RUNAS_GID $RUNAS
 (( OSTCOUNT <= 16 )) ||
 	error "limit used OST indexes to <= 15 for EC_FAULT_MASK"
 
-# Enable EC support for testing
-export LFS_EC_OK=yes
-stack_trap "unset LFS_EC_OK" EXIT
-
 # EC layouts are only usable once the client has negotiated parity
 # support with the MDS at connect time; establish it deterministically
 setup_pattern_negotiation
@@ -12735,6 +12731,44 @@ test_71d() {
 	done
 }
 run_test 71d "EC batch recovery: plain and PFL files cycling OSTs"
+
+test_72a() {
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs"
+	enable_ec
+
+	local ec_param=llite.$FSNAME-*.enable_erasure_coding
+	local tf=$DIR/$tfile
+	local sum
+
+	stack_trap "rm -f $tf $tf.off"
+
+	$LFS setstripe -E eof -S 1M -c 2 --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 failed"
+	dd if=/dev/urandom of=$tf bs=1M count=4 || error "dd failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	sum=$(md5sum < $tf)
+
+	ec_classify_osts $tf
+	(( ${#safe_osts[@]} >= 1 )) || skip_env "need a safe data OST"
+
+	# with EC off, no new EC files and no rebuild from parity: a read
+	# that needs a failed OST waits for it as for a file without parity
+	stack_trap "$LCTL set_param $ec_param=1"
+	$LCTL set_param $ec_param=0
+	$LFS setstripe -E eof -c 2 --ec 2+1 $tf.off &&
+		error "EC file created with $ec_param=0"
+
+	ec_deactivate_ost ${safe_osts[0]}
+	cancel_lru_locks osc
+	[[ "$(timeout 30 md5sum < $tf)" != "$sum" ]] ||
+		error "data rebuilt from parity with $ec_param=0"
+
+	$LCTL set_param $ec_param=1
+	cancel_lru_locks osc
+	[[ "$(md5sum < $tf)" == "$sum" ]] ||
+		error "data not rebuilt from parity with $ec_param=1"
+}
+run_test 72a "enable_erasure_coding=0 stops EC creation and parity rebuild"
 
 test_73a() {
 	(( OSTCOUNT >= 8 )) || skip_env "needs >= 8 OSTs"

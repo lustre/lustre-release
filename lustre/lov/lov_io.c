@@ -248,8 +248,8 @@ static int lov_io_subio_init(const struct lu_env *env, struct lov_io *lio,
  *
  * This is deliberately not lle_valid.  lle_valid answers a second question
  * as well -- may this client do IO to the component -- and a component
- * whose pattern was not negotiated with the MDS (LOV_PATTERN_PARITY on a
- * client without lustre.enable_flr_ec) is !lle_valid while still mirroring
+ * whose pattern was not negotiated with the MDS (LOV_PATTERN_PARITY from an
+ * MDS that does not advertise it) is !lle_valid while still mirroring
  * the data.  Skipping such a component here would let the write land
  * without the copy ever being marked stale, so a later resync would not
  * rebuild it.
@@ -408,8 +408,10 @@ static bool lov_find_comp_with_ec(struct lov_io *lio, struct lov_object *lov,
 
 			/* parity component */
 			if (lu_extent_is_overlapped(&ext, lle->lle_extent)) {
-				if (lle->lle_lsme->lsme_flags & LCME_FL_STALE) {
-					/* skip stale parity component */
+				if (!lle->lle_valid) {
+					/* skip parity that is stale, or that
+					 * this client did not negotiate
+					 */
 					parity_lle = NULL;
 					break;
 				}
@@ -1272,7 +1274,8 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 
 			if (lu_extent_is_overlapped(&ext, lle->lle_extent)) {
 				found = true;
-				if (!io->ci_cross_ec && parity_ok &&
+				if (!io->ci_cross_ec && !io->ci_no_ec_rd &&
+				    parity_ok &&
 				    lle->lle_lsme->lsme_dstripe_count != 0)
 					io->ci_cross_ec = 1;
 				break;

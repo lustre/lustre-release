@@ -227,8 +227,7 @@ static struct ll_sb_info *ll_init_sbi(struct lustre_sb_info *lsi)
 	/* setstripe is allowed for all groups by default */
 	sbi->ll_enable_setstripe_gid = MDT_INVALID_GID;
 
-	/* erasure coding is disabled by default */
-	sbi->ll_enable_erasure_coding = 0;
+	sbi->ll_enable_erasure_coding = 1;
 
 	INIT_LIST_HEAD(&sbi->ll_all_quota_list);
 
@@ -489,16 +488,17 @@ static void ll_layout_pattern_types_refresh(struct ll_sb_info *sbi,
 }
 
 /**
- * ll_layout_patterns_check() - refuse a layout this mount cannot use
+ * ll_layout_patterns_check() - refuse a layout this mount should not create
  * @sbi: mounted filesystem
  * @lum: layout from userspace, in host byte order
  * @size: size of @lum in bytes
  *
  * Refuse a component whose pattern the client understands but the MDS did
- * not negotiate for this mount, and any erasure coded component while
- * llite.*.enable_erasure_coding is off.  The MDS would create such a file,
- * but this client could not use or resync those components, so refuse it
- * up front.
+ * not negotiate for this mount.  The MDS would create such a file, but this
+ * client could not use or resync those components, so refuse it up front.
+ * Also refuse any erasure coded component while
+ * llite.*.enable_erasure_coding is off, so an administrator can stop new
+ * EC files from being created.
  *
  * lfs marks parity components with LCME_FL_PARITY and the MDS turns their
  * pattern into LOV_PATTERN_PARITY (lod_comp_set_ec_pattern()), so do the
@@ -506,7 +506,7 @@ static void ll_layout_pattern_types_refresh(struct ll_sb_info *sbi,
  * too short for its own entries, are left to the MDS to reject with its
  * own error.
  *
- * Return: 0 if every component is usable, -EOPNOTSUPP otherwise.
+ * Return: 0 if the layout is allowed, -EOPNOTSUPP otherwise.
  */
 int ll_layout_patterns_check(struct ll_sb_info *sbi,
 			     const struct lov_user_md *lum, size_t size)
@@ -707,12 +707,8 @@ static int client_common_fill_super(struct super_block *sb, char *md, char *dt)
 				   OBD_CONNECT2_ONE_OBJ_SWAP |
 				   OBD_CONNECT2_DNE_INTENT;
 
-	/* always tell the MDS which layout patterns this client handles,
-	 * parity only when enabled here
-	 */
-	data->ocd_layout_pattern_types = LOV_LAYOUT_PATTERN_TYPES_217;
-	if (ll_enable_flr_ec)
-		data->ocd_layout_pattern_types |= LOV_PATTERN_PARITY;
+	data->ocd_layout_pattern_types = LOV_LAYOUT_PATTERN_TYPES_217 |
+					 LOV_PATTERN_PARITY;
 
 	/* connect as a client that predates layout pattern negotiation */
 	if (CFS_FAIL_CHECK(OBD_FAIL_LLITE_NO_FLR_EC)) {

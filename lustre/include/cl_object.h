@@ -2145,6 +2145,8 @@ struct cl_io {
 	 * missing data with ec read.
 	 */
 			     ci_cross_ec:1,
+	/* do not rebuild data from parity, llite.*.enable_erasure_coding=0 */
+			     ci_no_ec_rd:1,
 	/* ci_designated_stripe is valid (0 is a valid index) */
 			     ci_designated_stripe_set:1,
 	/* CIT_LSEEK could not lock an EC stripe, so the stripe attributes

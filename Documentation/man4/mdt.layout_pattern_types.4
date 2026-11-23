@@ -1,4 +1,4 @@
-.TH MDT.LAYOUT_PATTERN_TYPES 4 2026-11-10 "Lustre" "Lustre Kernel Interfaces"
+.TH MDT.LAYOUT_PATTERN_TYPES 4 2026-12-04 "Lustre" "Lustre Kernel Interfaces"
 .SH NAME
 mdt.layout_pattern_types \- file layout pattern types advertised to clients
 .SH SYNOPSIS
@@ -24,12 +24,12 @@ is always present for MDT devices.
 .TP
 .B Default
 .br
-.RB layout_pattern_types= raid0,mdt,overstriped,hole,released
+.RB layout_pattern_types= raid0,parity,mdt,overstriped,hole,released
 .TP
 .B Valid Values
 .br
-.BR raid0 ", " mdt ", " overstriped ", " hole ", " released ,
-.BR parity ", " all ", " default ", " none
+.BR raid0 ", " parity ", " mdt ", " overstriped ", " hole ", " released ,
+.BR all ", " default ", " none
 .SH DESCRIPTION
 The comma-separated list
 .I TYPES
@@ -69,8 +69,8 @@ The value
 .B all
 enables every type this MDT supports,
 .B default
-restores the list the MDT starts up with (see
-.BR MODULES ),
+restores the list the MDT starts up with, which includes
+.BR parity ,
 and
 .B none
 reverts to the mandatory baseline.
@@ -82,13 +82,6 @@ This parameter is in the following modules:
 .EX
 .B mdt.*.layout_pattern_types
 .EE
-The value an MDT starts up with comes from the
-.B mdt_enable_flr_ec
-parameter of the
-.B mdt
-module, which adds
-.B parity
-when set and is off by default.
 .SH CAVEATS
 The list is negotiated when a client connects and again on every
 reconnect, so a change reaches mounted clients the next time they
@@ -100,9 +93,7 @@ only and applies it to files on every MDT.  Setting the parameter on
 another MDT has no effect on clients, so keep the MDTs in agreement by
 setting it on all of them at once, as in the persistent example below.
 A persistent setting also reaches an MDT added later, which otherwise
-starts from its own
-.B mdt_enable_flr_ec
-default.
+starts with the default list.
 .PP
 Removing a type does not change files that already use it.  On a client
 that connects afterwards those components are unusable: reading such a
@@ -118,11 +109,11 @@ also stops the clients that reconnect afterwards from creating EC files.
 The MDT itself does not enforce the list: a client that did not negotiate,
 such as one older than 2.18, can still create an EC layout on request.
 .SH EXAMPLES
-Advertise EC (parity) layouts on all MDTs of the
+Stop advertising EC (parity) layouts on all MDTs of the
 .B testfs
 filesystem, persistently:
 .EX
-.RB "mgs# " "lctl set_param -P mdt.testfs-*.layout_pattern_types=+parity"
+.RB "mgs# " "lctl set_param -P mdt.testfs-*.layout_pattern_types=-parity"
 .EE
 Stop advertising EC layouts to clients until MDT0000 restarts, since
 clients take the list from MDT0000:
@@ -138,7 +129,7 @@ filesystem package since release 2.18.0.
 .\" Added in commit v2_17_60
 .SH SEE ALSO
 .BR lfs-mirror-create (1),
+.BR llite.enable_erasure_coding (4),
 .BR lov.layout_pattern_types (4),
-.BR lustre.enable_flr_ec (4),
 .BR lctl-get_param (8),
 .BR lctl-set_param (8)

@@ -6788,21 +6788,7 @@ create_mirror:
 	}
 
 	/* Validate EC options */
-#if LUSTRE_VERSION_CODE >= OBD_OCD_VERSION(2, 18, 53, 0)
-#error "Remove LFS_EC_OK check after 2.18 release"
-#endif
 	if (lsa.lsa_has_ec) {
-		static bool ec_warning_printed;
-
-		if (!ec_warning_printed &&
-		    getenv("LFS_EC_OK") == NULL) {
-			fprintf(stderr,
-				"WARNING: Erasure coding implementation is incomplete and not yet intended for production use. This message will be removed once erasure coding is complete. To turn on erasure coding support, set LFS_EC_OK=yes to acknowledge this limitation.\n");
-			ec_warning_printed = true;
-			result = -EOPNOTSUPP;
-			goto error;
-		}
-
 		if (foreign_mode) {
 			fprintf(stderr,
 				"error: %s: --ec cannot be used with --foreign\n",

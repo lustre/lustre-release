@@ -1,0 +1,97 @@
+.TH LLITE.ENABLE_ERASURE_CODING 4 2026-12-04 "Lustre" "Lustre Kernel Interfaces"
+.SH NAME
+llite.enable_erasure_coding \- create and rebuild erasure coded files
+.SH SYNOPSIS
+.SY
+.RI "lctl get_param llite." FSNAME *.enable_erasure_coding
+.SY
+.RI "lctl set_param llite." FSNAME *.enable_erasure_coding= ENABLE
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per local filesystem mountpoint.
+.TP
+.B Config
+.br
+.B enable_erasure_coding
+is always present for client mountpoints.
+.TP
+.B Default
+.br
+.RB enable_erasure_coding= 1
+.TP
+.B Valid Range
+.br
+.RB enable_erasure_coding= 0
+.br
+.RB enable_erasure_coding= 1
+.SH DESCRIPTION
+Whether this client creates erasure coded (EC) FLR files on this filesystem
+and rebuilds their data from parity, see
+.BR lfs-mirror-create (1).
+When it is 0, requesting an EC layout or adding an EC mirror fails, and
+a read that needs an unavailable OST is not rebuilt from the parity
+components: it reads another mirror, or waits for the OST to come back, as
+for a file without parity.
+A file created in a directory whose default layout is erasure coded still
+gets that layout, since the MDS applies the default.
+EC files can still be read and written, and
+.BR lfs-mirror-resync (1)
+still rebuilds their parity.
+.PP
+The setting does not change what the client negotiates with the MDS.  It
+still negotiates
+.B parity
+when the MDS advertises it in
+.BR mdt.layout_pattern_types (4),
+so it can use the EC files that other clients create.
+Turning it off, for instance if a problem is found with erasure coding,
+stops the client from depending on EC without unmounting.
+Removing
+.B parity
+from
+.BR mdt.layout_pattern_types (4)
+instead also stops clients from rebuilding data from, or resyncing, the
+parity of existing EC files.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.enable_erasure_coding
+.EE
+.SH CAVEATS
+A change takes effect at once for new files and new reads.
+The value goes back to the default when the filesystem is remounted,
+unless it is set persistently with
+.BR "lctl set_param -P" ,
+which applies when the client mounts.
+.SH EXAMPLES
+Stop all clients of the
+.B testfs
+filesystem from creating and rebuilding EC files, persistently:
+.EX
+.RB "mgs# " "lctl set_param -P llite.testfs-*.enable_erasure_coding=0"
+.EE
+Turn it on again on one client until it remounts:
+.EX
+.RB "client# " "lctl set_param llite.testfs-*.enable_erasure_coding=1"
+.EE
+.SH AVAILABILITY
+The
+.B llite.enable_erasure_coding
+parameter is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_50-179-g66725dcce802
+.SH SEE ALSO
+.BR lfs-mirror-create (1),
+.BR lfs-mirror-resync (1),
+.BR lov.layout_pattern_types (4),
+.BR mdt.layout_pattern_types (4),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

@@ -978,7 +978,7 @@ test_0n() {
 	$LFS migrate --no-resync -c 1 $tf &&
 		error "migrate --no-resync succeeded"
 	for ec_opts in "-N --ec 1+1" "--ec 1+1" "--mirror-id 1 --ec 1+1"; do
-		LFS_EC_OK=yes $mirror_cmd $ec_opts --no-resync $tf 2>&1 |
+		$mirror_cmd $ec_opts --no-resync $tf 2>&1 |
 			grep "cannot be specified with --ec" ||
 			error "--no-resync with '$ec_opts' not rejected"
 	done

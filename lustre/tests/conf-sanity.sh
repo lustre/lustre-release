@@ -13930,21 +13930,6 @@ test_163a() {
 	setupall
 	stack_trap stopall
 
-	# enable parity on both ends as well, see 163e for the baseline.  The
-	# module-load MODOPTS that enable it are unreliable when the modules
-	# are already resident (e.g. loaded by an earlier subtest), so enable
-	# it explicitly at runtime: the MDS must advertise parity, and the
-	# client must request it on its next mount.
-	do_facet mds1 $LCTL set_param mdt.*.layout_pattern_types=+parity ||
-		error "cannot set mdt.*.layout_pattern_types=+parity"
-
-	local flr_ec=lustre.enable_flr_ec
-	local cur=$($LCTL get_param -n --module $flr_ec)
-	[[ -n "$cur" ]] || error "client lacks module parameter $flr_ec"
-	stack_trap "$LCTL set_param --module $flr_ec=$cur"
-	$LCTL set_param --module $flr_ec=1
-	remount_client $MOUNT
-
 	local mdc_pattern=$($LCTL get_param mdc.$FSNAME-MDT0000-*.import |
 			    awk '/layout_pattern_types/ {print $0; exit}')
 
@@ -13979,17 +13964,8 @@ test_163b() {
 	echo "default layout_pattern_types: $pt"
 	[[ "$pt" =~ "raid0" ]] || error "baseline raid0 missing: $pt"
 
-	# the client only gets parity once it requests it; enable it
-	# explicitly rather than relying on the load-time MODOPTS, which are
-	# skipped when the modules are already resident
-	local flr_ec=lustre.enable_flr_ec
-	local cur=$($LCTL get_param -n --module $flr_ec)
-	[[ -n "$cur" ]] || error "client lacks module parameter $flr_ec"
-	stack_trap "$LCTL set_param --module $flr_ec=$cur"
-	$LCTL set_param --module $flr_ec=1
-
 	# parity is the tunable pattern under test; enable it up front so the
-	# starting set does not depend on the mdt_enable_flr_ec default
+	# starting set does not depend on earlier tests
 	do_facet mds1 $LCTL set_param $pt_param=+parity
 	stack_trap "do_facet mds1 $LCTL set_param $pt_param=+parity"
 	pt=$(do_facet mds1 $LCTL get_param -n $pt_param)
@@ -14024,18 +14000,13 @@ test_163b() {
 	do_facet mds1 $LCTL set_param $pt_param=+bogus &&
 		error "unknown pattern token was accepted"
 
-	# default is the list the MDT starts with
-	local seed=$(do_facet mds1 \
-		cat /sys/module/mdt/parameters/mdt_enable_flr_ec)
+	# default is the list the MDT starts with, parity included
+	do_facet mds1 $LCTL set_param $pt_param=-parity
 	do_facet mds1 $LCTL set_param $pt_param=default
 	pt=$(do_facet mds1 $LCTL get_param -n $pt_param)
-	echo "after default, mdt_enable_flr_ec=$seed: $pt"
+	echo "after default: $pt"
 	[[ "$pt" =~ "raid0" ]] || error "default lost the baseline: $pt"
-	if (( seed )); then
-		[[ "$pt" =~ "parity" ]] || error "default lacks parity: $pt"
-	else
-		[[ "$pt" =~ "parity" ]] && error "default has parity: $pt"
-	fi
+	[[ "$pt" =~ "parity" ]] || error "default lacks parity: $pt"
 
 	# re-enabling parity restores the advertised set end-to-end
 	do_facet mds1 $LCTL set_param $pt_param=+parity
@@ -14062,7 +14033,7 @@ test_163b() {
 	mkdir_on_mdt0 $DIR/$tdir
 	local tf=$DIR/$tdir/$tfile
 
-	LFS_EC_OK=yes $LFS setstripe -E -1 -c 2 --ec 2+1 $tf ||
+	$LFS setstripe -E -1 -c 2 --ec 2+1 $tf ||
 		error "cannot create EC file"
 	dd if=/dev/urandom of=$tf bs=1M count=4 || error "write failed"
 	local sum
@@ -14090,8 +14061,7 @@ test_163b() {
 	# check the refusal.
 	local out
 
-	out=$(LFS_EC_OK=yes $LFS setstripe -E -1 -c 2 --ec 2+1 \
-		$tf.noparity 2>&1) &&
+	out=$($LFS setstripe -E -1 -c 2 --ec 2+1 $tf.noparity 2>&1) &&
 		error "EC file created without parity negotiated"
 	echo "setstripe without parity: $out"
 	$LFS getstripe -v $tf.noparity 2>/dev/null |
@@ -14117,14 +14087,6 @@ test_163b() {
 	echo "after +parity + reconnect: $supp"
 	[[ "$supp" =~ "parity" ]] ||
 		error "parity not renegotiated after reconnect: $supp"
-
-	# EC disabled on the client entirely (the production default):
-	# opening the EC file must not crash in lov_init_raid0 and must
-	# return valid data
-	$LCTL set_param --module $flr_ec=0
-	remount_client $MOUNT
-	[[ "$(md5sum < $tf)" == "$sum" ]] ||
-		error "content differs with $flr_ec=0"
 }
 run_test 163b "layout_pattern_types tunes what clients negotiate and create"
 
@@ -14153,16 +14115,9 @@ test_163c() {
 	pt=$(do_facet mds1 $LCTL get_param -n $pt_param)
 	[[ -n "$pt" ]] || error "MDS lacks $pt_param"
 
-	local flr_ec=lustre.enable_flr_ec
-	local cur=$($LCTL get_param -n --module $flr_ec)
-	[[ -n "$cur" ]] || error "client lacks module parameter $flr_ec"
-	stack_trap "$LCTL set_param --module $flr_ec=$cur"
-
 	# create the file from a client that negotiated parity
 	do_facet mds1 $LCTL set_param $pt_param=+parity
 	stack_trap "do_facet mds1 $LCTL set_param $pt_param=+parity"
-	$LCTL set_param --module $flr_ec=1
-	remount_client $MOUNT
 	$LCTL set_param llite.*.enable_erasure_coding=1
 
 	local supp=$($LCTL get_param -n \
@@ -14176,10 +14131,10 @@ test_163c() {
 	local ids
 	local id
 
-	LFS_EC_OK=yes $LFS setstripe -E 8M -E -1 --ec 2+1 $tf ||
+	$LFS setstripe -E 8M -E -1 --ec 2+1 $tf ||
 		error "cannot create EC file"
 	# and one whose later components are not instantiated yet
-	LFS_EC_OK=yes $LFS setstripe -E 1M -E 2M -E -1 --ec 2+1 $tf.3 ||
+	$LFS setstripe -E 1M -E 2M -E -1 --ec 2+1 $tf.3 ||
 		error "cannot create EC file $tf.3"
 
 	# Both data components must be instantiated before the writes
@@ -14209,16 +14164,18 @@ test_163c() {
 	mount_client $MOUNT2 || error "mount $MOUNT2 failed"
 	local tf2=$DIR2/$tdir/$tfile
 
-	# A stock client does not request parity, so it cannot use the
+	# A client before 2.18 does not request parity, so it cannot use the
 	# parity components, but writes from it must still invalidate them
-	$LCTL set_param --module $flr_ec=0
+	#define OBD_FAIL_LLITE_NO_FLR_EC	0x140d
+	$LCTL set_param fail_loc=0x140d
 	remount_client $MOUNT
+	$LCTL set_param fail_loc=0
 	local lov=lov.$FSNAME-clilov-$($LFS getname -i $MOUNT)
 
 	supp=$($LCTL get_param -n $lov.layout_pattern_types)
 	echo "un-negotiated client: $supp"
 	[[ "$supp" =~ parity ]] &&
-		error "parity still negotiated with $flr_ec=0: $supp"
+		error "parity negotiated without the client asking: $supp"
 	$LFS getstripe $tf | grep -q parity &&
 		error "parity visible to a client that did not request it"
 
@@ -14317,21 +14274,16 @@ test_163e() {
 	stack_trap stopall
 
 	local pt_param=mdt.$FSNAME-MDT0000.layout_pattern_types
-	local flr_ec=lustre.enable_flr_ec
-	local cur=$($LCTL get_param -n --module $flr_ec)
 	local tf=$DIR/$tfile
 	local mdcdev
 	local pass
 	local pt
 	local imp
 
-	[[ -n "$cur" ]] || error "client lacks module parameter $flr_ec"
 	pt=$(do_facet mds1 $LCTL get_param -n $pt_param)
 	[[ -n "$pt" ]] || error "MDS lacks $pt_param"
 
-	# EC is off on both ends, as it is by default
-	stack_trap "$LCTL set_param --module $flr_ec=$cur"
-	$LCTL set_param --module $flr_ec=0
+	# EC is turned off on the MDS
 	stack_trap "do_facet mds1 $LCTL set_param $pt_param=$pt"
 	do_facet mds1 $LCTL set_param $pt_param=-parity
 	[[ "$(do_facet mds1 $LCTL get_param -n $pt_param)" =~ "parity" ]] &&
@@ -14370,6 +14322,55 @@ test_163e() {
 	}
 }
 run_test 163e "layout patterns are negotiated with EC disabled"
+
+test_163f() {
+	(( $MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for EC on by default"
+	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs for EC"
+
+	setupall
+	stack_trap stopall
+
+	local pt_param=mdt.$FSNAME-MDT0000.layout_pattern_types
+	local supp_param=lov.$FSNAME-clilov-*.layout_pattern_types
+	local ec_param=llite.$FSNAME-*.enable_erasure_coding
+	local tf=$DIR/$tfile
+	local supp
+
+	# EC is on by default at both ends
+	[[ "$($LCTL get_param -n $ec_param)" == 1 ]] ||
+		error "$ec_param is not on by default"
+	[[ "$(do_facet mds1 $LCTL get_param -n $pt_param)" =~ parity ]] ||
+		error "parity is not on by default on the MDS"
+	supp=$($LCTL get_param -n $supp_param)
+	[[ "$supp" =~ parity ]] || error "parity not negotiated: $supp"
+	stack_trap "rm -f $tf $tf.off $tf.on"
+	$LFS setstripe -E -1 -c 2 --ec 2+1 $tf || error "cannot create $tf"
+	dd if=/dev/urandom of=$tf bs=1M count=2 || error "cannot write $tf"
+
+	# off from the MGS: the client refuses new EC layouts from mount on,
+	# but still negotiates parity so that it can use existing EC files
+	do_facet mgs $LCTL set_param -P $ec_param=0 ||
+		error "cannot set -P $ec_param=0"
+	stack_trap "do_facet mgs $LCTL set_param -P -d $ec_param || true"
+	wait_update $HOSTNAME "$LCTL get_param -n $ec_param" 0 ||
+		error "$ec_param not set to 0 from the MGS"
+	remount_client $MOUNT
+	[[ "$($LCTL get_param -n $ec_param)" == 0 ]] ||
+		error "$ec_param not 0 at mount"
+	supp=$($LCTL get_param -n $supp_param)
+	echo "with $ec_param=0: $supp"
+	[[ "$supp" =~ parity ]] || error "parity not negotiated: $supp"
+	$LFS setstripe -E -1 -c 2 --ec 2+1 $tf.off &&
+		error "EC file created with $ec_param=0"
+	cat $tf > /dev/null || error "cannot read $tf with $ec_param=0"
+
+	# and on again at runtime
+	$LCTL set_param $ec_param=1
+	$LFS setstripe -E -1 -c 2 --ec 2+1 $tf.on ||
+		error "cannot create EC file with $ec_param=1"
+}
+run_test 163f "enable_erasure_coding stops EC creation, not negotiation"
 
 cleanup_164() {
 	# Ensure all test mounts are cleaned up

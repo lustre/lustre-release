@@ -1158,7 +1158,6 @@ struct ll_readahead_work {
 };
 
 extern struct kmem_cache *ll_file_data_slab;
-extern unsigned int ll_enable_flr_ec;
 struct lustre_handle;
 struct ll_file_data {
 	struct file			*fd_file;

@@ -9610,8 +9610,6 @@ test_66d() {
 	ec_enable=$($LCTL get_param -n llite.*.enable_erasure_coding | head -1)
 	$LCTL set_param llite.*.enable_erasure_coding=1
 	stack_trap "$LCTL set_param llite.*.enable_erasure_coding=$ec_enable"
-	export LFS_EC_OK=yes
-	stack_trap "unset LFS_EC_OK"
 
 	# EC parity resync with the key covers the ciphertext of the whole
 	# last encryption unit, as stored on the OSTs

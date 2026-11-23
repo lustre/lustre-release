@@ -1,0 +1,64 @@
+# ---
+# summary: EC read does not use parity that is not negotiated
+# jira: LU-12187
+# description: >
+#   An MDS with layout_pattern_types=-parity does not negotiate parity
+#   with a client that asks for it, but still sends the client its EC
+#   files with their parity components.  The client cannot use that
+#   parity.  After a read error from a data OST, a read of such a file
+#   tried to rebuild the data from the parity anyway, and failed with
+#   -EIO in lov_ecio_add_parity_sub() instead of reading the data again.
+# keywords: [lov, ec, flr]
+# duration: 20
+# requires:
+#   ostcount: 3
+#   mds1_version: v2_17_62-70-ge7756552f182
+#   reason: mdt.*.layout_pattern_types
+# modifies: [mount, tunables, fail_loc]
+# observes: []
+# ...
+
+test_29f() {
+	enable_ec
+
+	local pt_param=mdt.$FSNAME-MDT0000.layout_pattern_types
+	local tf=$DIR/$tfile
+	local sum got supp ost mode iflag saved
+
+	stack_trap "rm -f $tf"
+	# one stripe of data, so that every read goes to the same OST
+	$LFS setstripe -E -1 -S 1M -c 2 --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 || error "write failed"
+	$LFS mirror resync $tf || error "resync failed"
+	verify_flr_state $tf "ro"
+	sum=$(md5sum < $tf)
+	ost=$($LFS getstripe $tf | awk '/l_ost_idx:/ { print $5; exit }' |
+		tr -d ',')
+	(( ost < 16 )) || skip "OST index $ost over fault mask"
+
+	# the parity is in sync, but this client did not negotiate it with
+	# the MDS, so it sees the parity and must not use it
+	do_facet mds1 $LCTL set_param $pt_param=-parity
+	stack_trap "do_facet mds1 $LCTL set_param $pt_param=+parity; \
+		remount_client $MOUNT"
+	remount_client $MOUNT
+	supp=$($LCTL get_param -n lov.$FSNAME-clilov-*.layout_pattern_types)
+	[[ "$supp" =~ parity ]] && error "parity negotiated after -parity"
+
+	# let a read error reach the LOV layer instead of being resent
+	saved=$($LCTL get_param -n osc.*.resend_count | head -n1)
+	$LCTL set_param -n osc.*.resend_count=1
+	stack_trap "$LCTL set_param -n osc.*.resend_count=$saved"
+	for mode in buffered direct; do
+		iflag=""
+		[[ $mode == direct ]] && iflag="iflag=direct"
+		cancel_lru_locks osc
+		#define OBD_FAIL_OST_BRW_READ_BULK	0x20f
+		do_nodes "$(osts_nodes)" $LCTL set_param -n \
+			fail_loc=0x8000020f fail_val=$((0x10000 | (1 << ost)))
+		got=$(dd if=$tf bs=1M $iflag 2> /dev/null | md5sum)
+		[[ "$got" == "$sum" ]] ||
+			error "$mode read failed after a read error on OST$ost"
+	done
+}

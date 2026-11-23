@@ -1250,7 +1250,6 @@ load_modules_local() {
 		fi
 		load_module mgs/mgs
 		load_module mdd/mdd
-		MODOPTS_MDT=${MODOPTS_MDT:-"mdt_enable_flr_ec=1"}
 		load_module mdt/mdt
 		# don't fail if ost module doesn't exist
 		load_module ost/ost 2>/dev/null || true;
@@ -1259,7 +1258,6 @@ load_modules_local() {
 		load_module osp/osp
 	fi
 
-	MODOPTS_LUSTRE=${MODOPTS_LUSTRE:-"enable_flr_ec=1"}
 	load_module llite/lustre
 
 	# 'mount' doesn't look in $PATH, it hard-codes /sbin/mount.$FSTYPE
@@ -2119,25 +2117,6 @@ set_spl_panic() {
 }
 
 #
-# Turn on FLR EC on an MDT so that its clients can negotiate the parity
-# layout pattern. load_modules_local() passes mdt_enable_flr_ec=1
-# to mdt.ko, but that only reaches the nodes it runs on; a remote MDS
-# loads mdt.ko from the target mount with the default of 0 unless
-# LOAD_MODULES_REMOTE is set. mdt_enable_flr_ec only seeds
-# mdt.*.layout_pattern_types when an MDT starts, so also enable parity
-# on the MDT just mounted. This runs from mount_facet(), before the
-# clients mount.
-#
-set_mdt_flr_ec() {
-	local facet=$1
-	local param=/sys/module/mdt/parameters/mdt_enable_flr_ec
-
-	do_facet $facet "[[ ! -w $param ]] || echo 1 > $param"
-	do_facet $facet "$LCTL set_param mdt.*.layout_pattern_types=+parity" \
-		>/dev/null 2>&1 || true
-}
-
-#
 # Create ZFS storage pool.
 #
 create_zpool() {
@@ -2880,7 +2859,6 @@ mount_facet() {
 	fi
 
 	set_default_debug_facet $facet
-	[[ $node_type == MDS ]] && set_mdt_flr_ec $facet
 
 	if [[ $opts =~ .*nosvc.* ]]; then
 		echo "Start $dm_dev without service"
@@ -6307,16 +6285,13 @@ remount_client()
 
 # Establish EC layout pattern negotiation for tests that need it.
 #
-# Negotiation only happens at connect time: the MDS must advertise parity
-# in mdt.*.layout_pattern_types and the client must request it (module
-# param enable_flr_ec).  The module-load MODOPTS defaults that
-# enable both are unreliable when the modules are already resident,
-# MODOPTS_* is preset in the environment, or the server modules are loaded
-# by mount rather than by the test framework (LOAD_MODULES_REMOTE=false,
-# as in autotest), so enable both ends at runtime and remount the client
-# to renegotiate.  See conf-sanity test_163a.
+# Parity is negotiated at connect time when the MDS advertises it in
+# mdt.*.layout_pattern_types, and EC files are only created by a client
+# with llite.*.enable_erasure_coding set.  Both are on by default, but a
+# test or the site may have turned either off, so enable both, and remount
+# the client to renegotiate if parity is missing.  See conf-sanity 163a.
 #
-# With "restore", put the MDTs and the client module parameter back when
+# With "restore", put the MDTs and the client parameter back when
 # the calling test ends.  Only use it inside a test: a suite-level EXIT
 # trap also runs at the end of every test that calls stack_trap.
 #
@@ -6326,7 +6301,7 @@ remount_client()
 try_pattern_negotiation() {
 	local restore=$1
 	local param=lov.$FSNAME-clilov-*.layout_pattern_types
-	local flr_ec=lustre.enable_flr_ec
+	local ec_param=llite.$FSNAME-*.enable_erasure_coding
 	local supp pt cur no_parity
 
 	supp=$($LCTL get_param -n $param 2>/dev/null) || true
@@ -6359,18 +6334,17 @@ try_pattern_negotiation() {
 			error "parity not enabled on all MDTs: $pt"
 	fi
 
-	# client side: request parity on every later connect too,
-	# since the caller may remount after the fast path below
-	cur=$($LCTL get_param -n --module $flr_ec 2>/dev/null) || true
+	# client side: needed to create EC files, a remount resets it to
+	# the default or the "set_param -P" value
+	cur=$($LCTL get_param -n $ec_param 2>/dev/null | head -n1) || true
 	if [[ -z "$cur" ]]; then
-		echo "client does not support module param $flr_ec"
+		echo "client does not support $ec_param"
 		return 1
 	fi
 	if (( cur != 1 )); then
 		[[ "$restore" != "restore" ]] || stack_trap \
-			"$LCTL set_param --module $flr_ec=$cur || true" EXIT
-		$LCTL set_param --module $flr_ec=1 ||
-			error "cannot set module param $flr_ec=1"
+			"$LCTL set_param $ec_param=$cur || true"
+		$LCTL set_param $ec_param=1 || error "cannot set $ec_param=1"
 	fi
 
 	# fast path: every client mount already negotiated parity
@@ -6379,7 +6353,7 @@ try_pattern_negotiation() {
 		return 0
 	fi
 
-	# enable_flr_ec is read at mount time, so remount to renegotiate
+	# parity is negotiated at connect time, so remount to renegotiate
 	remount_client $MOUNT
 	if is_mounted $MOUNT2; then
 		remount_client $MOUNT2
