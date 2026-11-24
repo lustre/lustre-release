@@ -393,7 +393,11 @@ void osc_page_touch_at(const struct lu_env *env, struct cl_object *obj,
 	       loi->loi_lvb.lvb_size);
 
 	attr->cat_mtime = attr->cat_ctime = ktime_get_real_seconds();
-	valid = CAT_MTIME | CAT_CTIME;
+	valid = 0;
+	if (attr->cat_mtime != loi->loi_lvb.lvb_mtime)
+		valid |= CAT_MTIME;
+	if (attr->cat_ctime != loi->loi_lvb.lvb_ctime)
+		valid |= CAT_CTIME;
 	if (kms > loi->loi_kms) {
 		attr->cat_kms = kms;
 		valid |= CAT_KMS;
@@ -402,10 +406,39 @@ void osc_page_touch_at(const struct lu_env *env, struct cl_object *obj,
 		attr->cat_size = kms;
 		valid |= CAT_SIZE;
 	}
-	cl_object_attr_update(env, obj, attr, valid);
+	if (valid)
+		cl_object_attr_update(env, obj, attr, valid);
 	cl_object_attr_unlock(obj);
 
 	EXIT;
+}
+
+/**
+ * osc_io_commit_batch() - Publish attributes and release committed pages
+ * @env: execution environment
+ * @io: client I/O
+ * @osc: object receiving the pages
+ * @to: exclusive end within the last page
+ * @cb: callback that releases the pages
+ *
+ * The batch is ordered by object offset.  Publish its end before the callback
+ * makes the pages available to writeback and glimpse callbacks.
+ */
+void osc_io_commit_batch(const struct lu_env *env, struct cl_io *io,
+			 struct osc_object *osc, size_t to, cl_commit_cbt cb)
+{
+	struct cl_page_batch *batch = &osc_env_info(env)->oti_cl_batch;
+	struct osc_page *opg;
+	unsigned int count;
+
+	count = cl_page_batch_count(batch);
+	if (!count)
+		return;
+
+	opg = osc_cl_page_osc(cl_page_batch_at(batch, count - 1), osc);
+	osc_page_touch_at(env, osc2cl(osc), osc_index(opg), to);
+	cb(env, io, batch);
+	cl_page_batch_reinit(batch);
 }
 
 int osc_io_commit_async(const struct lu_env *env,
@@ -420,6 +453,7 @@ int osc_io_commit_async(const struct lu_env *env,
 	struct cl_page *last_page;
 	struct osc_page *opg;
 	struct cl_page_batch *cl_batch = &osc_env_info(env)->oti_cl_batch;
+	size_t batch_to = PAGE_SIZE;
 	int result = 0;
 
 	ENTRY;
@@ -464,16 +498,12 @@ int osc_io_commit_async(const struct lu_env *env,
 				break;
 		}
 
-		osc_page_touch_at(env, osc2cl(osc), osc_index(opg),
-				  cl_page == last_page ? to : PAGE_SIZE);
-
+		batch_to = cl_page == last_page ? to : PAGE_SIZE;
 		cl_page_list_del(env, qin, cl_page, true);
 
 		/* if there are no more slots, do the callback & reinit */
-		if (!cl_page_batch_add(cl_batch, cl_page)) {
-			(*cb)(env, io, cl_batch);
-			cl_page_batch_reinit(cl_batch);
-		}
+		if (!cl_page_batch_add(cl_batch, cl_page))
+			osc_io_commit_batch(env, io, osc, batch_to, cb);
 	}
 	/* The shrink interval is in seconds, so we can update it once per
 	 * write, rather than once per page.
@@ -482,8 +512,7 @@ int osc_io_commit_async(const struct lu_env *env,
 
 
 	/* Clean up any partially full folio_batches */
-	if (cl_page_batch_count(cl_batch) != 0)
-		(*cb)(env, io, cl_batch);
+	osc_io_commit_batch(env, io, osc, batch_to, cb);
 
 	/* Can't access these pages any more. Page can be in transfer and
 	 * complete at any time. */

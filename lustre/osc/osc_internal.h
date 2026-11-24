@@ -131,6 +131,8 @@ void osc_dec_unstable_pages(struct ptlrpc_request *req);
 bool osc_over_unstable_soft_limit(struct client_obd *cli);
 void osc_page_touch_at(const struct lu_env *env, struct cl_object *obj,
 		       pgoff_t idx, size_t to);
+void osc_io_commit_batch(const struct lu_env *env, struct cl_io *io,
+			 struct osc_object *osc, size_t to, cl_commit_cbt cb);
 
 struct ldlm_lock *osc_obj_dlmlock_at_pgoff(const struct lu_env *env,
 					   struct osc_object *obj,

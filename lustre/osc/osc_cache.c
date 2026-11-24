@@ -2560,7 +2560,6 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 	struct osc_extent *ext = NULL;
 	struct osc_async_page *oap = &ops->ops_oap;
 	struct client_obd *cli = osc_cli(osc);
-	struct cl_page_batch *cl_batch = &osc_env_info(env)->oti_cl_batch;
 	pgoff_t index;
 	unsigned int tmp;
 	unsigned int grants = 0;
@@ -2696,10 +2695,7 @@ int osc_queue_async_io(const struct lu_env *env, struct cl_io *io,
 		 * or osc_extent_find(), so we must mark dirty & unlock
 		 * any pages in the write commit folio_batch.
 		 */
-		if (cl_page_batch_count(cl_batch)) {
-			cb(env, io, cl_batch);
-			cl_page_batch_reinit(cl_batch);
-		}
+		osc_io_commit_batch(env, io, osc, PAGE_SIZE, cb);
 
 		if (grants == 0) {
 			rc = osc_enter_cache(env, cli, osc, oap, tmp);
