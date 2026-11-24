@@ -271,6 +271,20 @@ setup_loopdev() {
 	stack_trap "umount_loopdev $facet $mntpt" EXIT
 }
 
+# Skip when the agent kernel lacks the quota format module (ext4 loop
+# device quotas need quota_v2, which some distro kernels ship separately).
+quotaon_or_skip() {
+	local ug=$1
+	local mntpt=$2
+	local out
+
+	out=$(do_facet $SINGLEAGT quotaon -$ug $mntpt 2>&1) && return 0
+	echo "$out"
+	[[ "$out" != *"format not supported in kernel"* ]] ||
+		skip_env "quota format not supported on $SINGLEAGT"
+	error "quotaon -$ug $mntpt failed"
+}
+
 setup_loopdev_project() {
 	local facet=$1
 	local file=$2
@@ -290,8 +304,11 @@ setup_loopdev_project() {
 		do_facet $facet "tune2fs -O ^metadata_csum_seed $file" ||
 		error "failed to turn off metadata_csum_seed feature"
 	do_facet $facet file $file
-	do_facet $facet mount -t ext4 -o loop,prjquota $file $mntpt ||
+	if ! do_facet $facet mount -t ext4 -o loop,prjquota $file $mntpt; then
+		do_facet $facet modprobe -n quota_v2 &> /dev/null ||
+			skip_env "quota_v2 not available on $facet"
 		error "mount -o loop,prjquota $file $mntpt failed"
+	fi
 	stack_trap "umount_loopdev $facet $mntpt" EXIT
 	do_facet $facet mount | grep $mntpt
 }
@@ -1222,8 +1239,7 @@ test_usrgrp_quota() {
 	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
 	do_facet $SINGLEAGT quotacheck -c$ug $mntpt ||
 		error "quotacheck -c$ug $mntpt failed"
-	do_facet $SINGLEAGT quotaon -$ug $mntpt ||
-		error "quotaon -$ug $mntpt failed"
+	quotaon_or_skip $ug $mntpt
 	do_facet $SINGLEAGT setquota -$ug $id 0 20480 0 0 $mntpt ||
 		error "setquota -$ug $id on $mntpt failed"
 	do_facet $SINGLEAGT repquota -${ug}vs $mntpt
@@ -1306,8 +1322,7 @@ test_usrgrp_edquot() {
 	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
 	do_facet $SINGLEAGT quotacheck -c$ug $mntpt ||
 		error "quotacheck -c$ug $mntpt failed"
-	do_facet $SINGLEAGT quotaon -$ug $mntpt ||
-		error "quotaon -$ug $mntpt failed"
+	quotaon_or_skip $ug $mntpt
 	do_facet $SINGLEAGT setquota -$ug $id 0 4096 0 0 $mntpt ||
 		error "setquota -$ug $id on $mntpt failed"
 	do_facet $SINGLEAGT repquota -${ug}vs $mntpt
