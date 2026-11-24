@@ -4730,7 +4730,7 @@ test_27b() {
 }
 run_test 27b "LFSCK can recreate the lost remote parent directory as orphan"
 
-test_28() {
+test_28a() {
 	[ $MDSCOUNT -lt 2 ] && skip "needs >= 2 MDTs"
 	(( $MDS1_VERSION > $(version_code 2.6.50) )) ||
 		skip "MDS older than 2.6.50, LU-5506"
@@ -4824,7 +4824,62 @@ test_28() {
 	[ $repaired -eq 0 ] ||
 		error "(11) Expect 0 fixed on mds2, but got: $repaired"
 }
-run_test 28 "Skip the failed MDT(s) when handle orphan MDT-objects"
+run_test 28a "Skip the failed MDT(s) when handle orphan MDT-objects"
+
+ns_status() {
+	do_facet $1 $LCTL get_param -n mdd.$(facet_svc $1).lfsck_namespace |
+		awk "/^$2:/ { print \$2 }"
+}
+
+test_28b() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( MDS1_VERSION > $(version_code 2.17.62) )) ||
+		skip "Need MDS version newer than 2.17.62 for partial restart"
+
+	check_mount_and_prep
+	$LFS mkdir -i 0 $DIR/$tdir/d1 || error "(0.1) Fail to mkdir d1"
+	$LFS mkdir -i 1 $DIR/$tdir/d1/a1 || error "(0.2) Fail to mkdir d1/a1"
+	$LFS mkdir -i 1 $DIR/$tdir/d2 || error "(0.3) Fail to mkdir d2"
+	$LFS mkdir -i 0 $DIR/$tdir/d2/a1 || error "(0.4) Fail to mkdir d2/a1"
+
+	echo "MDT0001 fails the requests of MDT0000, whose LFSCK is partial"
+	#define OBD_FAIL_LFSCK_BAD_NETWORK	0x161c
+	do_facet mds2 $LCTL set_param fail_loc=0x161c fail_val=0
+	stack_trap "do_facet mds2 $LCTL set_param fail_loc=0 fail_val=0"
+	$START_NAMESPACE -r -A || error "(1) Fail to start namespace LFSCK"
+	wait_update_facet mds1 "$LCTL get_param -n \
+		mdd.$(facet_svc mds1).lfsck_namespace |
+		awk '/^status/ { print \\\$2 }'" "partial" 32 ||
+		error "(2) mds1 is not the expected 'partial'"
+	wait_update_facet mds2 "$LCTL get_param -n \
+		mdd.$(facet_svc mds2).lfsck_namespace |
+		awk '/^status/ { print \\\$2 }'" "completed" 32 ||
+		error "(3) mds2 is not the expected 'completed'"
+	do_facet mds2 $LCTL set_param fail_loc=0 fail_val=0
+
+	local start=$(ns_status mds1 latest_start_time)
+	local i
+
+	echo "remount mds1, whose finished LFSCK must not restart"
+	stop mds1 || error "(4) Fail to stop mds1"
+	start mds1 $(mdsdevname 1) $MDS_MOUNT_OPTS ||
+		error "(5) Fail to start mds1"
+	wait_recovery_complete mds1
+
+	# the MDT resumes a paused or crashed LFSCK when recovery completes
+	for ((i = 0; i < 10; i++)); do
+		(( $(ns_status mds1 latest_start_time) == start )) ||
+			error "(6) LFSCK restarted: $(ns_status mds1 status)"
+		sleep 1
+	done
+	[[ $(ns_status mds1 status) == "partial" ]] ||
+		error "(7) mds1 is $(ns_status mds1 status), not 'partial'"
+
+	echo "start again without reset, which must scan from the beginning"
+	$START_NAMESPACE -A || error "(8) Fail to start namespace LFSCK"
+	wait_all_targets_blocked namespace completed 9
+}
+run_test 28b "a partial namespace LFSCK does not restart on remount"
 
 test_29a() {
 	(( $MDS1_VERSION > $(version_code 2.6.50) )) ||

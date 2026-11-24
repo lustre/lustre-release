@@ -4490,7 +4490,8 @@ static int lfsck_namespace_prep(const struct lu_env *env,
 	int rc;
 
 	rc = lfsck_namespace_load_bitmap(env, com);
-	if (rc != 0 || ns->ln_status == LS_COMPLETED) {
+	if (rc != 0 || ns->ln_status == LS_COMPLETED ||
+	    ns->ln_status == LS_PARTIAL) {
 		rc = lfsck_namespace_reset(env, com, false);
 		if (rc == 0)
 			rc = lfsck_set_param(env, lfsck, lsp->lsp_start, true);
@@ -7181,6 +7182,7 @@ int lfsck_namespace_setup(const struct lu_env *env,
 	case LS_COMPLETED:
 	case LS_FAILED:
 	case LS_STOPPED:
+	case LS_PARTIAL:
 		spin_lock(&lfsck->li_lock);
 		list_add_tail(&com->lc_link, &lfsck->li_list_idle);
 		spin_unlock(&lfsck->li_lock);
@@ -7199,6 +7201,9 @@ int lfsck_namespace_setup(const struct lu_env *env,
 		fallthrough;
 	case LS_PAUSED:
 	case LS_CRASHED:
+	case LS_CO_FAILED:
+	case LS_CO_STOPPED:
+	case LS_CO_PAUSED:
 		spin_lock(&lfsck->li_lock);
 		list_add_tail(&com->lc_link, &lfsck->li_list_scan);
 		list_add_tail(&com->lc_link_dir, &lfsck->li_list_dir);
