@@ -4,7 +4,7 @@ Requires:       kernel-%1
 %endif
 Requires:       %{requires_kmod_name} = %{requires_kmod_version}
 Requires:       ldiskfsprogs >= 1.44.3.wc1
-Requires:       %{name}-osd-ldiskfs-mount = %{version}
+Requires:       %{name}-osd-ldiskfs-mount >= %{requires_release_major_minor}
 Provides:       %{name}-osd = %{version}
 Provides:       lustre-osd = %{version}
 Obsoletes:      %{name}-ldiskfs < %{version}

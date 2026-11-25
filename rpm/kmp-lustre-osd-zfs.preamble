@@ -2,7 +2,7 @@ License:        GPL-2.0-only
 %if 0%{?suse_version} > 1
 Requires:       kernel-%1
 %endif
-Requires:       %{name}-osd-zfs-mount = %{version}
+Requires:       %{name}-osd-zfs-mount >= %{requires_release_major_minor}
 %if 0%{confzfsdobjpath} != 0
 BuildRequires:  kmod-zfs-devel
 %endif

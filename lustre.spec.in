@@ -421,7 +421,7 @@ Requires: zfs
 Requires: %{requires_kmod_osd_zfs_name}
 Provides: %{name}-osd-mount = %{version}
 Provides: %{name}-osd-zfs-mount = %{version}
-Requires: %{name}-osd-zfs = %{version}
+Requires: %{name}-osd-zfs >= %{requires_release_major_minor}
 
 %description osd-zfs-mount
 Provide a shared library (dso) that can be loaded into various
@@ -444,7 +444,7 @@ Provides: %{name}-osd-mount = %{version}
 Obsoletes: lustre-osd-mount < %{version}
 Provides: %{name}-osd-mount = %{version}
 Provides: %{name}-osd-wbcfs-mount = %{version}
-Requires: %{name}-osd-wbcfs = %{version}
+Requires: %{name}-osd-wbcfs >= %{requires_release_major_minor}
 
 %description osd-wbcfs-mount
 Provide a shared library (dso) that can be loaded into various
