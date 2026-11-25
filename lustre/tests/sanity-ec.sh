@@ -4599,7 +4599,19 @@ test_14() {
 		$LFS getstripe -I$id $tf | grep -q "lcme_flags:.*stale" ||
 			error "parity component $id of $tf not stale"
 	done
-	$LFS mirror resync $tf3 && error "mirror resync $tf3 succeeded"
+	# lfs skips the stale SOM mirror, which only a copytool can resync,
+	# so a resync from this mount must leave the parity stale
+	$LFS mirror resync $tf3 || error "mirror resync $tf3 failed"
+	# an older lfs does not skip it, so the MDT must refuse the resync
+	local out
+	out=$(mirror_io resync $tf3 2>&1) && error "MDT allowed resync of $tf3"
+	[[ "$out" =~ "llapi_lease_set resync" ]] ||
+		error "resync of $tf3 failed before the MDT check: $out"
+	verify_flr_state $tf "wp"
+	for id in $($LFS getstripe --component-flags=parity -I $tf); do
+		$LFS getstripe -I$id $tf | grep -q "lcme_flags:.*stale" ||
+			error "parity $id of $tf in sync after $tf3 resync"
+	done
 	[[ "$(md5sum < $tf3)" == "$sum" ]] ||
 		error "$tf3 data differs after its resync"
 	$LFS mirror resync $tf || error "mirror resync $tf after write failed"
