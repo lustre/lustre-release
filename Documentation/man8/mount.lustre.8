@@ -388,7 +388,18 @@ Abort client recovery and start the target service immediately.
 .BI md_stripe_cache_size= cache_size
 Sets the MD RAID 'stripe_cache_size' parameter to
 .I cache_size
-KiB for server OST or MDT block device with a striped RAID configuration.
+stripe heads for a server OST block device with a striped RAID
+configuration; MDT and MGT devices are not tuned.
+The default is 0: the device keeps its own value.
+The value is only raised, never lowered.
+.IP
+Earlier releases defaulted to 16384. On md RAID5/6 over HDDs with many
+concurrent large writes, such as an OST with many ost_io threads, a
+small cache stalls writers; set
+.I cache_size
+to about the bytes of write in flight divided by (data disks * 4 KiB),
+e.g. 8 writers of 4 MiB on 8 data disks need 1024. Each stripe head
+costs one page per member device.
 .TP
 .BI stripe= N
 Passed to ldiskfs: align block allocations to

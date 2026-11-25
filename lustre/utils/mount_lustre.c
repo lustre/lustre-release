@@ -81,6 +81,7 @@ static void usage(FILE *out)
 		"\t\tnoscrub: do NOT auto start OI scrub unless requested\n"
 		"\t\tskip_lfsck: do NOT auto resume paused/crashed LFSCK\n"
 		"\t\tmd_stripe_cache_size=<num>: set MD RAID device stripe cache size\n"
+		"\t\t\t(default 0: the device keeps its own value)\n"
 		"\t<cliopt>: one or more comma separated client options:\n"
 		"\t\texclude=<ostname>[:<ostname>]: list of inactive OSTs (e.g. lustre-OST0001)\n"
 		"\t\tlocalflock: enable POSIX flock only on local client\n"
@@ -660,7 +661,7 @@ static void set_defaults(struct mount_opts *mop)
 	mop->mo_force = 0;
 	mop->mo_retry = 0;
 	mop->mo_have_mgsnid = 0;
-	mop->mo_md_stripe_cache_size = 16384;
+	mop->mo_md_stripe_cache_size = 0;
 	mop->mo_orig_options = "";
 	mop->mo_nosvc = 0;
 }
