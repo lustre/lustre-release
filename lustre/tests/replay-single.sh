@@ -5472,6 +5472,34 @@ test_203() {
 }
 run_test 203 "resend can hit original request"
 
+test_204() {
+	local fid
+
+	multiop_bg_pause $DIR/$tfile O_c || error "multiop failed"
+	local pid=$!
+
+	fid=$($LFS path2fid $DIR/$tfile)
+	rm -f $DIR/$tfile || error "rm $DIR/$tfile failed"
+	sync
+
+	# skip the open replay, so orphan cleanup destroys the object
+	#define OBD_FAIL_MDS_REPLAY_OPEN_SKIP	0x17a
+	do_facet mds1 "$LCTL set_param fail_loc=0x17a"
+	fail mds1
+	do_facet mds1 "$LCTL set_param fail_loc=0"
+
+	# the open is still on the replay list, replay it against no object
+	fail mds1
+
+	! $LFS fid2path $DIR "$fid" ||
+		error "unlinked $fid was re-created by open replay"
+
+	kill -USR1 $pid
+	wait $pid
+	return 0
+}
+run_test 204 "open replay must not re-create an unlinked file"
+
 complete_test $SECONDS
 check_and_cleanup_lustre
 exit_status

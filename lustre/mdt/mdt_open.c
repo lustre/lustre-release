@@ -1569,10 +1569,24 @@ int mdt_reint_open(struct mdt_thread_info *info, struct mdt_lock_handle *lhc)
 					ldlm_rep, open_flags);
 		GOTO(out, result);
 	} else if (req_is_replay(req)) {
+		if (CFS_FAIL_CHECK(OBD_FAIL_MDS_REPLAY_OPEN_SKIP))
+			GOTO(out, result = -EAGAIN);
+
 		result = mdt_open_by_fid(info, ldlm_rep, lhc);
 
 		if (result != -ENOENT)
 			GOTO(out, result);
+
+		/* the create committed, so the object was destroyed since */
+		if (lustre_msg_get_transno(req->rq_reqmsg) <=
+		    req->rq_export->exp_obd->obd_last_committed) {
+			CDEBUG(D_HA,
+			       "%s: not re-creating "DFID" on open replay: transno %llu <= last_committed %llu\n",
+			       mdt_obd_name(info->mti_mdt), PFID(rr->rr_fid2),
+			       lustre_msg_get_transno(req->rq_reqmsg),
+			       req->rq_export->exp_obd->obd_last_committed);
+			GOTO(out, result = -ENOENT);
+		}
 
 		/* We didn't find the correct object, so we need to re-create it
 		 * via a regular replay. */
