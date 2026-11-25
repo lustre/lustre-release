@@ -21890,6 +21890,51 @@ test_134c() {
 }
 run_test 134c "Lock memory accounting includes associated structures"
 
+test_134d() {
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "Need MDS >= 2.17.62 for lock limit check on resend"
+
+	local nr=5
+	local i
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	createmany -o $DIR/$tdir/$tfile- $nr || error "createmany failed"
+	cancel_lru_locks mdc
+
+	# hold $nr locks on mds1, more than the limit of 2 locks set below
+	for ((i = 0; i < nr; i++)); do
+		stat $DIR/$tdir/$tfile-$i > /dev/null ||
+			error "stat $tfile-$i failed"
+	done
+
+	local low_wm=$(do_facet mds1 $LCTL get_param -n \
+			ldlm.lock_reclaim_threshold_mb)
+
+	# disable reclaim, so that the lock count stays above the limit
+	stack_trap "do_facet mds1 $LCTL set_param \
+		ldlm.lock_reclaim_threshold_mb=$low_wm"
+	do_facet mds1 $LCTL set_param ldlm.lock_reclaim_threshold_mb=0
+
+	#define OBD_FAIL_LDLM_WATERMARK_HIGH     0x328
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0"
+	do_facet mds1 $LCTL set_param fail_loc=0x328 fail_val=2
+
+	touch $DIR/$tdir/$tfile &
+	local pid=$!
+
+	# The client resends a rejected request after 1s, then 2s, 3s, ...
+	# Without the limit check the first resend got the lock, after 1s.
+	sleep 10
+	kill -0 $pid 2> /dev/null ||
+		error "lock request not rejected above the lock limit"
+
+	# the next resend, at most 5s from now, must get the lock
+	do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0
+	wait $pid || error "touch $tfile failed"
+}
+run_test 134d "Resent lock request is rejected again above lock_limit_mb"
+
 test_135() {
 	remote_mds_nodsh && skip "remote MDS with nodsh"
 	[[ $MDS1_VERSION -lt $(version_code 2.13.50) ]] &&

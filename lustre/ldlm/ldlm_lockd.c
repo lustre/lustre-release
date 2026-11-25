@@ -1332,6 +1332,61 @@ static bool ldlm_ns_serves_type(struct ldlm_namespace *ns, enum ldlm_type type)
 }
 
 /**
+ * ldlm_enqueue_check_limit() - Check if an enqueue is limited
+ * @req: enqueue request that has no lock on the export
+ * @dlm_req: LDLM request structure
+ * @flags: LDLM flags of the request
+ *
+ * A request rejected with -EINPROGRESS at the lock limit is resent and
+ * has no lock yet.  Check the limit again for the resend, or the request
+ * gets its lock one resend later and the limit is never enforced.
+ *
+ * Return: %true if the request must be checked against the lock limit
+ */
+static bool ldlm_enqueue_check_limit(struct ptlrpc_request *req,
+				     const struct ldlm_request *dlm_req,
+				     __u64 flags)
+{
+	enum ldlm_type type = dlm_req->lock_desc.l_resource.lr_type;
+	struct obd_device *obd = req->rq_export->exp_obd;
+	__u32 msg_flags = lustre_msg_get_flags(req->rq_reqmsg);
+
+	/*
+	 * Other lock types are not counted, see ldlm_lock_reclaimable().
+	 * An FLOCK unlock must not wait until the lock count drops.
+	 */
+	if (type != LDLM_IBITS && type != LDLM_EXTENT)
+		return false;
+
+	/*
+	 * An MDT enqueues locks on another MDT from a service thread that
+	 * may hold other locks.  It must not wait until the lock count drops.
+	 */
+	if (exp_connect_flags(req->rq_export) & OBD_CONNECT_MDS_MDS)
+		return false;
+
+	/*
+	 * Replayed locks and requests, and any other request processed
+	 * during recovery, must be executed before recovery ends.  They
+	 * cannot wait until the lock count drops.
+	 */
+	if (flags & LDLM_FL_REPLAY || msg_flags & MSG_REPLAY ||
+	    test_bit(OBDF_RECOVERING, obd->obd_flags))
+		return false;
+
+	if (!(msg_flags & MSG_RESENT) ||
+	    !test_bit(OBDF_REPLAYABLE, obd->obd_flags))
+		return true;
+
+	/*
+	 * A resent request with a saved reply was executed already.
+	 * Rejecting it would make the client send it again with a new XID,
+	 * and it would be executed twice.
+	 */
+	return req_can_reconstruct(req, NULL) != 1;
+}
+
+/**
  * ldlm_handle_enqueue() - Main server-side entry point into LDLM for enqueue.
  * @ns: Pointer to the LDLM namespace
  * @pill: request capsule of the incoming enqueue RPC being handled
@@ -1429,12 +1484,13 @@ int ldlm_handle_enqueue(struct ldlm_namespace *ns,
 			flags |= LDLM_FL_RESENT;
 			GOTO(existing_lock, rc = 0);
 		}
-	} else {
-		if (ldlm_reclaim_full()) {
-			DEBUG_REQ(D_WARNING | D_RPCTRACE, req,
-				  "Too many granted locks, reject current enqueue request and let the client retry later");
-			GOTO(out, rc = -EINPROGRESS);
-		}
+	}
+
+	if (ldlm_enqueue_check_limit(req, dlm_req, flags) &&
+	    ldlm_reclaim_full()) {
+		DEBUG_REQ(D_WARNING | D_RPCTRACE, req,
+			  "Too many granted locks, reject current enqueue request and let the client retry later");
+		GOTO(out, rc = -EINPROGRESS);
 	}
 
 	/* The lock's callback data might be set in the policy function */
