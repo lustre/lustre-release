@@ -2620,6 +2620,8 @@ struct collect_ids_data {
 	int	cid_count;
 	int	cid_size;
 	__u16	cid_exclude;
+	/* skip foreign mirrors, e.g. for HSM, which hold no data in Lustre */
+	bool	cid_data_only;
 };
 static int collect_mirror_id(struct llapi_layout *layout, void *cbdata);
 
@@ -3504,6 +3506,16 @@ static int collect_mirror_id(struct llapi_layout *layout, void *cbdata)
 	if (rc < 0)
 		return rc;
 
+	if (cid->cid_data_only) {
+		uint64_t pattern;
+
+		rc = llapi_layout_pattern_get(layout, &pattern);
+		if (rc < 0)
+			return rc;
+		if (pattern == LLAPI_LAYOUT_FOREIGN)
+			return LLAPI_LAYOUT_ITER_CONT;
+	}
+
 	if ((__u16)id != cid->cid_exclude) {
 		int i;
 
@@ -3538,7 +3550,8 @@ bool last_non_stale_mirror(__u16 mirror_id, struct llapi_layout *layout)
 	struct collect_ids_data cid = {	.cid_ids = mirror_ids,
 					.cid_count = 0,
 					.cid_size = ARRAY_SIZE(mirror_ids),
-					.cid_exclude = mirror_id, };
+					.cid_exclude = mirror_id,
+					.cid_data_only = true, };
 	int i;
 
 	if (llapi_layout_comp_iterate(layout, collect_mirror_id, &cid) < 0)
@@ -3566,8 +3579,9 @@ bool last_non_stale_mirror(__u16 mirror_id, struct llapi_layout *layout)
  * @layout:    Mirror component list.
  * @mirror_id: Mirror id to be split out.
  *
- * A parity mirror holds erasure coding parity, not file data, so a file left
- * with parity mirrors alone cannot serve reads.
+ * A parity mirror holds erasure coding parity, and a foreign (e.g. HSM)
+ * mirror no file data in Lustre, so a file left with only those mirrors
+ * cannot serve reads.
  *
  * Return: true if some mirror other than @mirror_id can hold data.
  */
@@ -3577,7 +3591,8 @@ static bool data_mirror_remains(struct llapi_layout *layout, __u16 mirror_id)
 	struct collect_ids_data cid = { .cid_ids = mirror_ids,
 					.cid_count = 0,
 					.cid_size = ARRAY_SIZE(mirror_ids),
-					.cid_exclude = mirror_id, };
+					.cid_exclude = mirror_id,
+					.cid_data_only = true, };
 	int i;
 
 	if (llapi_layout_comp_iterate(layout, collect_mirror_id, &cid) < 0)
@@ -3614,7 +3629,8 @@ static bool file_stays_redundant(struct llapi_layout *layout, __u16 mirror_id)
 	struct collect_ids_data cid = { .cid_ids = mirror_ids,
 					.cid_count = 0,
 					.cid_size = ARRAY_SIZE(mirror_ids),
-					.cid_exclude = mirror_id, };
+					.cid_exclude = mirror_id,
+					.cid_data_only = true, };
 	__u16 cosplit = LLAPI_MIRROR_LINK_NONE;
 	__u16 lone_data = LLAPI_MIRROR_LINK_NONE;
 	int data_count = 0;
@@ -3783,13 +3799,14 @@ static int mirror_split(const char *fname, __u32 id, const char *pool,
 	link_id = parity_mirror_link(layout, mirror_id);
 
 	/* The MDS refuses a split that leaves the file without a data mirror:
-	 * the parity mirrors left behind cannot serve reads. Fail early here
-	 * so no victim file is created that the split can never populate.
+	 * the parity or foreign mirrors left behind cannot serve reads.  Fail
+	 * early here so no victim file is created that the split can never
+	 * populate.
 	 */
 	if (llapi_layout_is_parity_mirror(layout, mirror_id) <= 0 &&
 	    !data_mirror_remains(layout, mirror_id)) {
 		fprintf(stderr,
-			"error %s: cannot split mirror %u from '%s': it is the only data mirror, and a file left with parity mirrors alone cannot be read\n",
+			"error %s: cannot split mirror %u from '%s': it is the only data mirror, and a file left with only parity or foreign mirrors cannot be read\n",
 			progname, mirror_id, fname);
 		rc = -EINVAL;
 		goto free_layout;
@@ -15345,6 +15362,7 @@ static int lfs_mirror_force_resync(const char *fname,
 	int idx = nr_kept;
 	uint16_t source_mirror = 0;
 	bool target_parity = false;
+	bool target_foreign = false;
 	int rc;
 
 	/* First pass: find a source mirror (not in target list) */
@@ -15375,17 +15393,29 @@ static int lfs_mirror_force_resync(const char *fname,
 			}
 		}
 
-		if (found && mirror_id == mirror_ids[0] &&
-		    comp_flags & LCME_FL_PARITY)
-			target_parity = true;
+		if (found && mirror_id == mirror_ids[0]) {
+			uint64_t pattern;
+
+			if (comp_flags & LCME_FL_PARITY)
+				target_parity = true;
+			if (llapi_layout_pattern_get(layout, &pattern) == 0 &&
+			    pattern == LLAPI_LAYOUT_FOREIGN)
+				target_foreign = true;
+		}
 
 		/* If not in target list, use as source, but not parity, which
-		 * is computed from the data
+		 * is computed from the data, nor an HSM or PCC mirror, which
+		 * has no data in Lustre to copy
 		 */
 		if (!found &&
 		    !(comp_flags & (LCME_FL_STALE | LCME_FL_PARITY))) {
-			source_mirror = mirror_id;
-			break;
+			uint64_t pattern;
+
+			rc = llapi_layout_pattern_get(layout, &pattern);
+			if (rc == 0 && pattern != LLAPI_LAYOUT_FOREIGN) {
+				source_mirror = mirror_id;
+				break;
+			}
 		}
 
 		rc = llapi_layout_comp_use(layout, LLAPI_LAYOUT_COMP_USE_NEXT);
@@ -15398,6 +15428,14 @@ static int lfs_mirror_force_resync(const char *fname,
 	if (source_mirror == 0 && target_parity) {
 		fprintf(stderr,
 			"%s: no in-sync data mirror to resync parity mirror %u from.\n",
+			progname, mirror_ids[0]);
+		return -EINVAL;
+	}
+
+	/* an HSM or PCC mirror has no data in Lustre to resync others from */
+	if (source_mirror == 0 && target_foreign) {
+		fprintf(stderr,
+			"%s: no in-sync data mirror to resync foreign mirror %u from.\n",
 			progname, mirror_ids[0]);
 		return -EINVAL;
 	}
@@ -15449,6 +15487,17 @@ static int lfs_mirror_force_resync(const char *fname,
 		} else {
 			/* Non-target is source, collect target mirrors */
 			collect_this = is_target;
+		}
+
+		/* only a copytool brings an HSM or PCC mirror back in sync */
+		if (collect_this) {
+			uint64_t pattern;
+
+			rc = llapi_layout_pattern_get(layout, &pattern);
+			if (rc < 0)
+				break;
+			if (pattern == LLAPI_LAYOUT_FOREIGN)
+				collect_this = false;
 		}
 
 		if (collect_this) {
@@ -17022,6 +17071,7 @@ int print_stale_mirrors(int fd, struct llapi_layout *layout,
 	rc = llapi_layout_comp_use(layout, LLAPI_LAYOUT_COMP_USE_FIRST);
 	while (rc == 0) {
 		uint32_t mirror_id, comp_flags, comp_id;
+		uint64_t pattern;
 
 		rc = llapi_layout_mirror_id_get(layout, &mirror_id);
 		if (rc < 0)
@@ -17035,7 +17085,13 @@ int print_stale_mirrors(int fd, struct llapi_layout *layout,
 		if (rc < 0)
 			break;
 
-		if (comp_flags & LCME_FL_STALE) {
+		rc = llapi_layout_pattern_get(layout, &pattern);
+		if (rc < 0)
+			break;
+
+		/* a foreign mirror holds no data, so it has nothing to read */
+		if (comp_flags & LCME_FL_STALE &&
+		    pattern != LLAPI_LAYOUT_FOREIGN) {
 			bool is_nosync = comp_flags & LCME_FL_NOSYNC;
 			const char *flag_str = is_nosync ?
 					       "nosync,stale" : "stale";
@@ -17218,6 +17274,7 @@ int lfs_mirror_prepare_chunk(struct llapi_layout *layout,
 			     struct verify_chunk *chunks,
 			     size_t chunks_size, bool include_stale)
 {
+	uint64_t pattern;
 	uint64_t start;
 	uint64_t end;
 	uint32_t mirror_id;
@@ -17275,6 +17332,18 @@ int lfs_mirror_prepare_chunk(struct llapi_layout *layout,
 
 			if (!include_stale && (flags & LCME_FL_STALE ||
 					       flags & LCME_FL_OFFLINE))
+				goto next;
+
+			rc = llapi_layout_pattern_get(layout, &pattern);
+			if (rc < 0) {
+				fprintf(stderr,
+					"%s: llapi_layout_pattern_get failed: %s.\n",
+					progname, strerror(errno));
+				goto error;
+			}
+
+			/* a foreign mirror holds no data to verify */
+			if (pattern == LLAPI_LAYOUT_FOREIGN)
 				goto next;
 
 			rc = llapi_layout_mirror_id_get(layout, &mirror_id);
@@ -17543,6 +17612,7 @@ static int get_mirror_properties(struct llapi_layout *layout,
 {
 	int mirror_count = 0;
 	uint32_t mirror_id, flags;
+	uint64_t pattern;
 	int rc;
 
 	rc = llapi_layout_comp_use(layout, LLAPI_LAYOUT_COMP_USE_FIRST);
@@ -17550,6 +17620,14 @@ static int get_mirror_properties(struct llapi_layout *layout,
 		return rc;
 
 	do {
+		rc = llapi_layout_pattern_get(layout, &pattern);
+		if (rc < 0)
+			return rc;
+
+		/* a foreign mirror holds no data to compare */
+		if (pattern == LLAPI_LAYOUT_FOREIGN)
+			goto next;
+
 		rc = llapi_layout_mirror_id_get(layout, &mirror_id);
 		if (rc < 0)
 			return rc;
@@ -17583,7 +17661,7 @@ static int get_mirror_properties(struct llapi_layout *layout,
 			mirrors[found].has_prefwr = true;
 		if (flags & LCME_FL_PREF_RD)
 			mirrors[found].has_prefrd = true;
-
+next:
 		rc = llapi_layout_comp_use(layout, LLAPI_LAYOUT_COMP_USE_NEXT);
 	} while (rc == 0);
 

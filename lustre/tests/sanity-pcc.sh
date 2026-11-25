@@ -2085,6 +2085,147 @@ test_21ba() {
 }
 run_test 21ba "lfs find files with a foreign component"
 
+test_21bb() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local copy=$DIR/$tfile.copy
+
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 to drop foreign mirrors"
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev client $loopfile $mntpt 60
+	mkdir $hsm_root || error "mkdir $hsm_root failed"
+	setup_pcc_mapping client \
+		"projid={0}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+
+	echo "QQQQQ" > $file || error "echo $file failed"
+	$LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly" client
+	$LFS getstripe -v $file
+
+	# lov_foreign_hsm_to_le() wrote stale buffer contents, not the
+	# archive ID of the mirror, which PCC-RO attach leaves at 0
+	local id=$($LFS getstripe -v $file |
+		awk '/lhm_archive_id:/ { print $2 }')
+
+	[[ "$id" == "0" ]] || error "lhm_archive_id '$id' != 0"
+
+	# the foreign mirror has no data to compare with the data mirror
+	$LFS mirror verify -v $file || error "verify $file failed"
+
+	# a copy of the layout only has the data mirror
+	$LFS setstripe --copy=$file $copy ||
+		error "setstripe --copy=$file $copy failed"
+	$LFS getstripe -v $copy
+	! $LFS getstripe -v $copy | grep -q lhm_magic ||
+		error "$copy has a foreign mirror"
+	$LFS pcc detach $file || error "detach $file failed"
+
+	# the foreign mirror left by detach is not a template for a new mirror
+	$LFS mirror extend -N $file || error "extend $file failed"
+	$LFS mirror verify $file || error "verify $file after extend failed"
+	[[ "$(cat $file)" == "QQQQQ" ]] || error "read $file failed"
+
+	# a write leaves the foreign mirror stale, but it has no data to read;
+	# without the mapping, verify does not attach the file to PCC again
+	cleanup_pcc_mapping client
+	echo "RRRRR" >> $file || error "append $file failed"
+	$LFS mirror resync $file || error "resync $file failed"
+	$LFS getstripe -v $file
+	$LFS mirror verify -v $file || error "verify $file after write failed"
+}
+run_test 21bb "foreign HSM mirror is skipped by verify, copy and extend"
+
+test_21bc() {
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for foreign mirror fixes"
+
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local out
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev client $loopfile $mntpt 60
+	mkdir $hsm_root || error "mkdir $hsm_root failed"
+	setup_pcc_mapping client \
+		"projid={0}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+
+	# PCC-RO attach adds a foreign HSM mirror to the file
+	echo "QQQQQ" > $file || error "echo $file failed"
+	local count=$($LFS getstripe -c $file)
+
+	$LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly" client
+	$LFS getstripe -v $file
+
+	# the HSM flags that getxattr returns were clobbered by EC stripe
+	# counts before LU-20718 (lfm_flags 0x109 = exists,archived,pccro
+	# follow the foreign magic, lfm_length and lfm_type, little-endian)
+	out=$(getfattr -n lustre.lov -e hex $file) ||
+		error "getfattr lustre.lov $file failed"
+	out=${out#*d00bd70b}
+	[[ "${out:16:8}" == "09010000" ]] ||
+		error "foreign flags ${out:16:8} != 09010000"
+
+	# "lfs getstripe -N" printed the HSM fields after the mirror count
+	out=$($LFS getstripe -N $file)
+	[[ "$out" == "2" ]] || error "getstripe -N '$out' != 2"
+	# and "lfs getstripe -c" nothing, for the HSM component
+	out=$($LFS getstripe -c $file)
+	[[ "$out" == "$count" ]] || error "getstripe -c '$out' != $count"
+
+	# splitting the data mirror would leave only the foreign mirror
+	local id=$($LFS getstripe -v $file | awk '/lcme_mirror_id:/ { id = $2 }
+		/lmm_magic:/ { print id; exit }')
+
+	[[ -n "$id" ]] || error "no data mirror in $file"
+	$LFS mirror split -d --mirror-id $id $file &&
+		error "split of data mirror $id of $file succeeded"
+	[[ "$(cat $file)" == "QQQQQ" ]] || error "read $file failed"
+	$LFS pcc detach $file || error "detach $file failed"
+
+	# splitting the only in-sync data mirror must resync the stale one
+	# first, or fail, and not count on the foreign mirror to keep the data
+	local file2=$DIR/$tfile-2
+
+	$LFS mirror create -N2 $file2 || error "create mirrored $file2 failed"
+	echo "RRRRR" > $file2 || error "echo $file2 failed"
+	$LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file2 ||
+		error "attach $file2 failed"
+	$LFS pcc detach $file2 || error "detach $file2 failed"
+	$LFS getstripe -v $file2
+	id=$($LFS getstripe -v $file2 | awk '/lcme_mirror_id:/ { id = $2 }
+		/lcme_flags:/ && !/stale/ { m = id }
+		/lmm_magic:/ && m == id { print id; exit }')
+	[[ -n "$id" ]] || error "no in-sync data mirror in $file2"
+	$LFS mirror split -d --mirror-id $id $file2 ||
+		echo "split of mirror $id of $file2 failed"
+	cancel_lru_locks osc
+	[[ "$(cat $file2)" == "RRRRR" ]] || error "read $file2 after split"
+
+	# a read of the foreign mirror hit an LASSERT on the client, and
+	# "lfs mirror verify" read from it, but PCC serves reads while
+	# the file can be attached to it
+	cleanup_pcc_mapping client
+	id=$($LFS getstripe -v $file | awk '/lcme_mirror_id:/ { id = $2 }
+		/lhm_magic:/ { print id; exit }')
+	[[ -n "$id" ]] || error "no foreign mirror in $file"
+	$LFS mirror read -N $id $file > /dev/null &&
+		error "read of foreign mirror $id of $file succeeded"
+	$LFS mirror verify $file || error "verify $file failed"
+}
+run_test 21bc "foreign HSM mirror is not clobbered or split as data"
+
 test_21c() {
 	local loopfile="$TMP/$tfile"
 	local mntpt="/mnt/pcc.$tdir"

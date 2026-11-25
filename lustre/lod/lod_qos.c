@@ -3863,6 +3863,18 @@ void lod_qos_set_pool(struct lod_object *lo, int pos, const char *pool_name)
 	lod_obj_set_pool(lo, pos, pool_name);
 }
 
+/*
+ * A foreign component in a layout set by a client, as it comes from a raw
+ * "lustre.lov" xattr, or from llapi_layout_to_lum().  @lum is in CPU order.
+ */
+static inline bool lod_lum_is_foreign(const struct lov_user_md *lum)
+{
+	return lum->lmm_magic == LOV_USER_MAGIC_FOREIGN ||
+	       ((lum->lmm_magic == LOV_USER_MAGIC_V1 ||
+		 lum->lmm_magic == LOV_USER_MAGIC_V3) &&
+		lum->lmm_pattern == LOV_PATTERN_FOREIGN);
+}
+
 /**
  * lod_qos_unbind_ec_links() - Turn mirror id EC pairs into link id pairs
  * @lo: LOD object with the components parsed from @comp_v1
@@ -3965,7 +3977,7 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 	__u32 magic;
 	__u16 comp_cnt;
 	__u16 mirror_cnt;
-	int i, rc;
+	int i, j, rc;
 	ENTRY;
 
 	if (buf == NULL || buf->lb_buf == NULL || buf->lb_len == 0)
@@ -4051,10 +4063,30 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 	lustre_print_user_md(D_OTHER, v1, "parse config");
 
 	if (magic == LOV_USER_MAGIC_COMP_V1) {
-		comp_cnt = comp_v1->lcm_entry_count;
-		if (comp_cnt == 0)
+		int data_comps = comp_v1->lcm_entry_count;
+		int data_mirrors = comp_v1->lcm_mirror_count + 1;
+
+		if (data_comps == 0)
 			RETURN(-EINVAL);
-		mirror_cnt =  comp_v1->lcm_mirror_count + 1;
+
+		/* a foreign HSM or PCC mirror comes from the layout of another
+		 * file, e.g. saved by a copytool at HSM archive time, and only
+		 * the MDT adds one to a file, so drop it (LU-14319)
+		 */
+		for (i = 0; i < comp_v1->lcm_entry_count; i++) {
+			v1 = (struct lov_user_md *)((char *)comp_v1 +
+				comp_v1->lcm_entries[i].lcme_offset);
+			/* lod_verify_striping() checked it covers [0, EOF) */
+			if (lod_lum_is_foreign(v1)) {
+				data_comps--;
+				data_mirrors--;
+			}
+		}
+		if (data_comps <= 0 || data_mirrors <= 0)
+			RETURN(-EINVAL);
+		comp_cnt = data_comps;
+		mirror_cnt = data_mirrors;
+
 		if (mirror_cnt > 1)
 			lo->ldo_flr_state = LCM_FL_RDONLY;
 		lo->ldo_is_composite = 1;
@@ -4070,7 +4102,7 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 
 	LASSERT(lo->ldo_comp_entries);
 
-	for (i = 0; i < comp_cnt; i++) {
+	for (i = 0, j = 0; i < comp_cnt; i++, j++) {
 		struct lu_extent *ext;
 		char *pool_name;
 		struct lov_comp_md_entry_v1 *lcme = NULL;
@@ -4078,9 +4110,14 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 		lod_comp = &lo->ldo_comp_entries[i];
 
 		if (lo->ldo_is_composite) {
-			lcme = &comp_v1->lcm_entries[i];
+			lcme = &comp_v1->lcm_entries[j];
 			v1 = (struct lov_user_md *)((char *)comp_v1 +
 						    lcme->lcme_offset);
+			/* skip a foreign mirror, see above */
+			if (lod_lum_is_foreign(v1)) {
+				i--;
+				continue;
+			}
 			ext = &lcme->lcme_extent;
 			lod_comp->llc_extent = *ext;
 			lod_comp->llc_flags = lcme->lcme_flags &

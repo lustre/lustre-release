@@ -2104,9 +2104,11 @@ static void hsm_flags2str(__u32 hsm_flags)
 				llapi_printf(LLAPI_MSG_NORMAL, ",");
 			llapi_printf(LLAPI_MSG_NORMAL, "%s",
 				     hsm_flags_table[i].hfn_name);
+			hsm_flags &= ~hsm_flags_table[i].hfn_flag;
 			found = true;
 		}
 	}
+	/* print only the flags that have no name */
 	if (hsm_flags) {
 		if (found)
 			llapi_printf(LLAPI_MSG_NORMAL, ",");
@@ -2136,6 +2138,10 @@ void lov_dump_hsm_lmm(void *lum, char *path, int depth,
 	bool indent = flags & LDF_INDENT;
 	bool is_dir = flags & LDF_IS_DIR;
 	char *space = indent ? "      " : "";
+
+	/* e.g. "lfs getstripe -N" only wants the mirror count */
+	if (!(verbose & (VERBOSE_DETAIL | VERBOSE_PATTERN)))
+		return;
 
 	if (!is_dir) {
 		uint32_t type = check_foreign_type(lhm->lhm_type);
@@ -3033,6 +3039,10 @@ static void lov_dump_comp_v1(struct find_param *param, char *path,
 		if (i == 0)
 			i = comp_v1->lcm_entry_count - 1;
 		else
+			i--;
+		/* not a foreign (e.g. HSM) mirror, which holds no data */
+		while (i > 0 && lov_comp_entry(comp_v1, i)->lmm_magic ==
+				LOV_MAGIC_FOREIGN)
 			i--;
 		flags &= ~LDF_SKIP_OBJS;
 

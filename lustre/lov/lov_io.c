@@ -1169,6 +1169,10 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 		if (lio->lis_mirror_index < 0)
 			RETURN(-EINVAL);
 
+		/* a foreign mirror holds no file data in Lustre */
+		if (lov_mirror_entry(obj, lio->lis_mirror_index)->lre_foreign)
+			RETURN(-EINVAL);
+
 		/* Set ci_parity_io if this is a parity mirror */
 		io->ci_parity_io =
 			lov_mirror_entry(obj, lio->lis_mirror_index)->lre_parity;

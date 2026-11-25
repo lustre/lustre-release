@@ -1948,6 +1948,7 @@ static int mdd_split_ea(struct mdd_object *obj,
 	}
 
 	for (i = 0; i < comp_cnt; i++) {
+		struct lov_mds_md *lmm;
 		__u16 mid;
 
 		entry = &comp_v1->lcm_entries[i];
@@ -1965,7 +1966,11 @@ static int mdd_split_ea(struct mdd_object *obj,
 			continue;
 		}
 
-		if (!(le32_to_cpu(entry->lcme_flags) & LCME_FL_PARITY))
+		/* a foreign mirror, e.g. for HSM, holds no data in Lustre */
+		lmm = (struct lov_mds_md *)((char *)comp_v1 +
+					    le32_to_cpu(entry->lcme_offset));
+		if (!(le32_to_cpu(entry->lcme_flags) & LCME_FL_PARITY) &&
+		    le32_to_cpu(lmm->lmm_magic) != LOV_MAGIC_FOREIGN)
 			data_remains = true;
 	}
 

@@ -8514,6 +8514,13 @@ static int lod_primary_pick(const struct lu_env *env, struct lod_object *lo,
 			continue;
 		}
 
+		/* HSM mirrors have no OST objects to write to */
+		if (lo->ldo_mirrors[index].lme_hsm) {
+			CDEBUG(D_LAYOUT, DFID": mirror %d is HSM\n",
+			       PFID(lod_object_fid(lo)), index);
+			continue;
+		}
+
 		/* 2nd pick is for the primary mirror containing unavail OST */
 		if (lo->ldo_mirrors[index].lme_prefer && second_pick < 0)
 			second_pick = index;
@@ -9506,7 +9513,15 @@ static int lod_declare_update_sync_pending(const struct lu_env *env,
 
 		lod_comp = &lo->ldo_comp_entries[i];
 
-		if (!(lod_comp->llc_flags & LCME_FL_STALE)) {
+		/* only a copytool brings an HSM or PCC mirror back in sync,
+		 * but an older "lfs mirror resync" may list it
+		 */
+		if (lod_is_hsm(lod_comp)) {
+			for (j = 0; j < mlc->mlc_resync_count; j++)
+				if (lod_comp->llc_id == mlc->mlc_resync_ids[j])
+					mlc->mlc_resync_ids[j] = LCME_ID_INVAL;
+			continue;
+		} else if (!(lod_comp->llc_flags & LCME_FL_STALE)) {
 			sync_components++;
 			continue;
 		}

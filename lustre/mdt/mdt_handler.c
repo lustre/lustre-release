@@ -870,6 +870,7 @@ static inline bool mdt_hsm_is_released(struct lov_mds_md *lmm)
 {
 	struct lov_comp_md_v1	*comp_v1;
 	struct lov_mds_md	*v1;
+	bool			 released = false;
 	int			 i;
 
 	if (lmm->lmm_magic == LOV_MAGIC_COMP_V1) {
@@ -878,11 +879,15 @@ static inline bool mdt_hsm_is_released(struct lov_mds_md *lmm)
 		for (i = 0; i < comp_v1->lcm_entry_count; i++) {
 			v1 = (struct lov_mds_md *)((char *)comp_v1 +
 				comp_v1->lcm_entries[i].lcme_offset);
+			/* foreign mirrors hold no file data */
+			if (v1->lmm_magic == LOV_MAGIC_FOREIGN)
+				continue;
 			/* We don't support partial release for now */
 			if (!(v1->lmm_pattern & LOV_PATTERN_F_RELEASED))
 				return false;
+			released = true;
 		}
-		return true;
+		return released;
 	} else {
 		return (lmm->lmm_pattern & LOV_PATTERN_F_RELEASED) ?
 			true : false;

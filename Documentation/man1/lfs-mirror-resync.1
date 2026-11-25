@@ -1,4 +1,4 @@
-.TH LFS-MIRROR-RESYNC 1 2026-11-23 Lustre "Lustre User Utilities"
+.TH LFS-MIRROR-RESYNC 1 2026-11-25 Lustre "Lustre User Utilities"
 .SH NAME
 lfs-mirror-resync \- resynchronize an out-of-sync mirrored file
 .SH SYNOPSIS
@@ -26,6 +26,10 @@ will fail with an error message suggesting the use of
 .BR --force-resync .
 Otherwise, it will copy data from synced mirror to stale mirror(s),
 and mark all successfully copied mirror(s) as SYNC.
+.P
+A foreign mirror, such as that of PCC-RO or HSM, has no data in Lustre and
+is updated only by its copytool. It is neither used as the source nor resynced,
+so a file whose only stale mirror is a foreign one is left unchanged.
 .P
 If
 .B --only

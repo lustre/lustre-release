@@ -44,8 +44,9 @@ parity mirror, the MDS will atomically split (or destroy) the parity mirror
 along with the data mirror in a single operation. Splitting the last data
 mirror out of
 .I MIRRORED_FILE
-is refused, since a file left holding parity mirrors alone cannot be
-read; so is a split that would remove every mirror. A lone data and parity
+is refused, since a file left holding only parity mirrors, or foreign
+mirrors such as those of PCC-RO or HSM, cannot be read; so is a split
+that would remove every mirror. A lone data and parity
 mirror pair therefore cannot be taken apart by splitting the data mirror;
 destroy the parity mirror instead, with
 .B -d

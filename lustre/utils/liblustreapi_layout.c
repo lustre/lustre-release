@@ -4175,6 +4175,9 @@ error:
  * llapi_layout_get_last_init_comp() - Get the last initialized component
  * @layout: component layout list.
  *
+ * A foreign component, e.g. an HSM mirror, has no striping to use as a
+ * template and is skipped.
+ *
  * Return:
  * * %0 found
  * * %-EINVAL not found
@@ -4195,11 +4198,14 @@ int llapi_layout_get_last_init_comp(struct llapi_layout *layout)
 		/* a directory */
 		return -EISDIR;
 
-	/* traverse the components from the tail to find the last init one */
+	/* traverse the components from the tail to find the last init one,
+	 * but not a foreign one, e.g. for HSM, which has no stripes to copy
+	 */
 	comp = list_last_entry(&layout->llot_comp_list, typeof(*comp),
 			       llc_list);
 	while (comp != head) {
-		if (comp->llc_flags & LCME_FL_INIT)
+		if (comp->llc_flags & LCME_FL_INIT &&
+		    comp->llc_pattern != LLAPI_LAYOUT_FOREIGN)
 			break;
 		comp = list_last_entry(&comp->llc_list, typeof(*comp),
 				       llc_list);
@@ -4207,7 +4213,8 @@ int llapi_layout_get_last_init_comp(struct llapi_layout *layout)
 
 	layout->llot_cur_comp = comp;
 
-	return comp->llc_flags & LCME_FL_INIT ? 0 : -EINVAL;
+	return comp->llc_flags & LCME_FL_INIT &&
+	       comp->llc_pattern != LLAPI_LAYOUT_FOREIGN ? 0 : -EINVAL;
 }
 
 /**
@@ -4285,6 +4292,7 @@ static int mirror_find_stale_kind(struct llapi_layout *layout,
 
 	while (rc == 0) {
 		struct llapi_layout_comp *data_comp = NULL;
+		struct llapi_layout_comp *cur;
 		uint32_t id;
 		uint32_t mirror_id;
 		uint32_t flags;
@@ -4301,6 +4309,10 @@ static int mirror_find_stale_kind(struct llapi_layout *layout,
 		if (find_ec && !(flags & LCME_FL_PARITY))
 			goto next;
 		if (!find_ec && (flags & LCME_FL_PARITY))
+			goto next;
+		/* only a copytool brings an HSM or PCC mirror back in sync */
+		cur = layout->llot_cur_comp;
+		if (cur->llc_pattern == LLAPI_LAYOUT_FOREIGN)
 			goto next;
 
 		rc = llapi_layout_mirror_id_get(layout, &mirror_id);
@@ -4465,6 +4477,10 @@ int llapi_mirror_find(struct llapi_layout *layout, uint64_t file_start,
 			goto next;
 
 		if (flags & LCME_FL_PARITY)
+			goto next;
+
+		/* an HSM or PCC mirror has no data in Lustre to copy */
+		if (layout->llot_cur_comp->llc_pattern == LLAPI_LAYOUT_FOREIGN)
 			goto next;
 
 		rc = llapi_layout_mirror_id_get(layout, &rid);

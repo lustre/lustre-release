@@ -32,7 +32,8 @@ it will be converted to a regular non-mirrored file.
 If the deleted mirror is a data mirror that has an associated erasure coding
 (EC) parity mirror, the MDS deletes the parity mirror along with the data
 mirror in a single operation. Deleting the last data mirror is refused, since
-a file left holding parity mirrors alone cannot be read. When deleting a
+a file left holding only parity mirrors, or foreign mirrors such as those of
+PCC-RO or HSM, cannot be read. When deleting a
 parity mirror directly, a warning is printed when it takes away the last
 redundant copy of the file, since the data mirror it protected is then left
 alone. No warning is printed while another data mirror remains, and

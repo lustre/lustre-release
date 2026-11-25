@@ -2672,7 +2672,7 @@ void lustre_swab_lov_comp_md_v1(struct lov_comp_md_v1 *lum)
 		if (v1->lmm_magic == __swab32(LOV_USER_MAGIC_FOREIGN) ||
 		    v1->lmm_magic == LOV_USER_MAGIC_FOREIGN) {
 			lustre_swab_lov_hsm_md((struct lov_hsm_md *)v1);
-			return;
+			continue;
 		}
 
 		stripe_count = v1->lmm_stripe_count;

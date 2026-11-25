@@ -2495,6 +2495,26 @@ recheck:
 		tmp.lb_len = le32_to_cpu(ent->lcme_size);
 
 		lum = tmp.lb_buf;
+		/* llapi_layout_to_lum() gives a foreign mirror this pattern,
+		 * and lod_qos_parse_config() drops it when a file is created
+		 * (LU-14319), but it is not a valid component otherwise
+		 */
+		if (!is_from_disk && lo->ldo_comp_cnt == 0 &&
+		    !S_ISDIR(lod2lu_obj(lo)->lo_header->loh_attr) &&
+		    le32_to_cpu(lum->lmm_pattern) == LOV_PATTERN_FOREIGN &&
+		    (le32_to_cpu(lum->lmm_magic) == LOV_USER_MAGIC_V1 ||
+		     le32_to_cpu(lum->lmm_magic) == LOV_USER_MAGIC_V3)) {
+			if (le64_to_cpu(ext->e_start) != 0 ||
+			    le64_to_cpu(ext->e_end) != LUSTRE_EOF) {
+				CDEBUG(D_LAYOUT,
+				       "invalid foreign component "DEXT"\n",
+				       le64_to_cpu(ext->e_start),
+				       le64_to_cpu(ext->e_end));
+				RETURN(-EINVAL);
+			}
+			continue;
+		}
+
 		if (le32_to_cpu(lum->lmm_magic) == LOV_MAGIC_FOREIGN) {
 			struct lov_foreign_md *lfm;
 			struct lov_hsm_md *lhm;
