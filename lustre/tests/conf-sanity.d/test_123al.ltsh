@@ -1,0 +1,63 @@
+# ---
+# keywords: [mgs, llog]
+# subtests:
+#   123al:
+#     summary: llog_catlist lists many logs once without leaking
+#     jira: LU-20377
+#     description: >
+#       Fork the config logs until "lctl llog_catlist" needs several
+#       ioctl calls.  Check that each log is listed exactly once, and
+#       that repeated listing does not increase the MGS memory use.  The
+#       last log of a page was listed again at the start of the next
+#       page, and the logs not yet listed were leaked.
+#     requires:
+#       mgs_version: v2_17_62
+#       reason: llog_catlist paging and leak fixes
+#     modifies: [config]
+# ...
+
+test_123al() {
+	local base=$(do_facet mgs "$LCTL --device MGS llog_catlist" |
+		     grep -c "^config_log: $FSNAME-")
+	local forks=$((16384 / (base * 30) + 1))
+	local before
+	local after
+	local names
+	local i
+
+	(( base > 0 )) || error "no $FSNAME config logs listed"
+	# each forked log adds about 30 bytes, fill two 8KiB ioctl buffers
+	for ((i = 0; i < forks; i++)); do
+		names+=" tst123al$i"
+	done
+	# lcfg_erase fails if there is no params log, but erases the logs
+	stack_trap "for n in $names; do \
+		do_facet mgs $LCTL --device MGS lcfg_erase \$n || true; \
+		done > /dev/null 2>&1"
+	for i in $names; do
+		do_facet mgs "$LCTL --device MGS lcfg_fork $FSNAME $i" ||
+			error "lcfg_fork $FSNAME $i failed"
+	done
+
+	local list=$(do_facet mgs "$LCTL --device MGS llog_catlist")
+	local total=$(wc -l <<< "$list")
+	local uniq=$(sort -u <<< "$list" | wc -l)
+	local forked=$(grep -c "^config_log: tst123al" <<< "$list")
+
+	echo "listed $total logs, $uniq unique, $forked forked"
+	(( $(wc -c <<< "$list") > 16384 )) ||
+		error "listing of $total logs fits in two ioctl calls"
+	(( total == uniq )) || error "$((total - uniq)) logs listed twice"
+	(( forked == base * forks )) ||
+		error "listed $forked forked logs, expected $((base * forks))"
+
+	do_facet mgs "$LCTL --device MGS llog_catlist" > /dev/null
+	before=$(do_facet mgs $LCTL get_param -n memused)
+	do_facet mgs "for i in {1..100}; do \
+		$LCTL --device MGS llog_catlist > /dev/null; done"
+	after=$(do_facet mgs $LCTL get_param -n memused)
+	echo "MGS memused before $before after $after"
+	# the leak was over 1MB for 100 listings of three pages
+	(( after - before < 262144 )) ||
+		error "memused grew by $((after - before)) bytes"
+}

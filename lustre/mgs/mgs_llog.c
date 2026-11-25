@@ -2378,7 +2378,7 @@ int mgs_clear_configs(const struct lu_env *env,
 
 	OBD_ALLOC(namedash, strlen(name) + 2);
 	if (namedash == NULL)
-		GOTO(out, rc = -ENOMEM);
+		GOTO(free_list, rc = -ENOMEM);
 	snprintf(namedash, strlen(name) + 2, "%s-", name);
 
 	list_for_each_entry(dirent, &dentry_list, mde_list) {
@@ -2395,11 +2395,12 @@ int mgs_clear_configs(const struct lu_env *env,
 			break;
 	}
 
+	OBD_FREE(namedash, strlen(name) + 2);
+free_list:
 	list_for_each_entry_safe(dirent, n, &dentry_list, mde_list) {
 		list_del_init(&dirent->mde_list);
 		mgs_direntry_free(dirent);
 	}
-	OBD_FREE(namedash, strlen(name) + 2);
 out:
 	spin_lock(&mgs_obd->obd_dev_lock);
 	if (conn_state)
@@ -5447,8 +5448,9 @@ int mgs_list_logs(const struct lu_env *env, struct mgs_device *mgs,
 		if (suffix != NULL) {
 			len = prefix_len + dirent->mde_len + 1;
 			if (remains - len < 0) {
-				/* No enough space for this record */
+				/* No space, list this one in the next call */
 				mgs_direntry_free(dirent);
+				start++;
 				goto out;
 			}
 			start++;
@@ -5462,13 +5464,20 @@ int mgs_list_logs(const struct lu_env *env, struct mgs_device *mgs,
 			remains -= len;
 		}
 		mgs_direntry_free(dirent);
-		if (remains <= 1)
-			/* Full */
+		if (remains <= 1) {
+			/* Full, list the next record in the next call */
+			start++;
 			goto out;
+		}
 	}
 	/* Finished */
 	start = 0;
 out:
+	/* free entries not yet listed when the buffer filled up */
+	list_for_each_entry_safe(dirent, n, &log_list, mde_list) {
+		list_del_init(&dirent->mde_list);
+		mgs_direntry_free(dirent);
+	}
 	data->ioc_count = start;
 	RETURN(rc);
 }
