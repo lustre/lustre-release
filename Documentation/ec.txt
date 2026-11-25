@@ -123,9 +123,12 @@ long as we have at least 75% of the requested amount.
 Stripe allocation for the ec mirror
 -----------------------------------
 For the EC component we require one OST object per parity and raid set.
-If there are not enough unique OSTs for the parity stripes
-then OSTs selected for the data component will be reused as long
-as they are from a different raid set.
+If there are not enough unique OSTs for the parity stripes, OSTs
+used by the data or the parity of other raid sets, or by other
+components, are reused, but never an OST or failure domain of the
+same raid set, nor a failure domain of an overlapping component of
+another mirror.  If two parity stripes then share an OST, the parity
+component is marked overstriped.
 
 
 Examples:

@@ -1,4 +1,4 @@
-.TH OBDFILTER...FAILURE_DOMAIN 4 2026-10-07 Lustre "Lustre Kernel Interfaces"
+.TH OBDFILTER...FAILURE_DOMAIN 4 2026-11-25 Lustre "Lustre Kernel Interfaces"
 .SH NAME
 obdfilter.failure_domain, mdt.failure_domain \- control the failure_domain for OSTs and MDTs
 .SH SYNOPSIS
@@ -71,8 +71,10 @@ so a layout needs only as many failure domains as its largest RAID set has
 data and parity stripes.
 If there are fewer failure domains than that, the RAID sets are made with
 fewer data stripes each, down to 3/4 of the requested number, or of the
-largest RAID set if that is smaller, and otherwise the file cannot be
-created.
+largest RAID set if that is smaller, and otherwise with as many data stripes
+as fit with all of the parity stripes, down to one data stripe each.
+Only with no more failure domains than parity stripes per RAID set can the
+file not be created.
 The data stripes of a component are on different OSTs unless overstriping
 .RB ( "lfs setstripe -C" )
 is used.

@@ -547,7 +547,8 @@ out:
  *
  * Parity components (LCME_FL_PARITY):
  * - single raid set: llc_cstripe_count unique OSTs
- * - multiple raid sets: 0 (parity can reuse data OSTs from other sets)
+ * - multiple raid sets: 0 (parity can use the data and parity OSTs of
+ *   other sets, and OSTs no component uses)
  *
  * EC-protected data components (llc_dstripe_count != 0):
  * - single raid set: stripe_count, plus cstripe when @include_cstripe
@@ -996,6 +997,98 @@ static int lod_ec_data_range_for_parity(struct ec_split_comp *sc,
 }
 
 /**
+ * lod_ec_ost_conflicts() - Check an OST against the stripes of a raid set
+ * @lod: LOD device
+ * @ost_idx: index of the OST candidate
+ * @indices: OST indices of the stripes to check against
+ * @count: number of entries in @indices
+ * @fdom: also check the failure domain of @ost_idx
+ *
+ * Return: true if @ost_idx, or with @fdom its non-zero failure domain, is
+ *	   already used by one of the stripes in @indices
+ */
+static bool lod_ec_ost_conflicts(struct lod_device *lod, __u32 ost_idx,
+				 const __u32 *indices, int count, bool fdom)
+{
+	__u32 domain = OST_TGT(lod, ost_idx)->ltd_qos.ltq_failure_domain;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if (indices[i] == ost_idx)
+			return true;
+		/* data read from disk may be on an OST that is gone */
+		if (fdom && domain &&
+		    indices[i] < lod->lod_ost_descs.ltd_tgts_size &&
+		    test_bit(indices[i], lod->lod_ost_bitmap) &&
+		    OST_TGT(lod, indices[i])->ltd_qos.ltq_failure_domain ==
+		    domain)
+			return true;
+	}
+
+	return false;
+}
+
+/**
+ * lod_ec_parity_ost_usable() - Check an OST as RR and QoS would for parity
+ * @env: execution environment for this thread
+ * @lo: LOD object
+ * @ost_idx: index of the OST candidate
+ * @reserve: space to reserve on the OST
+ * @slow: allow what the slowest RR pass allows
+ *
+ * Return: true if the allocators would use @ost_idx, false if
+ *	   lod_statfs_and_check() rejects it, unless @slow and it is only
+ *	   reconnecting, or, unless @slow, it is short of precreated objects
+ *	   or degraded
+ */
+static bool lod_ec_parity_ost_usable(const struct lu_env *env,
+				     struct lod_object *lo, __u32 ost_idx,
+				     __u64 reserve, bool slow)
+{
+	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
+	struct lod_tgt_desc *ost = OST_TGT(lod, ost_idx);
+	int rc;
+
+	if (CFS_FAIL_CHECK(OBD_FAIL_MDS_OSC_PRECREATE) && ost_idx == 0)
+		return false;
+	rc = lod_statfs_and_check(env, lod, &lod->lod_ost_descs, ost, reserve);
+	/* the slowest RR pass also uses a reconnecting OST */
+	if (rc && !(slow && rc == -EAGAIN))
+		return false;
+	if (slow)
+		return true;
+
+	return ost->ltd_statfs.os_fprecreated &&
+	       !(ost->ltd_statfs.os_state & OS_STATFS_DEGRADED);
+}
+
+static bool lod_fdom_check_flr_allowed(struct lod_object *lo,
+				       struct lod_tgt_desc *ost,
+				       __u32 nfound, __u32 *ost_indices,
+				       struct lod_layout_component *lod_comp,
+				       struct lod_layout_component *linked);
+
+/* whether a component other than @data and @parity has a stripe on the OST */
+static bool lod_ec_ost_used_elsewhere(struct lod_object *lo, __u32 ost_idx,
+				      struct lod_layout_component *data,
+				      struct lod_layout_component *parity)
+{
+	struct lod_layout_component *comp;
+	int i, j;
+
+	for (i = 0; i < lo->ldo_comp_cnt; i++) {
+		comp = &lo->ldo_comp_entries[i];
+		if (comp == data || comp == parity || !comp->llc_ost_indices)
+			continue;
+		for (j = 0; j < comp->llc_stripe_count; j++)
+			if (comp->llc_ost_indices[j] == ost_idx)
+				return true;
+	}
+
+	return false;
+}
+
+/**
  * lod_ec_add_parities() - Add additional parity OSTs to parity_comp.
  * @env: execution environment for this thread
  * @lo: LOD object
@@ -1004,31 +1097,59 @@ static int lod_ec_data_range_for_parity(struct ec_split_comp *sc,
  * @sc: split information
  * @data_comp: the data component which has already been allocated OSTs
  * @parity_comp: the current parity comp.
+ * @pool_osts: OSTs of the pool of @parity_comp, locked by the caller, or
+ *	       NULL for all OSTs
+ * @reserve: space to reserve on each OST
  * @stripe: striping created
  * @ost_indices: ost indices of striping created
+ * @overstriped: set if the complete @parity_comp has two stripes on one OST
+ * @can_block: also wait for objects to be precreated
  *
- * Fill remaining parity stripes by reusing OSTs from the linked data
- * component when short of unique targets (multi-raid-set EC only).
+ * Fill the remaining parity stripes of a multi-raid-set EC layout when the
+ * allocator is short of unique targets.  The allocator tries each OST only
+ * for the raid set it is placing parity for at the time, and with -c never
+ * an OST with data, so an OST that is in a domain of one raid set is not
+ * tried again for the next one.  Try every OST for each raid set: first
+ * those no component of the file uses and mirror avoidance allows, then
+ * those with the data, then the parity, of other raid sets, and last those
+ * used by other components or mirrors, so that losing one OST costs the
+ * stripes of only one mirror where possible, each only if it has
+ * precreated objects and is not degraded.  Last, with @can_block, like the
+ * slowest RR pass, also try the OSTs that are reconnecting, degraded or
+ * short of precreated objects, waiting for objects to be precreated.  An
+ * OST whose object can not be declared is not tried again in this call, or
+ * only once more when waiting is allowed.
  *
- * OST identity always uses the current raid set only, so multi-raid-set
- * -c layouts can recycle a data OST from another set (sanity-ec 27b).
- * A whole-component OST scan would reject the candidate at pos against
- * itself and never place parity.
+ * A raid set may not use an OST, or a non-zero failure domain, of its own
+ * data or parity stripes, see failure-domain.txt 3.1, nor a domain of an
+ * overlapping component of another mirror, see 3.2.  Other raid sets may
+ * share them, so as long as the failure domains (or OSTs, without domains)
+ * that other mirrors leave free fit the largest raid set, see
+ * lod_ec_fit_fdoms(), every raid set can get its parity stripes.
  *
- * Failure domains (non-zero) must differ from those of the data and
- * parity stripes of the same raid set, see failure-domain.txt 3.1.
+ * Return: number of stripes found for @parity_comp
  */
 static __u32 lod_ec_add_parities(const struct lu_env *env,
 				 struct lod_object *lo, struct thandle *th,
 				 __u32 nfound, struct ec_split_comp *sc,
 				 struct lod_layout_component *data_comp,
 				 struct lod_layout_component *parity_comp,
-				 struct dt_object **stripe, __u32 *ost_indices)
+				 struct lu_tgt_pool *pool_osts, __u64 reserve,
+				 struct dt_object **stripe, __u32 *ost_indices,
+				 bool *overstriped, bool can_block)
 {
-	int i, pos, tries;
 	struct lod_device *lod = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
+	struct lod_avoid_guide *lag = &lod_env_info(env)->lti_avoid;
+	__u32 *data = data_comp->llc_ost_indices;
+	unsigned long *failed = NULL, *failed_wait = NULL;
+	unsigned long *in_data = NULL, *in_parity = NULL;
+	int pass, npass, start, num, cur_rs, first;
+	unsigned int words;
+	bool reused = false;
+	bool on_parity = false;
+	bool on_data;
 	struct dt_object *o;
-	struct lod_tgt_desc *ost1, *ost2;
+	__u32 i, n, ost_idx;
 
 	if (IS_ERR_OR_NULL(lod))
 		return nfound;
@@ -1037,98 +1158,128 @@ static __u32 lod_ec_add_parities(const struct lu_env *env,
 	    !parity_comp->llc_cstripe_count)
 		return nfound;
 
-	for (pos = 0, tries = 0;
-	     nfound < parity_comp->llc_stripe_count &&
-	       tries <= data_comp->llc_stripe_count;
-	     pos = (pos + 1) % data_comp->llc_stripe_count, tries++) {
-		bool already_used;
-		int start, num, cur_rs;
+	/* the caller's lod_getref() keeps ltd_tgts_size from changing */
+	n = pool_osts ? pool_osts->op_count : lod->lod_ost_descs.ltd_tgts_size;
+	if (!n)
+		return nfound;
+	/*
+	 * declares that failed without, and with waiting for objects, and
+	 * the OSTs with data, and with parity, so wide layouts need no scans
+	 */
+	words = BITS_TO_LONGS(lod->lod_ost_descs.ltd_tgts_size);
+	OBD_ALLOC_PTR_ARRAY(failed, 4 * words);
+	if (failed) {
+		failed_wait = failed + words;
+		in_data = failed + 2 * words;
+		in_parity = failed + 3 * words;
+		/* data read from disk may be on an OST that is gone */
+		for (i = 0; i < data_comp->llc_stripe_count; i++)
+			if (data[i] < lod->lod_ost_descs.ltd_tgts_size)
+				set_bit(data[i], in_data);
+		for (i = 0; i < nfound; i++)
+			if (ost_indices[i] < lod->lod_ost_descs.ltd_tgts_size)
+				set_bit(ost_indices[i], in_parity);
+	}
+	/* without the bitmaps a failing OST would block once per stripe */
+	npass = can_block && failed ? 5 : 4;
 
-		/*
-		 * Find the current raid set for nfound and the indices
-		 * spanned by it.
-		 */
+	while (nfound < parity_comp->llc_stripe_count) {
 		cur_rs = lod_ec_data_range_for_parity(sc, parity_comp,
 						      nfound, &start, &num);
+		first = cur_rs * parity_comp->llc_cstripe_count;
+		o = NULL;
+		for (pass = 0; pass < npass && !o; pass++) {
+			for (i = 0; i < n; i++) {
+				/* spread the stripes over the OSTs */
+				ost_idx = (i + nfound) % n;
+				if (pool_osts)
+					ost_idx = pool_osts->op_array[ost_idx];
+				if (!test_bit(ost_idx, lod->lod_ost_bitmap) ||
+				    !OST_TGT(lod, ost_idx)->ltd_active)
+					continue;
+				if (failed && test_bit(ost_idx, pass < 4 ?
+						       failed : failed_wait))
+					continue;
+				/* the stripes of this raid set */
+				if (lod_ec_ost_conflicts(lod, ost_idx,
+							 data + start, num,
+							 true) ||
+				    lod_ec_ost_conflicts(lod, ost_idx,
+							 ost_indices + first,
+							 nfound - first, true))
+					continue;
+				/* OSTs with parity of other raid sets */
+				on_parity = in_parity ?
+					test_bit(ost_idx, in_parity) :
+					lod_ec_ost_conflicts(lod, ost_idx,
+							     ost_indices,
+							     nfound, false);
+				if (pass < 2 && on_parity)
+					continue;
+				/* OSTs with data of the other raid sets */
+				on_data = in_data ? test_bit(ost_idx, in_data) :
+					  lod_ec_ost_conflicts(lod, ost_idx,
+						data, data_comp->llc_stripe_count,
+						false);
+				if (pass < 1 && on_data)
+					continue;
+				/*
+				 * OSTs used by other components or mirrors, but
+				 * not the data this parity protects, which mirror
+				 * avoidance counts as another mirror
+				 */
+				if (pass < 3 &&
+				    (lod_ec_ost_used_elsewhere(lo, ost_idx,
+							       data_comp,
+							       parity_comp) ||
+				     (!on_data &&
+				      lod_should_avoid_ost(lo, lag, ost_idx))))
+					continue;
+				if (lo->ldo_mirror_count > 1 &&
+				    !lod_fdom_check_flr_allowed(lo,
+						OST_TGT(lod, ost_idx), nfound,
+						ost_indices, parity_comp,
+						data_comp))
+					continue;
+				if (!lod_ec_parity_ost_usable(env, lo, ost_idx,
+							      reserve,
+							      pass == 4))
+					continue;
 
-		ost1 = OST_TGT(lod, data_comp->llc_ost_indices[pos]);
-
-		/*
-		 * pos already belongs to the raid set we are filling parity
-		 * for, so it is always already in use there - reject without
-		 * comparing (comparing would trivially match itself).
-		 */
-		if (pos >= start && pos < start + num) {
-			already_used = true;
-		} else {
-			already_used = false;
-			for (i = start; i < start + num; i++) {
-				if (data_comp->llc_ost_indices[i] ==
-				    data_comp->llc_ost_indices[pos]) {
-					already_used = true;
+				o = lod_qos_declare_object_on(env, lod,
+							      ost_idx,
+							      pass == 4, th);
+				if (!IS_ERR(o))
 					break;
-				}
+				CDEBUG(D_OTHER,
+				       "can't declare object on #%u: %d\n",
+				       ost_idx, (int)PTR_ERR(o));
+				if (failed)
+					set_bit(ost_idx, pass < 4 ?
+						failed : failed_wait);
+				o = NULL;
 			}
 		}
-		if (already_used)
-			continue;
+		if (!o)
+			break;
 
-		/* domain vs the data stripes of this raid set */
-		if (ost1->ltd_qos.ltq_failure_domain) {
-			for (i = start; i < start + num; i++) {
-				ost2 = OST_TGT(lod,
-					       data_comp->llc_ost_indices[i]);
-				if (ost1->ltd_qos.ltq_failure_domain ==
-				    ost2->ltd_qos.ltq_failure_domain) {
-					already_used = true;
-					break;
-				}
-			}
-			if (already_used)
-				continue;
-		}
-
-		/* OST identity vs parity already placed in this raid set */
-		for (i = cur_rs * parity_comp->llc_cstripe_count;
-		     i < nfound; i++) {
-			if (ost_indices[i] ==
-			    data_comp->llc_ost_indices[pos]) {
-				already_used = true;
-				break;
-			}
-		}
-		if (already_used)
-			continue;
-
-		/* domain vs the parity already placed in this raid set */
-		if (ost1->ltd_qos.ltq_failure_domain) {
-			for (i = cur_rs * parity_comp->llc_cstripe_count;
-			     i < nfound; i++) {
-				ost2 = OST_TGT(lod, ost_indices[i]);
-				if (ost1->ltd_qos.ltq_failure_domain ==
-				    ost2->ltd_qos.ltq_failure_domain) {
-					already_used = true;
-					break;
-				}
-			}
-			if (already_used)
-				continue;
-		}
-
-		o = lod_qos_declare_object_on(env, lod,
-				data_comp->llc_ost_indices[pos], true, th);
-		if (IS_ERR(o)) {
-			CDEBUG(D_OTHER, "can't declare object on #%u: %d\n",
-			       data_comp->llc_ost_indices[pos],
-			       (int) PTR_ERR(o));
-			return nfound;
-		}
+		/* another raid set has parity on this OST */
+		if (on_parity)
+			reused = true;
+		if (in_parity)
+			set_bit(ost_idx, in_parity);
 		stripe[nfound] = o;
-		ost_indices[nfound] = data_comp->llc_ost_indices[pos];
+		ost_indices[nfound] = ost_idx;
 		nfound++;
-		/* Found an OST so reset the tries counter to 0 */
-		tries = 0;
 	}
+
+	/* only an allocation that is kept may have stripes on one OST */
+	if (reused && nfound == parity_comp->llc_stripe_count) {
+		parity_comp->llc_pattern |= LOV_PATTERN_OVERSTRIPING;
+		*overstriped = true;
+	}
+	if (failed)
+		OBD_FREE_PTR_ARRAY(failed, 4 * words);
 
 	return nfound;
 }
@@ -2120,15 +2271,18 @@ repeat_find:
 	 */
 	if (lod_comp->llc_cstripe_count &&
 	    stripe_idx < stripe_count) {
-		/* We can only reuse data stripes for parity if there is more
-		 * than one raid set.
+		/* Only with more than one raid set can parity reuse the
+		 * OSTs of the other raid sets.
 		 */
 		if ((lod_comp->llc_flags & LCME_FL_PARITY) &&
 		    (ec_raidset_count(sc) > 1))
 			stripe_idx = lod_ec_add_parities(env, lo, th,
 							 stripe_idx, sc,
 							 data_comp, lod_comp,
-							 stripe, ost_indices);
+							 pool ? osts : NULL,
+							 reserve, stripe,
+							 ost_indices,
+							 &overstriped, true);
 		/*
 		 * EC-protected data component is short of unique OSTs.
 		 * With overstriping (-C) reuse OSTs from earlier raid
@@ -2920,6 +3074,7 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 	unsigned int i;
 	__u32 nfound, good_osts, stripe_count, stripe_count_min;
 	bool overstriped = false;
+	bool reuse;
 	int stripes_per_ost = 1;
 	__u32 orig_count, orig_dstripe, orig_pdstripe = 0;
 	struct ec_split_comp orig_sc = *sc;
@@ -3129,11 +3284,18 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 			    && lod_comp_is_ost_used(env, lo, idx))
 				continue;
 
-			if (lod_qos_is_tgt_used(env, idx, nfound)) {
-				if (lod_comp->llc_pattern &
-				    LOV_PATTERN_OVERSTRIPING)
-					overstriped = true;
-				else
+			reuse = lod_qos_is_tgt_used(env, idx, nfound);
+			if (reuse) {
+				__u32 p = lod_comp->llc_cstripe_count;
+
+				if (!(lod_comp->llc_pattern &
+				      LOV_PATTERN_OVERSTRIPING))
+					continue;
+				/* parity overstripes only over raid sets */
+				if ((lod_comp->llc_flags & LCME_FL_PARITY) &&
+				    p && lod_ec_ost_conflicts(lod, idx,
+						ost_indices + nfound / p * p,
+						nfound % p, false))
 					continue;
 			}
 
@@ -3168,6 +3330,8 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 				continue;
 			}
 
+			if (reuse)
+				overstriped = true;
 			lod_avoid_update(lo, lag);
 			lod_qos_tgt_in_use(env, nfound, idx);
 			stripe[nfound] = o;
@@ -3198,12 +3362,15 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 		if (lod_comp->llc_flags & LCME_FL_PARITY) {
 			/* If this was a parity allocation we have already
 			 * allocated as many unique OSTs as we could. If there
-			 * are still missing, try to re-use OSTs from the
-			 * corresponding data component.
+			 * are still missing, try to re-use OSTs of the other
+			 * raid sets.  A single raid set falls back to RR.
 			 */
-			nfound = lod_ec_add_parities(env, lo, th, nfound, sc,
-						     data_comp, lod_comp,
-						     stripe, ost_indices);
+			if (ec_raidset_count(sc) > 1)
+				nfound = lod_ec_add_parities(env, lo, th,
+						nfound, sc, data_comp,
+						lod_comp, pool ? osts : NULL,
+						reserve, stripe, ost_indices,
+						&overstriped, false);
 		} else if (lod_comp->llc_pattern & LOV_PATTERN_OVERSTRIPING) {
 			/* Overstriping (-C): reuse OSTs from earlier raid
 			 * sets until the requested stripe count is met.
@@ -4506,13 +4673,15 @@ static unsigned int lod_ec_fdom_count(struct lod_device *lod,
  * sets smaller than K, use raid sets as large as the domains allow, at most
  * K and at least K - K/4 (or 3/4 of the stripes if fewer than K), as many
  * as there are data stripes for at K - K/4 each, and leave out the other
- * data stripes, see ec_split_stripes().  Otherwise keep the raid sets of K
- * if they fit.  This only depends on the stripe count that fits the OSTs,
- * not on a larger one requested.
+ * data stripes, see ec_split_stripes().  If raid sets that large do not
+ * fit either, keep M and all (or all but one) of the data stripes in raid
+ * sets as large as fit, since M may be larger than K.  Otherwise keep the
+ * raid sets of K if they fit.  This only depends on the stripe count that
+ * fits the OSTs, not on a larger one requested.
  *
  * Return:
  * * %0 if the raid sets fit, possibly with fewer data stripes each
- * * %-ENOSPC if there are too few OSTs or failure domains
+ * * %-ENOSPC if there are no more OSTs or failure domains than M
  */
 static int lod_ec_fit_fdoms(struct lod_device *lod,
 			    struct lod_layout_component *data,
@@ -4569,10 +4738,22 @@ static int lod_ec_fit_fdoms(struct lod_device *lod,
 				ec_split_stripes(count, k2, &sc);
 			}
 			fitted = true;
+		} else if (!fits && k2) {
+			/*
+			 * raid sets of 3/4 of K do not fit either, so keep M
+			 * and the data stripes in the raid sets of k2 that do,
+			 * with at most LOV_MAX_STRIPE_COUNT parity stripes
+			 */
+			count = min(count, LOV_MAX_STRIPE_COUNT / p * k2);
+			ec_split_stripes(count, k2, &sc);
+			while (sc.esc_k0 > k2) {
+				count--;
+				ec_split_stripes(count, k2, &sc);
+			}
+			fitted = true;
 		} else if (!fits) {
-			CDEBUG(D_LAYOUT, "%s: EC %u+%u needs %u OSTs or domains, has %u\n",
-			       lod2obd(lod)->obd_name, kreq, p, kmin + p,
-			       nfdom);
+			CDEBUG(D_LAYOUT, "%s: EC %u+%u needs more than %u OSTs or domains\n",
+			       lod2obd(lod)->obd_name, kreq, p, nfdom);
 			return -ENOSPC;
 		}
 	}

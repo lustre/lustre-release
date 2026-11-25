@@ -3862,6 +3862,46 @@ test_8p() {
 }
 run_test 8p "p>k multi-raidset -c 5 --ec 2+3 create/resync/verify"
 
+test_8r() {
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 for parity on other raid sets' data"
+	(( OSTCOUNT >= 8 )) || skip_env "needs >= 8 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local pool=$TESTNAME
+	local mids sib_osts o
+
+	stack_trap "rm -f $tf"
+	create_pool $FSNAME.$pool || error "create pool $pool failed"
+	pool_add_targets $pool 0 6 || error "add OST0-6 to pool failed"
+
+	# -c 4 --ec 2+3 in a 7-OST pool, with OSTs outside it so that mirror
+	# avoidance is not exhausted: the sibling mirror uses 2 OSTs and leaves
+	# 1 free, so each raid set needs the data OSTs of the other one and the
+	# free OST for its parity, and none on the sibling mirror
+	$LFS mirror create -N -E -1 -c 4 -p $pool -N -E -1 -c 2 -p $pool $tf ||
+		error "mirror create failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 conv=fsync ||
+		error "write $tf failed"
+	mids=($(mirror_ids_of $tf))
+	sib_osts=" $(mirror_ost_indices $tf ${mids[1]} | xargs) "
+
+	$LFS mirror extend --mirror-id ${mids[0]} --ec 2+3 $tf ||
+		error "mirror extend --ec 2+3 failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	$LFS mirror verify $tf || error "verify $tf failed"
+
+	mids=($(mirror_ids_of $tf))
+	for o in $(mirror_ost_indices $tf ${mids[-1]}); do
+		[[ $sib_osts != *" $o "* ]] || {
+			$LFS getstripe $tf
+			error "parity OST $o used by mirror ${mids[1]}"
+		}
+	done
+}
+run_test 8r "EC parity uses other raid sets' data before other mirrors"
+
 test_10() {
 	local tf=${DIR}/${tdir}/$tfile
 
@@ -5766,13 +5806,34 @@ test_27h() {
 	pool_add_targets $pool 0 $((nost - 1)) ||
 		error "add OSTs to $pool failed"
 	# a single raid set can have K - K/4 data stripes, as for -c, but
-	# then K + P does not fit, with both the RR (100) and QoS (0) allocators
+	# then K + P does not fit, so use smaller raid sets that keep P, with
+	# both the RR (100) and QoS (0) allocators
 	for rr in 100 0; do
 		do_nodes $mdts \
 			"$LCTL set_param lod.$FSNAME-*.qos_threshold_rr=$rr"
+		if (( MDS1_VERSION < $(version_code 2.17.62) )); then
+			$LFS setstripe -E -1 -S 1M -c $k -p $pool \
+				--ec $k+$p $tf.$rr &&
+				error "setstripe --ec $k+$p on $nost OSTs worked"
+			continue
+		fi
 		$LFS setstripe -E -1 -S 1M -c $k -p $pool --ec $k+$p \
-			$tf.$rr &&
-			error "setstripe --ec $k+$p on $nost OSTs succeeded"
+			$tf.$rr || error "setstripe --ec $k+$p failed, rr=$rr"
+		verify_ec_stripe_count $tf.$rr 131074 $((nost - p)) $p
+		# with one more OST than P, each data stripe is a raid set of
+		# its own, and the parity of the two raid sets shares OSTs
+		$LFS setstripe -E -1 -S 1M -c 2 -p $pool \
+			--ec-expert 2+$((nost - 1)) $tf.k1$rr ||
+			error "setstripe --ec 2+$((nost - 1)) failed, rr=$rr"
+		verify_ec_stripe_count $tf.k1$rr 131074 1 $((nost - 1))
+		$LFS getstripe -I131074 $tf.k1$rr | grep -q overstriped || {
+			$LFS getstripe $tf.k1$rr
+			error "rr=$rr: parity of $tf.k1$rr not overstriped"
+		}
+		# but fail if there are no more OSTs than P
+		$LFS setstripe -E -1 -S 1M -c 2 -p $pool --ec-expert 2+$nost \
+			$tf.p$rr 2>&1 | grep "No space left" ||
+			error "setstripe --ec 2+$nost did not fail with ENOSPC"
 	done
 
 	(( MDS1_VERSION >= $(version_code 2.17.62) )) || return 0
@@ -5944,10 +6005,16 @@ test_27k() {
 	done
 
 	# the pool reduces -c 16 to a single 6+2 raid set, which does not fit
-	# 6 OSTs, and 4+2 is below 3/4 of the requested 6 data stripes
-	$LFS setstripe -E -1 -S 1M -c 16 -p ${TESTNAME}_6 --ec 6+2 $tf.6 &&
-		error "setstripe -c 16 --ec 6+2 on 6 OSTs succeeded"
-	return 0
+	# 6 OSTs, and 4+2 is below 3/4 of the requested 6 data stripes, so
+	# keep the 2 parity stripes and use all 6 data stripes in raid sets
+	# of at most 4, {3, 3}+2
+	$LFS setstripe -E -1 -S 1M -c 16 -p ${TESTNAME}_6 --ec 6+2 $tf.6 ||
+		error "setstripe -c 16 --ec 6+2 on 6 OSTs failed"
+	(( $($LFS getstripe -I65537 -c $tf.6) == 6 )) || {
+		$LFS getstripe $tf.6
+		error "-c 16 --ec 6+2 on 6 OSTs not 6 stripes"
+	}
+	verify_ec_stripe_count $tf.6 131074 4 2
 }
 run_test 27k "test EC raid sets of a -c wider than the OSTs stay large"
 
@@ -6720,6 +6787,57 @@ test_31h() {
 }
 run_test 31h "no raidset with a single data stripe for k=2"
 
+test_31i() {
+	# with 8 OSTs, 4 domains have 2 OSTs each and 5 domains 1 or 2, so the
+	# parity of a raid set may need OSTs of the other raid set
+	(( OSTCOUNT >= 8 )) || skip "needs >= 8 OSTs"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 to share parity OSTs of raid sets"
+	enable_ec
+
+	local mdts=$(mdts_nodes)
+	local qos_old=$(do_facet mds1 \
+		"$LCTL get_param -n lod.$FSNAME-*.qos_threshold_rr" | head -n 1)
+	local td=$DIR/$tdir
+	local nfdom rr tf count
+
+	# The MDTs do not show the failure domains of their OSTs, and with DNE
+	# another MDT can still have the old ones after the wait below, so
+	# create the files on MDT0000 only
+	test_mkdir -i 0 -c 1 $td
+	stack_trap "rm -rf $td"
+	stack_trap "do_nodes $mdts \
+		'$LCTL set_param lod.$FSNAME-*.qos_threshold_rr=${qos_old%%%}'"
+	stack_trap "clear_failure_domain"
+
+	# 5 data stripes with 2+2 are raid sets of 3+2 and 2+2, see test_31h,
+	# which need 5 failure domains.  With 4, one data stripe is left out
+	# for two raid sets of 2+2 rather than failing.
+	for nfdom in 4 5; do
+		assign_failure_domain $nfdom
+		sleep 10 # MDS statfs cache, see clear_failure_domain()
+		for rr in 100 0; do
+			do_nodes $mdts \
+				"$LCTL set_param lod.$FSNAME-*.qos_threshold_rr=$rr"
+			tf=$td/f$nfdom.$rr
+			$LFS setstripe -E -1 -c 5 --ec 2+2 $tf ||
+				error "setstripe $tf with $nfdom domains failed"
+			count=$($LFS getstripe -I65537 -c $tf)
+			(( count == nfdom )) || {
+				$LFS getstripe --ec-map $tf
+				error "$tf has $count data stripes, not $nfdom"
+			}
+			(( $($LFS getstripe --ec-map $tf |
+			     grep -c data_stripes) == 2 )) || {
+				$LFS getstripe --ec-map $tf
+				error "$tf does not have 2 raid sets"
+			}
+			check_raidset_fdoms $tf $nfdom
+		done
+	done
+}
+run_test 31i "EC 2+M raid sets with an odd count fit failure domains"
+
 test_32a() {
 	# Stop a data OST and start it again, then check that the data is
 	# intact and that a new write and resync give correct parity.
@@ -7065,8 +7183,22 @@ test_35a() {
 			error "$tf.two has EC $k, not 2+2 with 2 stripes"
 		}
 		check_raidset_fdoms $tf.two 4
-		$LFS setstripe -E -1 -c 8 --ec 6+2 $tf.short &&
-			error "setstripe $tf.short 6+2 with 4 domains succeeded"
+		# 6+2 does not fit 4 domains, so keep the 2 parity stripes in
+		# raid sets of 2+2
+		if (( MDS1_VERSION < $(version_code 2.17.62) )); then
+			$LFS setstripe -E -1 -c 8 --ec 6+2 $tf.short &&
+				error "setstripe $tf.short 6+2 worked"
+			continue
+		fi
+		$LFS setstripe -E -1 -c 8 --ec 6+2 $tf.short ||
+			error "setstripe $tf.short 6+2 with 4 domains failed"
+		k=$($LFS getstripe --ec-map $tf.short |
+		    awk '/lcme_ec:/ { print $2; exit }')
+		[[ "$k" == "2+2" ]] || {
+			$LFS getstripe --ec-map $tf.short
+			error "$tf.short has EC $k, not 2+2"
+		}
+		check_raidset_fdoms $tf.short 4
 	done
 
 	# a -c layout is fitted to the active OSTs before it is placed, and
