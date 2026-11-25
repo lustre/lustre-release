@@ -98,6 +98,12 @@ static int mdt_getxattr_pack_reply(struct mdt_thread_info *info)
 				rc = -ENODATA;
 
 			size = 0;
+		} else if (size > 0 &&
+			   strcmp(xattr_name, XATTR_NAME_LOV) == 0 &&
+			   S_ISREG(lu_object_attr(
+					&info->mti_object->mot_obj))) {
+			/* room for what mdt_getxattr() may add to the layout */
+			size += MDT_LMM_FILTER_GROWTH;
 		}
 	} else if (valid == OBD_MD_FLXATTRLS) {
 		xattr_name = "list";
@@ -185,6 +191,7 @@ static int mdt_getxattr_all(struct mdt_thread_info *info,
 			    struct lu_buf *buf, struct md_object *next)
 {
 	const struct lu_env *env = info->mti_env;
+	struct lu_object *obj = &info->mti_object->mot_obj;
 	char *v, *b, *eadatahead, *eadatatail;
 	__u32 *sizes;
 	int eadatasize, eavallen = 0, eavallens = 0, rc;
@@ -218,6 +225,15 @@ static int mdt_getxattr_all(struct mdt_thread_info *info,
 		rc = mo_xattr_get(env, next, buf, b);
 		if (rc < 0)
 			GOTO(out_shrink, rc);
+		/* as for XATTR_NAME_LOV alone in mdt_getxattr() */
+		if (strcmp(b, XATTR_NAME_LOV) == 0) {
+			int len = buf->lb_len;
+
+			rc = mdt_lmm_filter_buf(info->mti_exp, v, rc, &len,
+						S_ISDIR(lu_object_attr(obj)));
+			if (rc < 0)
+				GOTO(out_shrink, rc);
+		}
 		rc = mdt_nodemap_map_acl(info, buf->lb_buf, rc, b,
 					 NODEMAP_FS_TO_CLIENT);
 		if (rc < 0)
@@ -252,6 +268,7 @@ int mdt_getxattr(struct mdt_thread_info *info)
 	struct mdt_body        *reqbody;
 	struct mdt_body        *repbody = NULL;
 	struct md_object       *next;
+	struct lu_object       *obj;
 	struct lu_buf          *buf;
 	int                     easize, rc;
 	u64			valid;
@@ -260,6 +277,7 @@ int mdt_getxattr(struct mdt_thread_info *info)
 
 	LASSERT(info->mti_object != NULL);
 	LASSERT(lu_object_exists(&info->mti_object->mot_obj));
+	obj = &info->mti_object->mot_obj;
 
 	CDEBUG(D_INODE, "getxattr "DFID"\n", PFID(&info->mti_body->mbo_fid1));
 
@@ -309,6 +327,17 @@ int mdt_getxattr(struct mdt_thread_info *info)
 		rc = mo_xattr_get(info->mti_env, next, buf, xattr_name);
 		if (rc < 0)
 			GOTO(out, rc);
+
+		/* as for the layout in other replies, see mdt_fix_reply() */
+		if (strcmp(xattr_name, XATTR_NAME_LOV) == 0) {
+			rc = mdt_lmm_filter_buf(info->mti_exp, buf->lb_buf, rc,
+						&easize,
+						S_ISDIR(lu_object_attr(obj)));
+			if (rc < 0)
+				GOTO(out, rc);
+			req_capsule_shrink(info->mti_pill, &RMF_EADATA, rc,
+					   RCL_SERVER);
+		}
 
 		rc = mdt_nodemap_map_acl(info, buf->lb_buf, rc, xattr_name,
 					 NODEMAP_FS_TO_CLIENT);

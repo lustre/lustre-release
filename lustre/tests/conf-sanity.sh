@@ -14178,6 +14178,9 @@ test_163c() {
 
 	LFS_EC_OK=yes $LFS setstripe -E 8M -E -1 --ec 2+1 $tf ||
 		error "cannot create EC file"
+	# and one whose later components are not instantiated yet
+	LFS_EC_OK=yes $LFS setstripe -E 1M -E 2M -E -1 --ec 2+1 $tf.3 ||
+		error "cannot create EC file $tf.3"
 
 	# Both data components must be instantiated before the writes
 	# below, otherwise those writes take the component instantiation
@@ -14201,17 +14204,27 @@ test_163c() {
 			error "component $id stale after resync: $flags"
 	done
 
+	# the MDS hides parity from a client that did not request it, so
+	# check the parity components through a mount that did
+	mount_client $MOUNT2 || error "mount $MOUNT2 failed"
+	local tf2=$DIR2/$tdir/$tfile
+
 	# A stock client does not request parity, so it cannot use the
 	# parity components, but writes from it must still invalidate them
 	$LCTL set_param --module $flr_ec=0
 	remount_client $MOUNT
-	supp=$($LCTL get_param -n lov.$FSNAME-clilov-*.layout_pattern_types)
+	local lov=lov.$FSNAME-clilov-$($LFS getname -i $MOUNT)
+
+	supp=$($LCTL get_param -n $lov.layout_pattern_types)
 	echo "un-negotiated client: $supp"
 	[[ "$supp" =~ parity ]] &&
 		error "parity still negotiated with $flr_ec=0: $supp"
+	$LFS getstripe $tf | grep -q parity &&
+		error "parity visible to a client that did not request it"
 
-	# the file is read-only here, which sends a write intent
-	# unconditionally and stales the parity of the first component
+	# The file is read-only here, which sends a write intent
+	# unconditionally.  The client would send none for the parity of
+	# what it writes next, as it cannot see it, so all parity is staled.
 	dd if=/dev/urandom of=$tf bs=4k count=1 conv=notrunc ||
 		error "write at offset 0 failed"
 
@@ -14219,19 +14232,45 @@ test_163c() {
 
 	[[ "$state" == "wp" ]] ||
 		error "expected write_pending state, got '$state'"
-	flags=$(comp_flags_163 $tf ${ids[2]})
-	[[ "$flags" =~ stale ]] ||
-		error "parity component ${ids[2]} was not staled: $flags"
+	for id in ${ids[2]} ${ids[3]}; do
+		flags=$(comp_flags_163 $tf2 $id)
+		[[ "$flags" =~ stale ]] ||
+			error "parity component $id was not staled: $flags"
+	done
 
-	# The file is write_pending now, so this write only stales the
-	# parity covering it if the client counts components it cannot
-	# use itself when it decides to send a write intent.
+	# a write from a client that can see the parity stales only the
+	# parity covering it, so the second component's parity stays in sync
+	$LFS mirror resync $tf2 || error "resync of $tf2 failed"
+	dd if=/dev/urandom of=$tf2 bs=4k count=1 conv=notrunc ||
+		error "write at offset 0 of $tf2 failed"
+	flags=$(comp_flags_163 $tf2 ${ids[3]})
+	[[ "$flags" =~ stale ]] &&
+		error "parity comp ${ids[3]} staled by first write: $flags"
+
+	# the file is shown to the other client as read-only, so that its
+	# write to the second component sends a write intent
+	state=$(flr_state_163 $tf)
+	[[ "$state" == "ro" ]] ||
+		error "expected read_only state for $tf, got '$state'"
 	dd if=/dev/urandom of=$tf bs=4k count=1 seek=3072 conv=notrunc ||
 		error "write to second component failed"
 
-	flags=$(comp_flags_163 $tf ${ids[3]})
+	flags=$(comp_flags_163 $tf2 ${ids[3]})
 	[[ "$flags" =~ stale ]] ||
 		error "parity comp ${ids[3]} not staled by write: $flags"
+
+	# a write past the second component instantiates it, but not its
+	# parity, which a later write to it must still stale
+	dd if=/dev/urandom of=$tf.3 bs=4k count=1 seek=768 conv=notrunc ||
+		error "write to third component of $tf.3 failed"
+	dd if=/dev/urandom of=$tf.3 bs=4k count=1 seek=384 conv=notrunc ||
+		error "write to second component of $tf.3 failed"
+	for id in $($LFS getstripe $tf2.3 | awk '/lcme_id:/ { print $2 }'); do
+		flags=$(comp_flags_163 $tf2.3 $id)
+		[[ "$flags" =~ parity ]] || continue
+		[[ "$flags" =~ stale ]] ||
+			error "parity comp $id of $tf.3 not staled: $flags"
+	done
 }
 run_test 163c "writes from a client without EC stale the parity they invalidate"
 

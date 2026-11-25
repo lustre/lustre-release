@@ -714,6 +714,12 @@ static int client_common_fill_super(struct super_block *sb, char *md, char *dt)
 	if (ll_enable_flr_ec)
 		data->ocd_layout_pattern_types |= LOV_PATTERN_PARITY;
 
+	/* connect as a client that predates layout pattern negotiation */
+	if (CFS_FAIL_CHECK(OBD_FAIL_LLITE_NO_FLR_EC)) {
+		data->ocd_connect_flags2 &= ~OBD_CONNECT2_FLR_EC;
+		data->ocd_layout_pattern_types = 0;
+	}
+
 	if (test_bit(LL_SBI_LRU_RESIZE, sbi->ll_flags))
 		data->ocd_connect_flags |= OBD_CONNECT_LRU_RESIZE;
 

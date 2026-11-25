@@ -136,11 +136,8 @@ static void lsme_free(struct lov_stripe_md_entry *lsme)
 		return;
 	}
 
-	stripe_count = lsme->lsme_stripe_count;
-	if (!lsme_inited(lsme) ||
-	    lsme->lsme_pattern & LOV_PATTERN_F_RELEASED ||
-	    !lov_supported_comp_magic(lsme->lsme_magic) ||
-	    !lov_pattern_available(lsme->lsme_pattern))
+	stripe_count = lsme_oinfo_count(lsme);
+	if (!lov_supported_comp_magic(lsme->lsme_magic))
 		stripe_count = 0;
 	for (i = 0; i < stripe_count; i++)
 		OBD_SLAB_FREE_PTR(lsme->lsme_oinfo[i], lov_oinfo_slab);

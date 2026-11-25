@@ -4548,6 +4548,130 @@ test_13() {
 }
 run_test 13 "parity of single stripe data is just a copy"
 
+test_14() {
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 to hide parity from old clients"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local mnt=$MOUNT3
+	local tf3=$mnt/$tfile
+	local sum
+	local rc
+
+	# a mount that, like a client before 2.18, does not send the layout
+	# patterns it can parse
+	! is_mounted $mnt || skip "$mnt is already mounted"
+	mkdir -p $mnt
+	#define OBD_FAIL_LLITE_NO_FLR_EC	0x140d
+	$LCTL set_param fail_loc=0x140d
+	mount_client $mnt
+	rc=$?
+	$LCTL set_param fail_loc=0
+	(( rc == 0 )) || error "mount $mnt failed"
+	stack_trap "umount_client $mnt"
+	$LCTL get_param -n mdc.*-mdc-$($LFS getname -i $mnt).import |
+		grep -q flr_ec && error "$mnt negotiated flr_ec"
+
+	stack_trap "rm -f $tf $tf.copy $tf.raw $tf.raw15"
+	$LFS setstripe -E eof -S 1M -c 2 --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=4 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	sum=$(md5sum < $tf)
+
+	# no parity, but a stale data-less mirror that keeps the file FLR
+	$LFS getstripe -v $tf3
+	$LFS getstripe -v $tf3 | grep -q "parity" &&
+		error "$tf3 shows parity components"
+	verify_mirror_count $tf3 2
+	verify_flr_state $tf3 "ro"
+	$LFS getstripe -v $tf3 | grep -q "lhm_flags: *som" ||
+		error "$tf3 has no SOM mirror"
+	getfattr -n lustre.lov $tf3 > /dev/null || error "getfattr $tf3 failed"
+	[[ "$(md5sum < $tf3)" == "$sum" ]] || error "$tf3 data differs"
+
+	# a write must stale the parity that the mount cannot see, here
+	# leaving a hole, as a resync from that mount would truncate the file
+	# at the first hole when "copying" it to the SOM mirror
+	dd if=/dev/urandom of=$tf3 bs=1M count=1 seek=6 conv=notrunc ||
+		error "dd $tf3 failed"
+	sum=$(md5sum < $tf3)
+	verify_flr_state $tf "wp"
+	local id
+	for id in $($LFS getstripe --component-flags=parity -I $tf); do
+		$LFS getstripe -I$id $tf | grep -q "lcme_flags:.*stale" ||
+			error "parity component $id of $tf not stale"
+	done
+	$LFS mirror resync $tf3 && error "mirror resync $tf3 succeeded"
+	[[ "$(md5sum < $tf3)" == "$sum" ]] ||
+		error "$tf3 data differs after its resync"
+	$LFS mirror resync $tf || error "mirror resync $tf after write failed"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "$tf data differs"
+
+	# a copy of the layout gets neither the parity nor the SOM mirror
+	$LFS setstripe --copy=$tf3 $tf3.copy ||
+		error "setstripe --copy=$tf3 failed"
+	$LFS getstripe -v $tf.copy
+	$LFS getstripe -v $tf.copy | grep -q "lhm_flags" &&
+		error "$tf.copy has the SOM mirror"
+	verify_mirror_count $tf.copy 1
+
+	# nor does a raw copy of lustre.lov to a new file, with any foreign
+	# mirror dropped, not only the SOM one
+	local lov0=$(getfattr -e hex -n lustre.lov --absolute-names $tf3 |
+		     awk -F= '/^lustre.lov=/ { print $2 }')
+	local pre=${lov0%%d00bd70b*}
+	local lov
+
+	[[ "$pre" != "$lov0" ]] || error "$tf3 lustre.lov has no foreign mirror"
+	# lhm_flags is 12 bytes after lhm_magic: HS_SOM to HS_EXISTS
+	lov=${lov0:0:${#pre}+24}01000000${lov0:${#pre}+32}
+	$MCREATE $tf.raw || error "mcreate $tf.raw failed"
+	setfattr -n lustre.lov -v $lov $tf.raw ||
+		error "setfattr lustre.lov $tf.raw failed"
+	$LFS getstripe -v $tf.raw
+	$LFS getstripe -v $tf.raw | grep -q "lhm_flags" &&
+		error "$tf.raw has a foreign mirror"
+	verify_mirror_count $tf.raw 1
+
+	# a 2.15 client copies the foreign mirror as a lov_mds_md, so it has
+	# LOV_PATTERN_FOREIGN as lhm_length, and no lhm_type or lhm_flags
+	lov=${lov0:0:${#pre}+8}000400000000000000000000${lov0:${#pre}+32}
+	$MCREATE $tf.raw15 || error "mcreate $tf.raw15 failed"
+	setfattr -n lustre.lov -v $lov $tf.raw15 ||
+		error "setfattr 2.15 lustre.lov $tf.raw15 failed"
+	$LFS getstripe -v $tf.raw15 | grep -q "lhm_flags" &&
+		error "$tf.raw15 has a foreign mirror"
+	verify_mirror_count $tf.raw15 1
+
+	# a directory default layout loses only its parity
+	local td=$DIR/$tdir
+
+	test_mkdir $td
+	stack_trap "rm -rf $td"
+	$LFS setstripe -E eof -S 1M -c 2 --ec 2+1 $td ||
+		error "setstripe --ec 2+1 $td failed"
+	$LFS getstripe -d -v $mnt/$tdir
+	$LFS getstripe -d -v $mnt/$tdir | grep -Eq "parity|lhm_flags" &&
+		error "$mnt/$tdir default layout shows parity or SOM mirror"
+	$LFS setstripe --copy=$mnt/$tdir $mnt/$tdir/copy ||
+		error "setstripe --copy=$mnt/$tdir failed"
+	[[ -n "$($LFS getstripe --component-flags=parity -I $td/copy)" ]] &&
+		error "$td/copy has parity"
+	touch $mnt/$tdir/new || error "touch $mnt/$tdir/new failed"
+	[[ -n "$($LFS getstripe --component-flags=parity -I $td/new)" ]] ||
+		error "$td/new created in $mnt/$tdir has no parity"
+
+	# with two data mirrors there is no need for the SOM mirror
+	$LFS mirror extend -N -c 1 $tf || error "mirror extend $tf failed"
+	$LFS getstripe -v $tf3 | grep -q "lhm_flags" &&
+		error "$tf3 with two data mirrors has the SOM mirror"
+	verify_mirror_count $tf3 2
+	[[ "$(md5sum < $tf3)" == "$sum" ]] || error "$tf3 data differs"
+}
+run_test 14 "hide EC parity from clients that cannot parse it"
+
 test_20() {
 	enable_ec
 

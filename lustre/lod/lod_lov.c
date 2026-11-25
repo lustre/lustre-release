@@ -2176,59 +2176,78 @@ struct lov_comp_md_entry_v1 *comp_entry_v1(struct lov_comp_md_v1 *comp, int i)
 				   le16_to_cpu(comp->lcm_entry_count) - 1); \
 	     entry++)
 
-static int lod_erase_dom_stripe(struct lov_comp_md_v1 *comp_v1,
-				struct lov_comp_md_entry_v1 *dom_ent)
+/**
+ * lod_erase_comp_entry() - Remove a component from a composite layout
+ * @comp_v1: composite layout
+ * @del_ent: entry of the component to remove
+ *
+ * Remove @del_ent and its blob, and move the other entries and blobs down
+ * to fill the holes.  The layout comes from a client, so check that every
+ * blob lies after the entries and inside the layout first.
+ *
+ * Return:
+ * * %-ERESTART when removed, so that the caller checks the layout again
+ * * %-EINVAL if the layout is not consistent
+ */
+static int lod_erase_comp_entry(struct lov_comp_md_v1 *comp_v1,
+				struct lov_comp_md_entry_v1 *del_ent)
 {
 	struct lov_comp_md_entry_v1 *ent;
-	__u16 entries;
-	__u32 dom_off, dom_size, comp_size, off;
-	void *src, *dst;
-	unsigned int size, shift;
+	__u16 entries = le16_to_cpu(comp_v1->lcm_entry_count);
+	__u32 comp_size = le32_to_cpu(comp_v1->lcm_size);
+	__u32 del_off = le32_to_cpu(del_ent->lcme_offset);
+	__u32 del_size = le32_to_cpu(del_ent->lcme_size);
+	__u32 blob_off = offsetof(typeof(*comp_v1), lcm_entries[entries]);
+	char *base = (char *)comp_v1;
+	__u32 off;
 
-	entries = le16_to_cpu(comp_v1->lcm_entry_count) - 1;
-	LASSERT(entries > 0);
-	comp_v1->lcm_entry_count = cpu_to_le16(entries);
+	if (entries < 2)
+		return -EINVAL;
 
-	comp_size = le32_to_cpu(comp_v1->lcm_size);
-	dom_off = le32_to_cpu(dom_ent->lcme_offset);
-	dom_size = le32_to_cpu(dom_ent->lcme_size);
-
-	/* all entries offsets are shifted by entry size at least */
-	shift = sizeof(*dom_ent);
 	for_each_comp_entry_v1(comp_v1, ent) {
 		off = le32_to_cpu(ent->lcme_offset);
-		if (off == dom_off) {
-			/* Entry deletion creates two holes in layout data:
-			 * - hole in entries array
-			 * - hole in layout data at dom_off with dom_size
-			 *
-			 * First memmove is one entry shift from next entry
-			 * start with size up to dom_off in blob
-			 */
-			dst = (void *)ent;
-			src = (void *)(ent + 1);
-			size = (unsigned long)((void *)comp_v1 + dom_off - src);
-			memmove(dst, src, size);
-			/* take 'off' from just moved entry */
-			off = le32_to_cpu(ent->lcme_offset);
-			/* second memmove is blob tail after 'off' up to
-			 * component end
-			 */
-			dst = (void *)comp_v1 + dom_off - sizeof(*ent);
-			src = (void *)comp_v1 + off;
-			size = (unsigned long)(comp_size - off);
-			memmove(dst, src, size);
-			/* all entries offsets after DoM entry are shifted by
-			 * dom_size additionally
-			 */
-			shift += dom_size;
-		}
-		ent->lcme_offset = cpu_to_le32(off - shift);
+		if (off < blob_off || off > comp_size ||
+		    le32_to_cpu(ent->lcme_size) > comp_size - off ||
+		    (ent != del_ent && off < del_off + del_size &&
+		     off + le32_to_cpu(ent->lcme_size) > del_off))
+			return -EINVAL;
 	}
-	comp_v1->lcm_size = cpu_to_le32(comp_size - shift);
 
-	/* notify a caller to re-check entry */
+	/* the entries after @del_ent, then the blobs before its blob move
+	 * down by one entry, and the blobs after its blob also by its size
+	 */
+	memmove(del_ent, del_ent + 1, base + blob_off - (char *)(del_ent + 1));
+	memmove(base + blob_off - sizeof(*ent), base + blob_off,
+		del_off - blob_off);
+	memmove(base + del_off - sizeof(*ent), base + del_off + del_size,
+		comp_size - del_off - del_size);
+
+	comp_v1->lcm_entry_count = cpu_to_le16(entries - 1);
+	for_each_comp_entry_v1(comp_v1, ent) {
+		off = le32_to_cpu(ent->lcme_offset);
+		if (off > del_off)
+			off -= del_size;
+		ent->lcme_offset = cpu_to_le32(off - sizeof(*ent));
+	}
+	comp_v1->lcm_size = cpu_to_le32(comp_size - sizeof(*ent) - del_size);
+
 	return -ERESTART;
+}
+
+/* remove @ent, a mirror of its own, from a layout a client sets */
+static int lod_erase_comp_mirror(struct lov_comp_md_v1 *comp_v1,
+				 struct lov_comp_md_entry_v1 *ent)
+{
+	__u16 mirrors = le16_to_cpu(comp_v1->lcm_mirror_count);
+	int rc;
+
+	CDEBUG(D_LAYOUT, "drop foreign mirror component %#x\n",
+	       le32_to_cpu(ent->lcme_id));
+	rc = lod_erase_comp_entry(comp_v1, ent);
+	if (rc == -ERESTART && mirrors > 0)
+		comp_v1->lcm_mirror_count = cpu_to_le16(mirrors - 1);
+
+	return rc;
 }
 
 void lod_dom_stripesize_recalc(struct lod_device *d)
@@ -2360,12 +2379,12 @@ static int lod_dom_stripesize_choose(const struct lu_env *env,
 		/* DoM component size is zero due to server setting, remove
 		 * it from the layout but only if next component exists in
 		 * the same mirror. That must be checked prior calling the
-		 * lod_erase_dom_stripe().
+		 * lod_erase_comp_entry().
 		 */
 		if (!dom_next_entry)
 			return -EFBIG;
 
-		rc = lod_erase_dom_stripe(comp_v1, dom_ent);
+		rc = lod_erase_comp_entry(comp_v1, dom_ent);
 	} else {
 		/* Update DoM extent end finally */
 		dom_ext->e_end = cpu_to_le64(max_stripe_size);
@@ -2489,6 +2508,7 @@ int lod_verify_layout(const struct lu_env *env, struct lod_device *d,
 
 recheck:
 	mirror_count = 0;
+	prev_end = 0;
 	if (le16_to_cpu(comp_v1->lcm_entry_count) == 0) {
 		CDEBUG(D_LAYOUT, "entry count is zero\n");
 		RETURN(-EINVAL);
@@ -2600,10 +2620,39 @@ recheck:
 			 */
 			lfm = (struct lov_foreign_md *)lum;
 			ftype = le32_to_cpu(lfm->lfm_type);
+
+			/* a 2.15 client copies a foreign mirror, such as the
+			 * one mdt_lmm_filter() adds, as a lov_mds_md, so it
+			 * has LOV_PATTERN_FOREIGN as lfm_length and lost its
+			 * type and flags.  Drop it as the SOM mirror below.
+			 */
+			if (!is_from_disk && !lov_hsm_type_supported(ftype) &&
+			    le32_to_cpu(lfm->lfm_length) ==
+			    LOV_PATTERN_FOREIGN) {
+				rc = lod_erase_comp_mirror(comp_v1, ent);
+				if (rc != -ERESTART)
+					RETURN(rc);
+				goto recheck;
+			}
+
 			if (!lov_hsm_type_supported(ftype)) {
 				CDEBUG(D_LAYOUT,
 				       "Foreign type %#x is not HSM\n", ftype);
 				RETURN(-EINVAL);
+			}
+
+			/* a copy of the layout the MDT sent to a client that
+			 * could not see all its mirrors has the data-less
+			 * mirror that the MDT added there (mdt_lmm_filter())
+			 */
+			lhm = (struct lov_hsm_md *)lfm;
+			if (!is_from_disk &&
+			    le32_to_cpu(ent->lcme_size) >= sizeof(*lhm) &&
+			    le32_to_cpu(lhm->lhm_flags) & HS_SOM) {
+				rc = lod_erase_comp_mirror(comp_v1, ent);
+				if (rc != -ERESTART)
+					RETURN(rc);
+				goto recheck;
 			}
 
 			/* Current HSM component must cover [0, EOF]. */
@@ -2618,7 +2667,6 @@ recheck:
 				RETURN(-EINVAL);
 			}
 
-			lhm = (struct lov_hsm_md *)lfm;
 			hsmsize = lov_foreign_size_le(lhm);
 
 			if (le32_to_cpu(lhm->lhm_length) !=
@@ -2642,7 +2690,38 @@ recheck:
 				       le32_to_cpu(lhm->lhm_flags));
 				RETURN(-EINVAL);
 			}
+
+			/* only the MDT adds a foreign HSM or PCC mirror to a
+			 * file, so drop one that the layout of a new file has
+			 * from another file, e.g. one in a lustre.lov xattr
+			 * saved by a copytool or copied by cp, rsync or tar.
+			 * Keep it in a defined layout, which is the layout of
+			 * the same file, e.g. for HSM release or a replay
+			 */
+			if (!is_from_disk && lo->ldo_comp_cnt == 0 &&
+			    !(le32_to_cpu(comp_v1->lcm_magic) &
+			      LOV_MAGIC_DEFINED) &&
+			    !S_ISDIR(lod2lu_obj(lo)->lo_header->loh_attr)) {
+				rc = lod_erase_comp_mirror(comp_v1, ent);
+				if (rc != -ERESTART)
+					RETURN(rc);
+				goto recheck;
+			}
 			continue;
+		}
+
+		/* llapi_layout_to_lum() copies a foreign component, such as
+		 * the mirror above, as a plain one with only its pattern
+		 */
+		if (!is_from_disk &&
+		    lov_pattern(le32_to_cpu(lum->lmm_pattern)) ==
+		    LOV_PATTERN_FOREIGN &&
+		    le64_to_cpu(ext->e_start) == 0 &&
+		    le64_to_cpu(ext->e_end) == LUSTRE_EOF) {
+			rc = lod_erase_comp_mirror(comp_v1, ent);
+			if (rc != -ERESTART)
+				RETURN(rc);
+			goto recheck;
 		}
 
 		/* LCME_FL_PARITY and LOV_PATTERN_PARITY must agree */

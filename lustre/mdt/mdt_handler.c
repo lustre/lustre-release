@@ -5610,6 +5610,11 @@ static int mdt_intent_layout(enum ldlm_intent_flags it_opc,
 	switch (intent->lai_opc) {
 	case LAYOUT_INTENT_TRUNC:
 	case LAYOUT_INTENT_WRITE:
+		/* the client sees no parity to stale, see mdt_lmm_filter() */
+		layout.mlc_stale_parity =
+			!(mdt_exp_layout_patterns(info->mti_exp) &
+			  LOV_PATTERN_PARITY);
+		fallthrough;
 	case LAYOUT_INTENT_PCCRO_SET:
 	case LAYOUT_INTENT_PCCRO_CLEAR:
 		layout.mlc_opc = MD_LAYOUT_WRITE;
@@ -7642,6 +7647,7 @@ static int mdt_connect_internal(const struct lu_env *env,
 {
 	const char *obd_name = mdt_obd_name(mdt);
 	__u64 connect_supported = MDT_CONNECT_SUPPORTED;
+	__u32 layout_pattern_types = 0;
 
 	LASSERT(data != NULL);
 
@@ -7661,11 +7667,15 @@ static int mdt_connect_internal(const struct lu_env *env,
 
 		/* negotiate layout patterns even when only the pre-2.18
 		 * baseline is enabled, so the MDS knows what this client can
-		 * handle whether or not parity is enabled on either end
+		 * handle whether or not parity is enabled on either end.
+		 * Layouts sent to the client hold only the patterns it asked
+		 * for, even those this MDS no longer allows to be created.
 		 */
-		if (data->ocd_connect_flags2 & OBD_CONNECT2_FLR_EC)
+		if (data->ocd_connect_flags2 & OBD_CONNECT2_FLR_EC) {
+			layout_pattern_types = data->ocd_layout_pattern_types;
 			data->ocd_layout_pattern_types &=
 				mdt->mdt_layout_pattern_types;
+		}
 	}
 
 	data->ocd_ibits_known &= MDS_INODELOCK_FULL;
@@ -7818,6 +7828,9 @@ static int mdt_connect_internal(const struct lu_env *env,
 		atomic_inc(&mdt->mdt_dmv_old_client_count);
 		mdt->mdt_enable_dmv_implicit_inherit = 0;
 	}
+
+	WRITE_ONCE(exp->exp_mdt_data.med_layout_pattern_types,
+		   layout_pattern_types);
 
 	return 0;
 }

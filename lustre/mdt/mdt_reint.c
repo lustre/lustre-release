@@ -3561,6 +3561,15 @@ static int mdt_reint_resync(struct mdt_thread_info *info,
 	if (mdt_object_remote(mo))
 		GOTO(out_obj, rc = -EREMOTE);
 
+	/* a client that cannot see all components of the file would write to
+	 * the data-less mirror that mdt_lmm_filter() adds as to the file
+	 */
+	rc = mdt_big_xattr_get(info, mo, XATTR_NAME_LOV);
+	if (rc < 0 && rc != -ENODATA)
+		GOTO(out_obj, rc);
+	if (rc > 0 && mdt_lmm_is_filtered(info->mti_exp, info->mti_big_lov, rc))
+		GOTO(out_obj, rc = -EOPNOTSUPP);
+
 	lease = ldlm_handle2lock(rr->rr_lease_handle);
 	if (lease == NULL)
 		GOTO(out_obj, rc = -ESTALE);

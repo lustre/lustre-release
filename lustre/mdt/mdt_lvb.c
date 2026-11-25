@@ -395,6 +395,14 @@ static int mdt_lvbo_fill(struct ldlm_lock *lock,
 		rc = mo_xattr_get(env, child, lmm, XATTR_NAME_LOV);
 		if (rc < 0)
 			GOTO(out_put, rc);
+
+		if (lock->l_export) {
+			rc = mdt_lmm_filter_buf(lock->l_export, lvb, rc,
+						lvblen, S_ISDIR(lu_object_attr(
+						&obj->mot_obj)));
+			if (rc == -ERANGE && *lvblen > mdt->mdt_max_mdsize)
+				mdt->mdt_max_mdsize = *lvblen;
+		}
 	}
 
 out_put:

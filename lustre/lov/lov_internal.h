@@ -222,6 +222,25 @@ static inline bool lsme_inited(const struct lov_stripe_md_entry *lsme)
 	return lsme->lsme_flags & LCME_FL_INIT;
 }
 
+/**
+ * lsme_oinfo_count() - number of lsme_oinfo[] entries allocated for @lsme
+ * @lsme: layout component
+ *
+ * lsme_unpack() allocates no lov_oinfo for a component that is not
+ * initialized, is released, or has a pattern this client cannot use, but
+ * keeps its lsme_stripe_count.
+ *
+ * Return: number of valid entries in @lsme->lsme_oinfo
+ */
+static inline u16 lsme_oinfo_count(const struct lov_stripe_md_entry *lsme)
+{
+	if (!lsme_inited(lsme) || lsme->lsme_pattern & LOV_PATTERN_F_RELEASED ||
+	    !lov_pattern_available(lsme->lsme_pattern))
+		return 0;
+
+	return lsme->lsme_stripe_count;
+}
+
 static inline bool lsm_entry_inited(const struct lov_stripe_md *lsm, int index)
 {
 	return lsme_inited(lsm->lsm_entries[index]);
@@ -255,20 +274,13 @@ static inline size_t lov_comp_md_size(const struct lov_stripe_md *lsm)
 	size = sizeof(struct lov_comp_md_v1) +
 	       sizeof(struct lov_comp_md_entry_v1) * lsm->lsm_entry_count;
 	for (entry = 0; entry < lsm->lsm_entry_count; entry++) {
-		u16 stripe_count;
-
 		lsme = lsm->lsm_entries[entry];
 
-		if (lsme->lsme_magic == LOV_MAGIC_FOREIGN) {
+		if (lsme->lsme_magic == LOV_MAGIC_FOREIGN)
 			size += lov_foreign_md_size(lsme->lsme_length);
-		} else {
-			if (lsme_inited(lsme))
-				stripe_count = lsme->lsme_stripe_count;
-			else
-				stripe_count = 0;
-
-			size += lov_mds_md_size(stripe_count, lsme->lsme_magic);
-		}
+		else
+			size += lov_mds_md_size(lsme_oinfo_count(lsme),
+						lsme->lsme_magic);
 	}
 
 	return size;

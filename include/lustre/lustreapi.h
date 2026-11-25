@@ -1723,6 +1723,7 @@ static const struct hsm_flag_name {
 	{ HS_LOST,	"lost" },
 	{ HS_PCCRW,	"pccrw" },
 	{ HS_PCCRO,	"pccro" },
+	{ HS_SOM,	"som" },
 };
 
 /* Currently known file attributes.

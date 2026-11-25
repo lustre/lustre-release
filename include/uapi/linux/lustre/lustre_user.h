@@ -2654,6 +2654,10 @@ enum hsm_states {
 	HS_LOST		= 0x00000040,
 	HS_PCCRW	= 0x00000080,
 	HS_PCCRO	= 0x00000100,
+	/* data-less mirror that only keeps the file FLR, only used by the
+	 * MDT in the flags of a foreign layout component
+	 */
+	HS_SOM		= 0x00000200,
 };
 
 /* HSM user-setable flags. */
@@ -2665,7 +2669,8 @@ enum hsm_states {
 
 /*
  * All HSM-related possible flags that could be applied to a file.
- * This should be kept in sync with hsm_states.
+ * This should be kept in sync with hsm_states.  HS_SOM is left out, as
+ * only the MDT sets it, not hsm_state_set or a user layout.
  */
 #define HSM_FLAGS_MASK  (HSM_USER_MASK | HSM_STATUS_MASK)
 

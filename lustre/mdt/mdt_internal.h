@@ -998,6 +998,14 @@ void mdt_mfd_free(struct mdt_file_data *mfd);
 int mdt_close(struct tgt_session_info *tsi);
 int mdt_add_dirty_flag(struct mdt_thread_info *info, struct mdt_object *mo,
 			struct md_attr *ma);
+/* most that mdt_lmm_filter_buf() adds to a layout */
+#define MDT_LMM_FILTER_GROWTH	(sizeof(struct lov_comp_md_entry_v1) + \
+				 sizeof(struct lov_hsm_md))
+__u32 mdt_exp_layout_patterns(struct obd_export *exp);
+bool mdt_lmm_is_filtered(struct obd_export *exp, const struct lov_mds_md *lmm,
+			 int size);
+int mdt_lmm_filter_buf(struct obd_export *exp, void *buf, int size,
+		       int *buf_size, bool dir);
 int mdt_fix_reply(struct mdt_thread_info *info);
 int mdt_handle_last_unlink(struct mdt_thread_info *info, struct mdt_object *dir,
 			   struct md_attr *attr);

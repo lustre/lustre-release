@@ -94,6 +94,7 @@ static ssize_t lov_lsm_pack_v1v3(const struct lov_stripe_md *lsm, void *buf,
 	struct lov_mds_md_v3 *lmmv3 = buf;
 	struct lov_ost_data_v1 *lmm_objects;
 	size_t lmm_size;
+	unsigned int count;
 	unsigned int i;
 
 	ENTRY;
@@ -130,16 +131,18 @@ static ssize_t lov_lsm_pack_v1v3(const struct lov_stripe_md *lsm, void *buf,
 		lmm_objects = lmmv1->lmm_objects;
 	}
 
-	if (lsm->lsm_is_released)
-		RETURN(lmm_size);
-
-	for (i = 0; i < lsm->lsm_entries[0]->lsme_stripe_count; i++) {
+	count = lsme_oinfo_count(lsm->lsm_entries[0]);
+	for (i = 0; i < count; i++) {
 		struct lov_oinfo *loi = lsm->lsm_entries[0]->lsme_oinfo[i];
 
 		ostid_cpu_to_le(&loi->loi_oi, &lmm_objects[i].l_ost_oi);
 		lmm_objects[i].l_ost_gen = cpu_to_le32(loi->loi_ost_gen);
 		lmm_objects[i].l_ost_idx = cpu_to_le32(loi->loi_ost_idx);
 	}
+	/* no objects for a released file or an unknown pattern */
+	memset(&lmm_objects[count], 0,
+	       (lsm->lsm_entries[0]->lsme_stripe_count - count) *
+	       sizeof(*lmm_objects));
 
 	RETURN(lmm_size);
 }
@@ -213,11 +216,7 @@ static unsigned int lov_lsme_pack_v1v3(struct lov_stripe_md_entry *lsme,
 		lmm_objects = ((struct lov_mds_md_v1 *)lmm)->lmm_objects;
 	}
 
-	if (lsme_inited(lsme) && !(lsme->lsme_pattern & LOV_PATTERN_F_RELEASED))
-		stripe_count = lsme->lsme_stripe_count;
-	else
-		stripe_count = 0;
-
+	stripe_count = lsme_oinfo_count(lsme);
 	for (i = 0; i < stripe_count; i++) {
 		struct lov_oinfo *loi = lsme->lsme_oinfo[i];
 

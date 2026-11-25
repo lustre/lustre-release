@@ -8341,11 +8341,12 @@ static inline int lod_comp_index(struct lod_object *lo,
 }
 
 /*
- * Stale other mirrors by writing extent.
+ * Stale other mirrors by writing extent, and all parity if @stale_parity is
+ * set.
  */
 static int lod_stale_components(const struct lu_env *env, struct lod_object *lo,
 				int primary, struct lu_extent *extent,
-				struct thandle *th)
+				bool stale_parity, struct thandle *th)
 {
 	struct lod_layout_component *pri_comp, *lod_comp;
 	struct lu_extent pri_extent;
@@ -8399,6 +8400,25 @@ restart:
 				if (lod_is_hsm(lod_comp))
 					lod_comp->llc_foreign_flags |= HS_DIRTY;
 			}
+		}
+	}
+
+	/* a client that cannot see the parity sends no write intent to stale
+	 * the parity of what it writes next, see mdt_lmm_filter()
+	 */
+	if (!stale_parity)
+		RETURN(rc);
+
+	for (i = 0; i < lo->ldo_mirror_count; i++) {
+		if (i == primary)
+			continue;
+
+		lod_foreach_mirror_comp(lod_comp, lo, i) {
+			if (!(lod_comp->llc_flags & LCME_FL_PARITY))
+				continue;
+
+			lod_comp->llc_flags |= LCME_FL_STALE;
+			lo->ldo_mirrors[i].lme_stale = 1;
 		}
 	}
 
@@ -9222,7 +9242,8 @@ static int lod_declare_update_rdonly(const struct lu_env *env,
 		}
 
 		/* stale overlapping components from other mirrors */
-		rc = lod_stale_components(env, lo, picked, &extent, th);
+		rc = lod_stale_components(env, lo, picked, &extent,
+					  mlc->mlc_stale_parity, th);
 		if (rc < 0)
 			GOTO(out, rc);
 
@@ -9409,7 +9430,8 @@ static int lod_declare_update_write_pending(const struct lu_env *env,
 		}
 
 		/* 2. stale overlapping components */
-		rc = lod_stale_components(env, lo, primary, &extent, th);
+		rc = lod_stale_components(env, lo, primary, &extent,
+					  mlc->mlc_stale_parity, th);
 		if (rc < 0)
 			GOTO(out, rc);
 

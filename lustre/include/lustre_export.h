@@ -95,6 +95,10 @@ struct tg_export_data {
  */
 struct mdt_export_data {
 	struct tg_export_data	med_ted;
+	/* LOV_PATTERN_* mask the client sent in ocd_layout_pattern_types,
+	 * zero if it did not, see mdt_lmm_filter()
+	 */
+	__u32			med_layout_pattern_types;
 	/** List of all files opened by client on this MDT */
 	struct list_head	med_open_head;
 	spinlock_t		med_open_lock; /* med_open_head, mfd_list */

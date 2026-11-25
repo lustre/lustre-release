@@ -179,6 +179,10 @@ struct md_layout_change {
 		struct {
 			__u16			 mlc_mirror_id;
 			struct layout_intent	*mlc_intent;
+			/* WRITE: stale all parity, which the client cannot
+			 * see, see mdt_lmm_filter()
+			 */
+			bool			 mlc_stale_parity;
 			struct lustre_som_attrs	 mlc_som;
 			size_t			 mlc_resync_count;
 			__u32			*mlc_resync_ids;

@@ -927,6 +927,307 @@ void mdt_dump_lmv(unsigned int level, const union lmv_mds_md *lmv)
 	}
 }
 
+/* the layout patterns that the client of @exp can parse, or all of them if
+ * its layouts are not filtered, see mdt_lmm_filter()
+ */
+__u32 mdt_exp_layout_patterns(struct obd_export *exp)
+{
+	if (exp_connect_flags(exp) & OBD_CONNECT_MDS_MDS)
+		return ~0U;
+
+	return READ_ONCE(exp->exp_mdt_data.med_layout_pattern_types) |
+	       LOV_LAYOUT_PATTERN_TYPES_217;
+}
+
+/* is the component @lcme of @lcm one that a client knowing only @mask
+ * cannot parse
+ */
+static bool mdt_lcme_is_hidden(const struct lov_comp_md_v1 *lcm,
+			       const struct lov_comp_md_entry_v1 *lcme,
+			       __u32 mask)
+{
+	const struct lov_mds_md *lmm;
+
+	if (le32_to_cpu(lcme->lcme_flags) & LCME_FL_PARITY &&
+	    !(mask & LOV_PATTERN_PARITY))
+		return true;
+
+	lmm = (const void *)lcm + le32_to_cpu(lcme->lcme_offset);
+	if (le32_to_cpu(lmm->lmm_magic) == LOV_MAGIC_FOREIGN)
+		return false;
+
+	return le32_to_cpu(lmm->lmm_pattern) & ~mask;
+}
+
+/**
+ * mdt_lmm_filter() - Copy a layout without the components a client
+ * cannot handle
+ * @mask: layout patterns the client can parse, see mdt_exp_layout_patterns()
+ * @src: layout, as stored on disk
+ * @src_size: size of @src
+ * @dst: buffer for the copy, or NULL to only get its size
+ * @dst_size: size of @dst
+ * @dir: @src is the default layout of a directory
+ *
+ * A client parses only layout patterns it sent in ocd_layout_pattern_types
+ * at connect, and a client older than that negotiation only those of
+ * LOV_LAYOUT_PATTERN_TYPES_217.  Such clients oops or fail the whole layout
+ * on a component with another pattern, such as an EC parity component.
+ * Copy @src into @dst without those components, keeping the component and
+ * mirror IDs and the layout generation, and without the EC fields of the
+ * components left, as their parity is not in the copy.  A layout that is
+ * not valid, or of which no component would be left, is sent unchanged, as
+ * the client gets it today.
+ *
+ * Older clients refuse an FLR layout with a single mirror, and without the
+ * FLR state they would write without the layout intent that marks the
+ * hidden mirrors stale.  If a single mirror is left, add a data-less HSM
+ * mirror (HS_SOM), with mirror ID 0, which LL_IOC_FLR_SET_MIRROR takes as
+ * no mirror, so no designated I/O reaches it.  It is stale unless the file
+ * is RDONLY with all hidden components in sync, so that no write needs an
+ * intent for it.  The MDT refuses a resync from such a client
+ * (mdt_reint_resync()), which would write to that mirror as to the file,
+ * and LOD drops the mirror from a layout that a client sets.
+ *
+ * Such a client sends no write intent for the parity of what it writes to
+ * a WRITE_PENDING file, so a write intent from it stales all parity
+ * (mdt_intent_layout()), and a WRITE_PENDING file with parity still in sync
+ * is shown to it as RDONLY, for which it always sends one.
+ *
+ * A directory default layout is only a template for new files, created by
+ * the MDT with all of its components, so it gets neither the SOM mirror nor
+ * another FLR state.
+ *
+ * Return:
+ * * %0 if @src is sent unchanged
+ * * %positive size of the copy
+ * * %-ERANGE if @dst_size is too small
+ */
+static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
+			  int src_size, struct lov_mds_md *dst, int dst_size,
+			  bool dir)
+{
+	const struct lov_comp_md_v1 *lcm = (const void *)src;
+	const struct lov_comp_md_entry_v1 *ent;
+	struct lov_comp_md_v1 *copy = (void *)dst;
+	struct lov_comp_md_entry_v1 *lcme;
+	struct lov_hsm_md *lhm;
+	__u16 count, kept = 0, mirrors = 0;
+	__u16 mirror_id = 0, state;
+	__u32 magic, offset, size, flags;
+	bool hidden_stale = false;
+	bool hidden_sync = false;
+	bool som_mirror;
+	int i, j;
+
+	if (mask == ~0U || src_size < sizeof(*lcm))
+		return 0;
+
+	magic = le32_to_cpu(lcm->lcm_magic);
+	if (magic != LOV_MAGIC_COMP_V1 && magic != LOV_MAGIC_SEL)
+		return 0;
+
+	count = le16_to_cpu(lcm->lcm_entry_count);
+	size = sizeof(*lcm) + count * sizeof(*ent);
+	if (size > src_size)
+		return 0;
+
+	for (i = 0; i < count; i++) {
+		ent = &lcm->lcm_entries[i];
+		offset = le32_to_cpu(ent->lcme_offset);
+		/* mdt_lcme_is_hidden() reads the magic and the pattern */
+		if (offset < size ||
+		    offset > src_size - offsetof(struct lov_mds_md, lmm_oi) ||
+		    le32_to_cpu(ent->lcme_size) > src_size - offset)
+			return 0;
+	}
+
+	size = sizeof(*lcm);
+	for (i = 0; i < count; i++) {
+		ent = &lcm->lcm_entries[i];
+		if (mdt_lcme_is_hidden(lcm, ent, mask)) {
+			flags = le32_to_cpu(ent->lcme_flags);
+			if (flags & LCME_FL_STALE)
+				hidden_stale = true;
+			else if (flags & LCME_FL_PARITY &&
+				 !(mask & LOV_PATTERN_PARITY))
+				hidden_sync = true;
+			continue;
+		}
+
+		if (!kept || mirror_id_of(le32_to_cpu(ent->lcme_id)) !=
+			     mirror_id) {
+			mirror_id = mirror_id_of(le32_to_cpu(ent->lcme_id));
+			mirrors++;
+		}
+		kept++;
+		size += sizeof(*ent) + le32_to_cpu(ent->lcme_size);
+	}
+
+	if (kept == count || kept == 0)
+		return 0;
+
+	som_mirror = !dir && le16_to_cpu(lcm->lcm_mirror_count) > 0 &&
+		     mirrors == 1;
+	if (som_mirror)
+		size += MDT_LMM_FILTER_GROWTH;
+
+	if (!dst)
+		return size;
+	if (dst_size < size)
+		return -ERANGE;
+
+	memcpy(copy, lcm, sizeof(*lcm));
+	/* make the client send a write intent, which stales all parity */
+	state = le16_to_cpu(lcm->lcm_flags) & LCM_FL_FLR_MASK &
+		~LCM_FL_PCC_RDONLY;
+	if (!dir && state == LCM_FL_WRITE_PENDING && hidden_sync)
+		copy->lcm_flags = cpu_to_le16((le16_to_cpu(lcm->lcm_flags) &
+					       ~state) | LCM_FL_RDONLY);
+	copy->lcm_entry_count = cpu_to_le16(kept + som_mirror);
+	copy->lcm_mirror_count = cpu_to_le16(mirrors - 1 + som_mirror);
+	copy->lcm_ec_count = 0;
+	offset = sizeof(*copy) + (kept + som_mirror) * sizeof(*lcme);
+
+	for (i = 0, j = 0; i < count; i++) {
+		__u64 time;
+
+		ent = &lcm->lcm_entries[i];
+		if (mdt_lcme_is_hidden(lcm, ent, mask))
+			continue;
+
+		lcme = &copy->lcm_entries[j++];
+		*lcme = *ent;
+		time = lcme_timestamp_time_unpack(
+				le64_to_cpu(ent->lcme_time_and_id));
+		/* the link ID of a directory default refers to its parity */
+		lcme->lcme_flags &= ~cpu_to_le32(LCME_FL_IS_LINK_ID);
+		lcme->lcme_time_and_id =
+			cpu_to_le64(lcme_timestamp_and_id_pack(time, 0));
+		lcme->lcme_dstripe_count = 0;
+		lcme->lcme_cstripe_count = 0;
+		lcme->lcme_ec_version = LCME_EC_NONE;
+		lcme->lcme_offset = cpu_to_le32(offset);
+		memcpy((char *)copy + offset,
+		       (const char *)lcm + le32_to_cpu(ent->lcme_offset),
+		       le32_to_cpu(ent->lcme_size));
+		offset += le32_to_cpu(ent->lcme_size);
+	}
+
+	if (som_mirror) {
+		lcme = &copy->lcm_entries[j];
+		memset(lcme, 0, sizeof(*lcme));
+		lcme->lcme_id = cpu_to_le32(pflr_id(0, SEQ_ID_MAX));
+		if (hidden_stale || state != LCM_FL_RDONLY)
+			lcme->lcme_flags = cpu_to_le32(LCME_FL_STALE);
+		lcme->lcme_extent.e_end = cpu_to_le64(LUSTRE_EOF);
+		lcme->lcme_offset = cpu_to_le32(offset);
+		lcme->lcme_size = cpu_to_le32(sizeof(*lhm));
+
+		lhm = (void *)copy + offset;
+		memset(lhm, 0, sizeof(*lhm));
+		lhm->lhm_magic = cpu_to_le32(LOV_MAGIC_FOREIGN);
+		lhm->lhm_length = cpu_to_le32(sizeof(lhm->lhm_hsm));
+		lhm->lhm_type = cpu_to_le32(LU_FOREIGN_TYPE_POSIX);
+		lhm->lhm_flags = cpu_to_le32(HS_SOM);
+		offset += sizeof(*lhm);
+	}
+	copy->lcm_size = cpu_to_le32(offset);
+
+	return offset;
+}
+
+/**
+ * mdt_lmm_is_filtered() - Does the client see only part of a layout
+ * @exp: export of the client
+ * @lmm: layout, as stored on disk
+ * @size: size of @lmm
+ *
+ * Return: true if mdt_lmm_filter() hides components of @lmm from the client
+ */
+bool mdt_lmm_is_filtered(struct obd_export *exp, const struct lov_mds_md *lmm,
+			 int size)
+{
+	return mdt_lmm_filter(mdt_exp_layout_patterns(exp), lmm, size,
+			      NULL, 0, false) > 0;
+}
+
+/**
+ * mdt_lmm_filter_buf() - Filter a layout in its buffer for the client
+ * @exp: export of the client the layout is sent to
+ * @buf: buffer holding the layout
+ * @size: size of the layout in @buf
+ * @buf_size: size of @buf, set to the size needed on -ERANGE
+ * @dir: the layout is the default layout of a directory
+ *
+ * See mdt_lmm_filter().
+ *
+ * Return: size of the layout now in @buf, or negative errno
+ */
+int mdt_lmm_filter_buf(struct obd_export *exp, void *buf, int size,
+		       int *buf_size, bool dir)
+{
+	__u32 mask = mdt_exp_layout_patterns(exp);
+	void *lmm;
+	int rc;
+
+	rc = mdt_lmm_filter(mask, buf, size, NULL, 0, dir);
+	if (rc <= 0)
+		return rc ?: size;
+
+	if (rc > *buf_size) {
+		*buf_size = rc;
+		return -ERANGE;
+	}
+
+	OBD_ALLOC_LARGE(lmm, size);
+	if (!lmm)
+		return -ENOMEM;
+
+	memcpy(lmm, buf, size);
+	rc = mdt_lmm_filter(mask, lmm, size, buf, *buf_size, dir);
+	OBD_FREE_LARGE(lmm, size);
+
+	return rc;
+}
+
+/* filter the layout of a reply for the client, see mdt_lmm_filter() */
+static int mdt_attr_lmm_filter(struct mdt_thread_info *info,
+			       struct md_attr *ma, bool dir)
+{
+	__u32 mask = mdt_exp_layout_patterns(info->mti_exp);
+	void *lmm;
+	int size, rc;
+
+	size = mdt_lmm_filter(mask, ma->ma_lmm, ma->ma_lmm_size, NULL, 0, dir);
+	if (size <= 0)
+		return size;
+
+	OBD_ALLOC_LARGE(lmm, size);
+	if (!lmm)
+		return -ENOMEM;
+
+	rc = mdt_lmm_filter(mask, ma->ma_lmm, ma->ma_lmm_size, lmm, size,
+			    dir);
+	if (rc <= 0) {
+		OBD_FREE_LARGE(lmm, size);
+		return rc;
+	}
+
+	/* mdt_fix_reply() copies the layout from mti_big_lov into the reply,
+	 * and ma_lmm may be the old mti_big_lov
+	 */
+	if (info->mti_big_lov)
+		OBD_FREE_LARGE(info->mti_big_lov, info->mti_big_lovsize);
+	info->mti_big_lov = lmm;
+	info->mti_big_lovsize = size;
+	info->mti_big_lov_used = 1;
+	ma->ma_lmm = lmm;
+	ma->ma_lmm_size = rc;
+
+	return rc;
+}
+
 /* Shrink and/or grow reply buffers */
 int mdt_fix_reply(struct mdt_thread_info *info)
 {
@@ -934,6 +1235,7 @@ int mdt_fix_reply(struct mdt_thread_info *info)
 	struct mdt_body *body;
 	int md_size, md_packed = 0;
 	int acl_size;
+	int filter_rc = 0;
 	int rc = 0;
 
 	ENTRY;
@@ -952,6 +1254,24 @@ int mdt_fix_reply(struct mdt_thread_info *info)
 	if (info->mti_spec.no_create) {
 		md_size = 0;
 		acl_size = 0;
+	}
+
+	/* a directory reply may hold its LMV instead of its default layout */
+	if (md_size && info->mti_attr.ma_valid & MA_LOV &&
+	    (body->mbo_valid & OBD_MD_FLEASIZE ||
+	     (body->mbo_valid & OBD_MD_FLDIREA &&
+	      !(info->mti_attr.ma_valid & (MA_LMV | MA_LMV_DEF))))) {
+		filter_rc = mdt_attr_lmm_filter(info, &info->mti_attr,
+					!(body->mbo_valid & OBD_MD_FLEASIZE));
+		if (filter_rc > 0) {
+			body->mbo_eadatasize = md_size = filter_rc;
+			filter_rc = 0;
+		} else if (filter_rc < 0) {
+			/* fail the request, as when the reply cannot grow */
+			body->mbo_valid &= ~(OBD_MD_FLDIREA | OBD_MD_FLEASIZE);
+			body->mbo_eadatasize = md_size = 0;
+			lustre_msg_set_transno(pill->rc_req->rq_repmsg, 0);
+		}
 	}
 
 	CDEBUG(D_INFO, "Shrink to md_size = %d cookie/acl_size = %d\n",
@@ -1084,7 +1404,7 @@ int mdt_fix_reply(struct mdt_thread_info *info)
 		info->mti_big_acl_used = 0;
 	}
 
-	RETURN(rc);
+	RETURN(rc ?: filter_rc);
 }
 
 
