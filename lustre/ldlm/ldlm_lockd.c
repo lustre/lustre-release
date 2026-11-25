@@ -3648,10 +3648,6 @@ static int ldlm_setup(void)
 	if (!ldlm_kobj)
 		GOTO(out, rc = -ENOMEM);
 
-	rc = sysfs_create_group(ldlm_kobj, &ldlm_attr_group);
-	if (rc)
-		GOTO(out, rc);
-
 	ldlm_ns_kset = kset_create_and_add("namespaces", NULL, ldlm_kobj);
 	if (!ldlm_ns_kset)
 		GOTO(out, rc = -ENOMEM);
@@ -3802,6 +3798,10 @@ static int ldlm_setup(void)
 		CERROR("Failed to setup reclaim thread: rc = %d\n", rc);
 		GOTO(out, rc);
 	}
+
+	rc = sysfs_create_group(ldlm_kobj, &ldlm_attr_group);
+	if (rc)
+		GOTO(out, rc);
 	RETURN(0);
 
  out:
@@ -3820,6 +3820,9 @@ static int ldlm_cleanup(void)
 		ldlm_dump_all_namespaces(LDLM_NAMESPACE_CLIENT, D_DLMTRACE);
 		RETURN(-EBUSY);
 	}
+
+	if (ldlm_kobj)
+		sysfs_remove_group(ldlm_kobj, &ldlm_attr_group);
 
 	ldlm_reclaim_cleanup();
 	ldlm_pools_fini();
@@ -3855,7 +3858,6 @@ static int ldlm_cleanup(void)
 	if (ldlm_svc_kset)
 		kset_unregister(ldlm_svc_kset);
 	if (ldlm_kobj) {
-		sysfs_remove_group(ldlm_kobj, &ldlm_attr_group);
 		kobject_put(ldlm_kobj);
 	}
 
