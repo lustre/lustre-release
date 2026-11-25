@@ -12669,6 +12669,128 @@ test_140() {
 }
 run_test 140 "remove_updatelog script actions"
 
+t141_xattr_sum() {
+	getfattr -n trusted.t141_$2 --only-values $1 2> /dev/null | md5sum
+}
+
+# osd_add_projid() adds the project ID attribute to an object made before the
+# pool had project_quota. It used to drop the xattr dnode of the object.
+test_141() {
+	local ENABLE_PROJECT_QUOTAS=${ENABLE_PROJECT_QUOTAS:-true}
+
+	[[ "$mds1_FSTYPE" == zfs ]] || skip "ZFS only test"
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "Need MDS version at least 2.17.62"
+	$ENABLE_PROJECT_QUOTAS || skip "project quota is disabled"
+	do_facet mds1 $ZPOOL upgrade -v | grep -q project_quota ||
+		skip "ZFS has no project_quota feature"
+
+	local pool=$(zpool_name mds1)
+	local vdev=$(mdsvdevname 1)
+	local zkeeper=$KEEP_ZPOOL
+	local dir=$DIR/$tdir
+	local prjid=1000
+	local xval=$(head -c 30000 /dev/zero | tr '\0' x)
+	local comps=()
+	local state
+	local info
+	local pj
+	local bad=0
+	local f
+	local i
+	local j
+	declare -A sums
+
+	stopall
+	stack_trap reformat EXIT
+	stack_trap "KEEP_ZPOOL=$zkeeper" EXIT
+
+	# an MDT pool without project_quota, like one made by ZFS 0.7
+	KEEP_ZPOOL=true
+	do_facet mds1 "[ -e $vdev ] || truncate -s ${MDSSIZE}K $vdev"
+	create_zpool mds1 $pool $vdev -o cachefile=none \
+		-o feature@project_quota=disabled -O canmount=off ||
+		error "cannot create $pool without project_quota"
+	formatall
+	KEEP_ZPOOL=$zkeeper
+	setupall
+
+	state=$(do_facet mds1 $ZPOOL get -H -o value \
+		feature@project_quota $pool)
+	[[ "$state" == "disabled" ]] || error "$pool has project_quota $state"
+
+	# 3 xattrs, or 2 and a layout of 120 components, exceed the 64 KiB of SA
+	mkdir_on_mdt0 $dir || error "mkdir $dir failed"
+	for ((i = 3; i < 120; i++)); do comps+=(-E ${i}M -c 1); done
+	for i in 0 1 2 3; do
+		f=$dir/x$i
+		dd if=/dev/urandom of=$f bs=1M count=1 2> /dev/null ||
+			error "write $f failed"
+		for j in 1 2 3; do
+			setfattr -n trusted.t141_$j -v $xval $f ||
+				error "setfattr $j on $f failed"
+		done
+
+		f=$dir/l$i
+		$LFS setstripe -E 1M -c 1 -E 2M -c 1 $f ||
+			error "setstripe $f failed"
+		dd if=/dev/urandom of=$f bs=1M count=1 conv=notrunc \
+			2> /dev/null || error "write $f failed"
+		for j in 1 2; do
+			setfattr -n trusted.t141_$j -v $xval $f ||
+				error "setfattr $j on $f failed"
+		done
+		$LFS setstripe --component-add "${comps[@]}" -E -1 -c 1 $f ||
+			error "add components to $f failed"
+	done
+
+	for f in $dir/x* $dir/l*; do
+		sums[$f]=$(md5sum < $f)
+		sums[$f.layout]=$($LFS getstripe -y $f)
+		for j in 1 2 3; do
+			sums[$f.$j]=$(t141_xattr_sum $f $j)
+		done
+	done
+
+	enable_project_quota
+	for i in 1 2 3; do
+		info=$(do_facet mds1 $LCTL get_param -n \
+			osd-zfs.$FSNAME-MDT0000.quota_slave.info)
+		[[ "$info" == *"space acct:"*"ugp"* ]] && break
+		echo "no project accounting on the MDT yet, mount again"
+		stopall
+		setupall
+	done
+	[[ "$info" == *"space acct:"*"ugp"* ]] ||
+		error "the MDT has no project accounting: $info"
+
+	for f in $dir/x* $dir/l*; do
+		$LFS project -p $prjid $f ||
+			error "set project $prjid on $f failed"
+	done
+
+	# the MDT caches objects, so make it load them from disk
+	stopall
+	setupall
+
+	for f in $dir/x* $dir/l*; do
+		[[ "$(md5sum < $f)" == "${sums[$f]}" ]] ||
+			{ echo "$f: data differs"; ((bad++)); }
+		[[ "$($LFS getstripe -y $f 2>&1)" == "${sums[$f.layout]}" ]] ||
+			{ echo "$f: layout differs or is gone"; ((bad++)); }
+		for j in 1 2 3; do
+			[[ "$(t141_xattr_sum $f $j)" == "${sums[$f.$j]}" ]] ||
+				{ echo "$f: xattr $j differs"; ((bad++)); }
+		done
+		pj=$($LFS project -d $f | awk '{ print $1 }')
+		[[ "$pj" == "$prjid" ]] ||
+			{ echo "$f: project ID is $pj"; ((bad++)); }
+	done
+	(( bad == 0 )) ||
+		error "$bad files lost data, a layout, xattrs or the project ID"
+}
+run_test 141 "ZFS: first project ID keeps xattrs and layout of an old object"
+
 test_150() {
 	setup
 

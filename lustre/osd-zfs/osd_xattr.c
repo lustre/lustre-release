@@ -507,7 +507,9 @@ int __osd_sa_attr_init(const struct lu_env *env, struct osd_object *obj,
 				 &osa->projid, 8);
 #endif
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_RDEV(osd), NULL, &osa->rdev, 8);
-	LASSERT(cnt <= ARRAY_SIZE(osd_oti_get(env)->oti_attr_bulk));
+	if (obj->oo_xattr != ZFS_NO_OBJECT)
+		SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_XATTR(osd), NULL,
+				 &obj->oo_xattr, 8);
 
 	/* Update the SA for additions, modifications, and removals. */
 	rc = -nvlist_size(obj->oo_sa_xattr, &size, NV_ENCODE_XDR);
@@ -528,6 +530,7 @@ int __osd_sa_attr_init(const struct lu_env *env, struct osd_object *obj,
 		return rc;
 
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_DXATTR(osd), NULL, lb->lb_buf, size);
+	LASSERT(cnt <= ARRAY_SIZE(osd_oti_get(env)->oti_attr_bulk));
 
 	rc = -sa_replace_all_by_template(obj->oo_sa_hdl, bulk, cnt, oh->ot_tx);
 

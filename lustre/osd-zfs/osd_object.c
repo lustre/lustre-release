@@ -1063,6 +1063,7 @@ static int osd_add_projid(const struct lu_env *env, struct osd_object *obj,
 		GOTO(out, rc);
 
 	gen = dmu_tx_get_txg(oh->ot_tx);
+	read_lock(&obj->oo_attr_lock);
 	osa->atime[0] = obj->oo_attr.la_atime;
 	osa->ctime[0] = obj->oo_attr.la_ctime;
 	osa->mtime[0] = obj->oo_attr.la_mtime;
@@ -1074,6 +1075,7 @@ static int osd_add_projid(const struct lu_env *env, struct osd_object *obj,
 	osa->nlink = obj->oo_attr.la_nlink;
 	osa->flags = attrs_fs2zfs(obj->oo_attr.la_flags) | ZFS_PROJID;
 	osa->size  = obj->oo_attr.la_size;
+	read_unlock(&obj->oo_attr_lock);
 	osa->projid = projid;
 
 	cnt = 0;
@@ -1092,7 +1094,10 @@ static int osd_add_projid(const struct lu_env *env, struct osd_object *obj,
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_LINKS(osd), NULL, &osa->nlink, 8);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_PROJID(osd), NULL, &osa->projid, 8);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_RDEV(osd), NULL, &osa->rdev, 8);
-	LASSERT(cnt <= ARRAY_SIZE(osd_oti_get(env)->oti_attr_bulk));
+	/* sa_replace_all_by_template() drops the xattr dnode unless listed */
+	if (obj->oo_xattr != ZFS_NO_OBJECT)
+		SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_XATTR(osd), NULL,
+				 &obj->oo_xattr, 8);
 
 	if (obj->oo_sa_xattr == NULL) {
 		rc = __osd_xattr_load(osd, obj->oo_sa_hdl, &obj->oo_sa_xattr);
@@ -1117,6 +1122,7 @@ static int osd_add_projid(const struct lu_env *env, struct osd_object *obj,
 		SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_DXATTR(osd),
 				NULL, dxattr, sa_size);
 	}
+	LASSERT(cnt <= ARRAY_SIZE(osd_oti_get(env)->oti_attr_bulk));
 
 	rc = -sa_replace_all_by_template(obj->oo_sa_hdl, bulk, cnt, oh->ot_tx);
 out:
@@ -1269,6 +1275,7 @@ static int osd_attr_set(const struct lu_env *env, struct dt_object *dt,
 	__u64			 valid = la->la_valid;
 	__u32			 lma_flags;
 	bool			 lma_update;
+	bool			 projid_add = false;
 	int			 cnt;
 	int			 rc = 0;
 
@@ -1279,7 +1286,12 @@ static int osd_attr_set(const struct lu_env *env, struct dt_object *dt,
 	lma_flags = la->la_flags & LUSTRE_LMA_FL_MASKS;
 	lma_update = valid & LA_FLAGS &&
 		     (obj->oo_lma_disk_flags & lma_flags) != lma_flags;
-	if (lma_update)
+#ifdef ZFS_PROJINHERIT
+	/* osd_add_projid() rebuilds the SA, so no other SA update may run */
+	projid_add = valid & LA_PROJID && osd->od_projectused_dn &&
+		     !obj->oo_with_projid;
+#endif
+	if (lma_update || projid_add)
 		down_write(&obj->oo_guard);
 	else
 		down_read(&obj->oo_guard);
@@ -1378,27 +1390,26 @@ static int osd_attr_set(const struct lu_env *env, struct dt_object *dt,
 	}
 
 lock:
+#ifdef ZFS_PROJINHERIT
+	/* osd_add_projid() sleeps, so it cannot run under oo_attr_lock */
+	if (projid_add && !obj->oo_with_projid) {
+		rc = osd_add_projid(env, obj, oh, la->la_projid);
+		if (unlikely(rc == -EEXIST))
+			rc = 0;
+		else if (rc != 0)
+			GOTO(out, rc);
+		obj->oo_with_projid = 1;
+	}
+#endif
 	write_lock(&obj->oo_attr_lock);
 	cnt = 0;
 
 	if (valid & LA_PROJID) {
 #ifdef ZFS_PROJINHERIT
 		if (osd->od_projectused_dn) {
-			if (obj->oo_with_projid) {
-				osa->projid  = la->la_projid;
-				SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_PROJID(osd),
-						 NULL, &osa->projid, 8);
-			} else {
-				rc = osd_add_projid(env, obj, oh,
-						    la->la_projid);
-				if (unlikely(rc == -EEXIST)) {
-					rc = 0;
-				} else if (rc != 0) {
-					write_unlock(&obj->oo_attr_lock);
-					GOTO(out, rc);
-				}
-				obj->oo_with_projid = 1;
-			}
+			osa->projid  = la->la_projid;
+			SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_PROJID(osd),
+					 NULL, &osa->projid, 8);
 			obj->oo_attr.la_projid = la->la_projid;
 		} else
 #endif
@@ -1471,7 +1482,7 @@ lock:
 	rc = osd_object_sa_bulk_update(obj, bulk, cnt, oh);
 
 out:
-	if (lma_update)
+	if (lma_update || projid_add)
 		up_write(&obj->oo_guard);
 	else
 		up_read(&obj->oo_guard);
