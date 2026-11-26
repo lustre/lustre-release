@@ -195,6 +195,11 @@ else
              ext_mofed=yes
           fi
       fi
+   elif [[ -f /usr/src/ofa_kernel/${arch}/${kernelver}/include/rdma/rdma_cm.h ]]
+   then
+      # DOCA OFED DKMS tree for this kernel, as found by configure
+      can_o2ib_mofed=yes
+      ext_mofed=yes
    fi
 fi
 [[ "x${ext_mofed}" = "xno" ]] && [[ x${can_o2ib_in_kernel} = "xyes" ]] &&

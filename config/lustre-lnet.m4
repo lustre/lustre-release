@@ -29,7 +29,8 @@ AC_DEFUN([LN_CONFIG_DLC], [
 # Current OFED headers detection mechanism allow for non-standard
 # prefix but relies on "ofed_info" command and on "%prefix/openib"
 # link (both are ok for 1.5.x and 3.x versions), and should work
-# for both source and DKMS builds.
+# for both source and DKMS builds. DOCA OFED without "ofed_info" is
+# found by its /usr/src/ofa_kernel/<arch>/<kernel> tree.
 #
 AC_DEFUN([LN_CONFIG_O2IB], [
 AC_ARG_ENABLE([multiple-lnds],
@@ -50,8 +51,12 @@ case $with_o2ib in
 	auto|yes)
 		INT_O2IBPATHS="$LINUX $LINUX/drivers/infiniband"
 		BUILT_IN_KO2IBLND="yes"
-		# Use ofed_info to find external driver
-		AS_IF([command -v ofed_info >/dev/null], [
+		# Use ofed_info to find external driver. DOCA OFED may not
+		# ship ofed_info, so also look for the tree that its DKMS
+		# package builds for this kernel.
+		O2IB_KVER_PATH=/usr/src/ofa_kernel/$(uname -m)/${LINUXRELEASE}
+		AS_IF([command -v ofed_info >/dev/null ||
+		       test -f $O2IB_KVER_PATH/include/rdma/rdma_cm.h], [
 			AS_IF([test x$uses_dpkg = xyes], [
 				LSPKG="dpkg --listfiles"
 			], [
