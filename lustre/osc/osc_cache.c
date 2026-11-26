@@ -2586,7 +2586,7 @@ int __osc_io_unplug(const struct lu_env *env, struct client_obd *cli,
 		spin_unlock(&cli->cl_loi_list_lock);
 	} else {
 		CDEBUG(D_CACHE, "Queue writeback work for client %p.\n", cli);
-		osc_cache_work_queue(&cli->cl_writeback_work,
+		osc_cache_work_queue(cli, &cli->cl_writeback_work,
 				     &cli->cl_writeback_queued);
 		rc = 0;
 	}

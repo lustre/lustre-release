@@ -21,23 +21,18 @@
 extern atomic_t osc_pool_req_count;
 extern unsigned int osc_reqpool_maxreqcount;
 extern struct ptlrpc_request_pool *osc_rq_pool;
-extern struct workqueue_struct **osc_cache_wq;
-
-/* queue on the submitter's CPT, where ptlrpcd used to run this work */
-static inline struct workqueue_struct *osc_cache_wq_local(void)
-{
-	return osc_cache_wq[ptlrpcd_cpt_current()];
-}
+void osc_cache_work_kick(struct client_obd *cli, struct work_struct *work);
 
 /* Only the first request queues @work, so it is never on two CPTs'
  * workqueues at once; requests made while it runs make it run once
  * more, as ptlrpcd_queue_work() did.
  */
-static inline void osc_cache_work_queue(struct work_struct *work,
+static inline void osc_cache_work_queue(struct client_obd *cli,
+					struct work_struct *work,
 					atomic_t *queued)
 {
 	if (atomic_inc_return(queued) == 1)
-		queue_work(osc_cache_wq_local(), work);
+		osc_cache_work_kick(cli, work);
 }
 
 /* start of @work: this run covers the requests made so far */
@@ -47,11 +42,12 @@ static inline void osc_cache_work_start(atomic_t *queued)
 }
 
 /* end of @work: run it again on this CPT if requested meanwhile */
-static inline void osc_cache_work_done(struct work_struct *work,
+static inline void osc_cache_work_done(struct client_obd *cli,
+				       struct work_struct *work,
 				       atomic_t *queued)
 {
 	if (atomic_dec_return(queued) > 0)
-		queue_work(osc_cache_wq_local(), work);
+		osc_cache_work_kick(cli, work);
 }
 
 int osc_shrink_grant_to_target(struct client_obd *cli, __u64 target_bytes);

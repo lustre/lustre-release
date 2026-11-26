@@ -13,6 +13,8 @@
 
 #define DEBUG_SUBSYSTEM S_OSC
 
+#include <linux/bitrev.h>
+#include <linux/topology.h>
 #include <linux/workqueue.h>
 #include <linux/falloc.h>
 #include <linux/shrinker.h>
@@ -37,7 +39,15 @@
 atomic_t osc_pool_req_count;
 unsigned int osc_reqpool_maxreqcount;
 struct ptlrpc_request_pool *osc_rq_pool;
-struct workqueue_struct **osc_cache_wq;
+
+/* the first thread of each core of a CPT, see osc_cache_work_kick() */
+struct osc_cpt_cores {
+	unsigned int	 occ_count;
+	int		*occ_cpus;
+};
+
+static struct workqueue_struct **osc_cache_wq;
+static struct osc_cpt_cores *osc_cpt_cores;
 
 /* max memory used for request pool, unit is MB */
 static unsigned int osc_reqpool_mem_max = 5;
@@ -5008,12 +5018,13 @@ static void brw_queue_work(struct work_struct *work)
 	osc_io_unplug(env, cli, NULL);
 	cl_env_put(env, &refcheck);
 out:
-	osc_cache_work_done(work, &cli->cl_writeback_queued);
+	osc_cache_work_done(cli, work, &cli->cl_writeback_queued);
 }
 
 int osc_setup_common(struct obd_device *obd, struct lustre_cfg *lcfg)
 {
 	struct client_obd *cli = &obd->u.cli;
+	u32 idx;
 	int rc;
 
 	ENTRY;
@@ -5031,6 +5042,10 @@ int osc_setup_common(struct obd_device *obd, struct lustre_cfg *lcfg)
 	INIT_WORK(&cli->cl_lru_work, lru_queue_work);
 	atomic_set(&cli->cl_writeback_queued, 0);
 	atomic_set(&cli->cl_lru_queued, 0);
+	/* bit reversed, so consecutive OSTs are far apart in the CPT */
+	if (server_name2index(obd->obd_name, &idx, NULL) < 0)
+		idx = obd->obd_minor;
+	cli->cl_cache_work_key = bitrev32(idx);
 
 	rc = osc_quota_setup(obd);
 	if (rc)
@@ -5185,19 +5200,93 @@ bool osc_page_cache_shrink_enabled = true;
 
 static struct shrinker *osc_cache_shrinker;
 
+/**
+ * osc_cache_work_kick() - queue @cli's writeback or LRU work
+ * @cli: client the work belongs to
+ * @work: cl_writeback_work or cl_lru_work of @cli
+ *
+ * Queue on the submitter's CPT, where ptlrpcd used to run this work.
+ * An unbound workqueue runs work in the affinity pod of the CPU it was
+ * queued on, by default the last level cache since Linux 6.6, which may
+ * be a small part of the CPT.  So queue it at a core of the CPT picked
+ * by @cli's OST index, which spreads one thread's IO to a striped file
+ * over the CPT's caches.  If that core is offline, or its pod has no CPU
+ * the workqueue may use (isolcpus), the work still runs in the CPT.
+ */
+void osc_cache_work_kick(struct client_obd *cli, struct work_struct *work)
+{
+	int cpt = ptlrpcd_cpt_current();
+	struct osc_cpt_cores *occ = &osc_cpt_cores[cpt];
+	int cpu = WORK_CPU_UNBOUND;
+
+	if (occ->occ_count > 1) {
+		cpu = occ->occ_cpus[((u64)cli->cl_cache_work_key *
+				     occ->occ_count) >> 32];
+		if (!cpu_online(cpu))
+			cpu = WORK_CPU_UNBOUND;
+	}
+	queue_work_on(cpu, osc_cache_wq[cpt], work);
+}
+
+/* SMT siblings share a pod and are usually numbered far apart (n and
+ * n + cores), so list only the first thread in the CPT of each core:
+ * listing all threads would put the OSTs half the list apart on the
+ * same core.  Cores onlined later are not used.
+ */
+static int osc_cpt_cores_init(int cpt)
+{
+	struct osc_cpt_cores *occ = &osc_cpt_cores[cpt];
+	cpumask_var_t *mask = cfs_cpt_cpumask(cfs_cpt_tab, cpt);
+	unsigned int n = 0;
+	int rc = 0;
+	int cpu;
+
+	if (!mask)
+		return 0;
+
+	cpus_read_lock();
+	for_each_cpu_and(cpu, *mask, cpu_online_mask)
+		if (cpu == cpumask_first_and(topology_sibling_cpumask(cpu),
+					       *mask))
+			n++;
+	if (n == 0)
+		GOTO(out, rc);
+
+	OBD_ALLOC_PTR_ARRAY(occ->occ_cpus, n);
+	if (!occ->occ_cpus)
+		GOTO(out, rc = -ENOMEM);
+
+	for_each_cpu_and(cpu, *mask, cpu_online_mask)
+		if (cpu == cpumask_first_and(topology_sibling_cpumask(cpu),
+					       *mask))
+			occ->occ_cpus[occ->occ_count++] = cpu;
+out:
+	cpus_read_unlock();
+	return rc;
+}
+
 static void osc_cache_wq_fini(void)
 {
 	int ncpt = cfs_cpt_number(cfs_cpt_tab);
 	int i;
 
-	if (!osc_cache_wq)
-		return;
+	/* draining a workqueue may still kick work, so free the cores last */
+	if (osc_cache_wq) {
+		for (i = 0; i < ncpt; i++)
+			if (osc_cache_wq[i])
+				destroy_workqueue(osc_cache_wq[i]);
+		OBD_FREE_PTR_ARRAY(osc_cache_wq, ncpt);
+		osc_cache_wq = NULL;
+	}
 
-	for (i = 0; i < ncpt; i++)
-		if (osc_cache_wq[i])
-			destroy_workqueue(osc_cache_wq[i]);
-	OBD_FREE_PTR_ARRAY(osc_cache_wq, ncpt);
-	osc_cache_wq = NULL;
+	if (osc_cpt_cores) {
+		for (i = 0; i < ncpt; i++)
+			if (osc_cpt_cores[i].occ_cpus)
+				OBD_FREE_PTR_ARRAY(osc_cpt_cores[i].occ_cpus,
+						   osc_cpt_cores[i].occ_count);
+		OBD_FREE_PTR_ARRAY(osc_cpt_cores, ncpt);
+		osc_cpt_cores = NULL;
+	}
 }
 
 /* one workqueue per CPT keeps the work on the submitter's CPT, as ptlrpcd
@@ -5207,14 +5296,24 @@ static int osc_cache_wq_init(void)
 {
 	int ncpt = cfs_cpt_number(cfs_cpt_tab);
 	char name[16];
+	int rc;
 	int i;
 
+	OBD_ALLOC_PTR_ARRAY(osc_cpt_cores, ncpt);
 	OBD_ALLOC_PTR_ARRAY(osc_cache_wq, ncpt);
-	if (!osc_cache_wq)
+	if (!osc_cpt_cores || !osc_cache_wq) {
+		osc_cache_wq_fini();
 		return -ENOMEM;
+	}
 
 	for (i = 0; i < ncpt; i++) {
 		struct workqueue_struct *wq;
+
+		rc = osc_cpt_cores_init(i);
+		if (rc) {
+			osc_cache_wq_fini();
+			return rc;
+		}
 
 		snprintf(name, sizeof(name), "osc_cache_%d", i);
 		wq = cfs_cpt_bind_workqueue(name, cfs_cpt_tab,

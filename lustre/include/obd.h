@@ -547,6 +547,8 @@ struct client_obd {
 	/* requests to run the work above, see osc_cache_work_queue() */
 	atomic_t		cl_writeback_queued;
 	atomic_t		cl_lru_queued;
+	/* where in the CPT to run them, see osc_cache_work_kick() */
+	u32			cl_cache_work_key;
 	struct mutex		cl_quota_mutex;
 	/* quota IDs/types that have exceeded quota */
 	struct xarray		cl_quota_exceeded_ids;
