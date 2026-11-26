@@ -2913,13 +2913,6 @@ static int ldlm_cancel_hpreq_check(struct ptlrpc_request *req)
 	for (i = 0; i < dlm_req->lock_count; i++) {
 		struct ldlm_lock *lock;
 
-		/*
-		 * 1st locks is enough. Others are guaranteed to get a separate
-		 * cancel RPC or EINVAL on BLAST RPC.
-		 */
-		if (exp_connect_hpreq_check1(req->rq_export) && i > 0)
-			break;
-
 		lock = ldlm_handle2lock(&dlm_req->lock_handle[i]);
 		if (lock == NULL)
 			continue;
@@ -2929,7 +2922,13 @@ static int ldlm_cancel_hpreq_check(struct ptlrpc_request *req)
 			LDLM_DEBUG(lock, "hpreq cancel/convert lock");
 		ldlm_lock_put(lock);
 
-		if (rc)
+		/*
+		 * With HPREQ_CHECK1, the 1st lock is enough if it still exists.
+		 * If it is already gone, the "continue" above skips this check
+		 * and the rest are scanned, as BL_AST locks may be packed
+		 * behind it (LU-20205).
+		 */
+		if (rc || (i == 0 && exp_connect_hpreq_check1(req->rq_export)))
 			break;
 	}
 
