@@ -941,6 +941,7 @@ static int lov_fid2path(struct lov_obd *lov, int len, void *karg,
 	u32 ost_idx;
 	int rc;
 
+	ENTRY;
 	gf = karg;
 	ost_idx = gf->gf_u.gf_root_fid->f_oid;
 	if (!fid_is_sane(&gf->gf_fid))
@@ -956,8 +957,7 @@ static int lov_fid2path(struct lov_obd *lov, int len, void *karg,
 	rc = obd_iocontrol(OBD_IOC_FID2PATH, tgt->ltd_exp, len, gf, uarg);
 	if (rc)
 		CDEBUG(D_IOCTL, "%s: err consult "DFID" on OST: rc=%d\n",
-		       tgt->ltd_exp->exp_obd->obd_name,
-		       PFID(&gf->gf_fid), rc);
+		       obd_uuid2str(&tgt->ltd_uuid), PFID(&gf->gf_fid), rc);
 
 	RETURN(rc);
 }

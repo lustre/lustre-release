@@ -23420,6 +23420,39 @@ test_154C() {
 }
 run_test 154C "lfs fid2path on OST FID"
 
+test_154D() {
+	(( MDS1_VERSION >= $(version_code 2.16.54) )) ||
+		skip "need MDS >= 2.16.54 for OST FID lookup"
+	(( CLIENT_VERSION >= $(version_code 2.17.62.1) )) ||
+		skip "need client >= 2.17.62.1 for inactive OST fid2path fix"
+	[[ $PARALLEL == "yes" ]] && skip "skip parallel run"
+
+	local tf=$DIR/$tfile
+	local ofid
+	local param="$FSNAME-OST0000.osc.active"
+	local cparam="osc.$FSNAME-OST0000-osc-[!M]*.active"
+
+	$LFS setstripe -c1 -i0 $tf || error "setstripe failed"
+	dd if=/dev/zero of=$tf bs=4k count=1 || error "dd failed"
+	stack_trap "rm -f $tf; wait_delete_completed"
+
+	ofid=$($LFS getstripe -y $tf | awk '/l_fid:/ { print $NF; exit }')
+	[[ -n "$ofid" ]] || error "no OST FID from getstripe"
+	$LFS fid2path "$MOUNT" "$ofid" || error "baseline fid2path $ofid failed"
+
+	# deactivate persistently so the remounted client never connects OSC0
+	set_persistent_param_and_check client "$cparam" "$param" 0
+	stack_trap "set_persistent_param_and_check client \"$cparam\" $param 1;
+		wait_osp_active ost $FSNAME-OST0000 0 1"
+
+	umount_client $MOUNT || error "umount failed"
+	mount_client $MOUNT || error "mount with $param=0 failed"
+
+	! $LFS fid2path "$MOUNT" "$ofid" ||
+		error "fid2path $ofid should fail with OST inactive"
+}
+run_test 154D "lfs fid2path on deactivated OST does not crash"
+
 test_154a() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 	[ -n "$FILESET" ] && skip "SKIP due to FILESET set"
