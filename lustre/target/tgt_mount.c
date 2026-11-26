@@ -1533,6 +1533,21 @@ static int server_register_target(struct lustre_sb_info *lsi)
 	must_succeed = !!(lsi->lsi_flags &
 		    (LDD_F_NEED_INDEX | LDD_F_UPDATE | LDD_F_WRITECONF |
 		     LDD_F_VIRGIN));
+
+	/*
+	 * A writeconf of a target on the MGS node is an admin action on the
+	 * MGS itself, so let the other targets of the filesystem register
+	 * again.  The MGS decides this by node, never by the peer NID.
+	 */
+	if (lsi->lsi_flags & LDD_F_WRITECONF) {
+		struct obd_import *imp;
+
+		imp = class_exp2cliimp(mgc->u.cli.cl_mgc_mgsexp);
+		if (imp && imp->imp_connection &&
+		    LNetIsPeerLocal(&imp->imp_connection->c_peer.nid))
+			class_allow_register_open(lsi->lsi_svname, "writeconf",
+						  ALLOW_REGISTER_LOCAL_SECONDS);
+	}
 	mti->mti_flags |= LDD_F_OPC_REG;
 	if (target_supports_large_nid(mti))
 		mti_len += mti->mti_nid_count * LNET_NIDSTR_SIZE;

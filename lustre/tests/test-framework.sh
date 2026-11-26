@@ -2850,7 +2850,7 @@ mount_facet() {
 
 	# wbcfs keeps no config, so its targets register at every mount
 	allow_register_mount "$devicelabel" "$opts" \
-		$([[ $fstype == wbcfs ]] && echo always)
+		$([[ $fstype == wbcfs ]] && echo always) || true
 
 	# for testing LU-482 error handling in mount_facets() and test_0a()
 	if [ -f $TMP/test-lu482-trigger ]; then
@@ -2894,14 +2894,23 @@ mount_facet() {
 				 OSD_WBC_PRIMARY_MDT=$OSD_WBC_PRIMARY_MDT \
 				 OSD_WBC_FSNAME=$OSD_WBC_FSNAME \
 				 $MOUNT_TGT -v lustre-wbcfs $mntpt"
+			RC=$?
 			;;
 		*)
 			echo "Start ${facet}: $MOUNT_TGT $opts $dm_dev $mntpt"
 			do_facet ${facet} \
 				"mkdir -p $mntpt; $MOUNT_TGT $opts $dm_dev $mntpt"
+			RC=$?
+			# a closed MGS also refuses a target re-registering
+			# after a tunefs parameter change (-EACCES)
+			if (( RC == 13 )) && allow_register_mount \
+				"$devicelabel" "$opts" always; then
+				do_facet ${facet} \
+					"$MOUNT_TGT $opts $dm_dev $mntpt"
+				RC=$?
+			fi
 		esac
 
-		RC=${PIPESTATUS[0]}
 		if [[ ${facet} =~ ost ]] && [[ ! "$fstype" == "wbcfs" ]]; then
 			do_facet ${facet} "$LCTL set_param \
 				seq.cli-$(devicelabel $facet $dm_dev)-super.width=$seq_width"
@@ -2987,17 +2996,18 @@ allow_register_open() {
 # reload since add() or writeconf_all() opened a window closes it again, and
 # some tests run tunefs --writeconf directly.  Tests that check how the MGS
 # handles allow_register set ALLOW_REGISTER_AT_MOUNT=false.
+# Returns 0 if a window was opened.
 allow_register_mount() {
 	local label=$1
 	local opts=$2
 	local node
 
-	[[ "${ALLOW_REGISTER_AT_MOUNT:-true}" == true ]] || return 0
+	[[ "${ALLOW_REGISTER_AT_MOUNT:-true}" == true ]] || return 1
 	[[ -z "$MGS_VERSION" ]] ||
-		(( MGS_VERSION >= $(version_code 2.17.60) )) || return 0
-	[[ -n "$(facet_host mgs)" ]] || return 0
+		(( MGS_VERSION >= $(version_code 2.17.60) )) || return 1
+	[[ -n "$(facet_host mgs)" ]] || return 1
 	[[ "$3" == always || "$opts" =~ writeconf ||
-	   "$label" =~ [:=](MDT|OST)[0-9a-f]{4} ]] || return 0
+	   "$label" =~ [:=](MDT|OST)[0-9a-f]{4} ]] || return 1
 
 	# the window is kept by obdclass, which the MGS node may not have yet
 	node=$(facet_active_host mgs)

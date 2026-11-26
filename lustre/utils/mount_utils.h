@@ -87,6 +87,8 @@ struct mkfs_opts {
 struct mount_opts {
 #ifdef HAVE_SERVER_SUPPORT
 	struct lustre_disk_data	 mo_ldd;
+	struct lustre_disk_data	 mo_ldd_update;	/* ldd with LDD_F_UPDATE */
+	bool			 mo_update_cleared;
 #endif
 	char	*mo_orig_options;
 	char	*mo_usource;		/* user-specified mount device */

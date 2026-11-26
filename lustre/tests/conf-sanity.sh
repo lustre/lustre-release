@@ -1979,7 +1979,7 @@ test_37() {
 
 	load_modules
 	# mounted without mount_facet(), may still be marked for writeconf
-	allow_register_mount "$(devicelabel $SINGLEMDS $mdsdev)" "$opts"
+	allow_register_mount "$(devicelabel $SINGLEMDS $mdsdev)" "$opts" || true
 	mount_op=$(do_facet $SINGLEMDS $MOUNT_TGT -v $opts \
 		   $mdsdev_sym $mntpt 2>&1)
 	rc=${PIPESTATUS[0]}

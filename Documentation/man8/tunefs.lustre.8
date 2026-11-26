@@ -184,18 +184,30 @@ Correct order of operations is:
 * Mount clients
 .EE
 .PP
-If the MGS has new target registration disabled (see
+If the MGS has target registration disabled (see
 .BR allow_register (4),
-the default), the config logs erased by
-.B --writeconf
-cannot be regenerated until registration is allowed again: MDT0000 and
-any other target will fail to re-register, reporting a database
-access error. Before restarting the targets, open a registration
-window on the MGS with
+the default), a target that was changed with
+.BR --writeconf ,
+.BR --param ,
+.BR --erase-param ,
+.BR --erase-params ,
+.BR --failnode ,
+.B --servicenode
+or
+.B --network
+is refused when it mounts, before the MGS changes any config log.
+The change is kept and is applied by a later mount once registration
+is allowed.  A target on the MGS node, usually MDT0000, whose MGS
+connection is to that local MGS, opens a one-hour registration window
+on the MGS itself when it mounts after
+.BR --writeconf ,
+so the other targets can register again.
+Otherwise, open a window on the MGS with
 .EX
 .B # lctl set_param allow_register=1h
 .EE
-and close it again once all targets have successfully re-registered.
+before mounting the targets, and close it again once all targets have
+successfully registered.
 .TP
 .B --nolocallogs
 Use configuration logs from the MGS, not local ones.

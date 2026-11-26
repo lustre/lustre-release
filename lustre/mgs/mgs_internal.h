@@ -204,6 +204,7 @@ struct fs_db *mgs_find_fsdb(struct mgs_device *mgs, const char *fsname);
 void mgs_put_fsdb(struct mgs_device *mgs, struct fs_db *fsdb);
 int mgs_get_fsdb_srpc_from_llog(const struct lu_env *env,
 				struct mgs_device *mgs, struct fs_db *fsdb);
+bool mgs_fsname_is_reserved(const char *fsname);
 int mgs_check_index(const struct lu_env *env, struct mgs_device *mgs,
 		    struct mgs_target_info *mti);
 int mgs_write_log_target(const struct lu_env *env, struct mgs_device *mgs,

@@ -33,6 +33,50 @@
 
 /********************** Class functions ********************/
 /**
+ * mgs_log_is_target() - Is this CONFIGS entry the log of a registered target
+ * @logname: name of the CONFIGS entry
+ * @fsname: filesystem the target must belong to, or NULL for any
+ *
+ * Only target registration creates "<fsname>-MDTxxxx" and "<fsname>-OSTxxxx"
+ * logs.  A "<fsname>-client" log can also be created by a client mount of
+ * an unknown filesystem, and the reserved logs (params, nodemap, ...) are
+ * not filesystems at all, so neither shows that a filesystem exists.
+ *
+ * Return: true if @logname is a target log (of @fsname if given)
+ */
+static bool mgs_log_is_target(const char *logname, const char *fsname)
+{
+	const char *dash = strrchr(logname, '-');
+	__u32 idx;
+
+	if (!dash || dash == logname)
+		return false;
+	if (fsname && (dash - logname != strlen(fsname) ||
+		       strncmp(logname, fsname, dash - logname) != 0))
+		return false;
+
+	return server_name2index(logname, &idx, NULL) > 0;
+}
+
+/**
+ * mgs_fsname_is_reserved() - Check if a peer-supplied fsname is unusable
+ * @fsname: filesystem name from a target registration
+ *
+ * Names of the MGS internal logs and fsdbs must never be registered as a
+ * filesystem.
+ *
+ * Return: true if @fsname must be refused
+ */
+bool mgs_fsname_is_reserved(const char *fsname)
+{
+	return fsname[0] == '\0' || strcmp(fsname, MGSSELF_NAME) == 0 ||
+	       strcmp(fsname, PARAMS_FILENAME) == 0 ||
+	       strcmp(fsname, LUSTRE_NODEMAP_NAME) == 0 ||
+	       strcmp(fsname, "sptlrpc") == 0 ||
+	       strcmp(fsname, "mountdata") == 0;
+}
+
+/**
  * mgs_fsdb_exists_in_configs() - Check if a filesystem configuration exists
  *                               in the CONFIGS directory.
  * @env:    pointer to the thread context
@@ -51,7 +95,6 @@ static int mgs_fsdb_exists_in_configs(const struct lu_env *env,
 	struct list_head log_list;
 	struct mgs_direntry *dirent, *n;
 	int rc, found = 0;
-	int fsname_len = strlen(fsname);
 
 	ENTRY;
 
@@ -67,11 +110,7 @@ static int mgs_fsdb_exists_in_configs(const struct lu_env *env,
 		CDEBUG(D_MGS, "Checking CONFIGS entry: '%s' against fsname: '%s'\n",
 		       dirent->mde_name, fsname);
 
-		/* Check for exact match (params file) or fsname- prefix */
-		if ((strcmp(fsname, dirent->mde_name) == 0) ||
-		    (strlen(dirent->mde_name) > fsname_len &&
-		     strncmp(fsname, dirent->mde_name, fsname_len) == 0 &&
-		     dirent->mde_name[fsname_len] == '-')) {
+		if (mgs_log_is_target(dirent->mde_name, fsname)) {
 			CDEBUG(D_MGS, "Found matching CONFIGS entry: '%s' for fsname: '%s'\n",
 			       dirent->mde_name, fsname);
 			found = 1;
@@ -116,7 +155,7 @@ static int mgs_configs_dir_has_any_fs(const struct lu_env *env,
 		RETURN(rc);
 
 	list_for_each_entry_safe(dirent, n, &log_list, mde_list) {
-		if (!found && strchr(dirent->mde_name, '-') != NULL)
+		if (!found && mgs_log_is_target(dirent->mde_name, NULL))
 			found = 1;
 		list_del_init(&dirent->mde_list);
 		mgs_direntry_free(dirent);
@@ -693,7 +732,9 @@ int mgs_find_or_make_fsdb_nolock(const struct lu_env *env,
 	fsdb = mgs_find_fsdb(mgs, name);
 
 	if (!fsdb && !allow_register && strcmp(name, PARAMS_FILENAME) != 0 &&
-	    strcmp(name, MGSSELF_NAME) != 0 && !logname_is_barrier(name)) {
+	    strcmp(name, MGSSELF_NAME) != 0 &&
+	    strcmp(name, LUSTRE_NODEMAP_NAME) != 0 &&
+	    !logname_is_barrier(name)) {
 		/* Check if this filesystem was previously registered by looking
 		 * in the CONFIGS directory. If it exists there, allow it to
 		 * register again even with allow_register=0
@@ -775,7 +816,8 @@ int mgs_check_index(const struct lu_env *env,
 		 * established MGS must not reopen it for an unknown fsname
 		 * after a reboot or module reload.
 		 */
-		if (mti->mti_flags & (LDD_F_WRITECONF | LDD_F_UPDATE)) {
+		if (mti->mti_flags & (LDD_F_WRITECONF | LDD_F_UPDATE) &&
+		    class_allow_register_arm_pending()) {
 			int has_fs = mgs_configs_dir_has_any_fs(env, mgs);
 
 			if (has_fs < 0)
@@ -805,6 +847,10 @@ int mgs_check_index(const struct lu_env *env,
 	 */
 	if (mti->mti_flags & LDD_F_NEED_INDEX)
 		GOTO(out, rc = 0);
+
+	/* the MGS's own fsdb has no index maps */
+	if (test_bit(FSDB_MGS_SELF, &fsdb->fsdb_flags))
+		GOTO(out, rc = -EINVAL);
 
 	if (mti->mti_flags & LDD_F_SV_TYPE_OST)
 		imap = fsdb->fsdb_ost_index_map;
@@ -891,6 +937,9 @@ static int mgs_set_index(const struct lu_env *env,
 	}
 
 	mutex_lock(&fsdb->fsdb_mutex);
+	if (test_bit(FSDB_MGS_SELF, &fsdb->fsdb_flags))
+		GOTO(out_up, rc = -EINVAL);
+
 	if (mti->mti_flags & LDD_F_SV_TYPE_OST)
 		imap = fsdb->fsdb_ost_index_map;
 	else if (mti->mti_flags & LDD_F_SV_TYPE_MDT)
@@ -5888,6 +5937,10 @@ int mgs_lcfg_erase(const struct lu_env *env, struct mgs_device *mgs,
 		RETURN(-EINVAL);
 
 	rc = mgs_erase_logs(env, mgs, fsname);
+	/* the filesystem's targets must be able to register again */
+	if (!rc)
+		class_allow_register_open(fsname, "config logs erased",
+					  ALLOW_REGISTER_LOCAL_SECONDS);
 
 	RETURN(rc);
 }

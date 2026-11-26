@@ -448,12 +448,24 @@ process:
 	else
 		opc = LDD_F_OPC_REG;
 
+	/* the names are peer-supplied, and are used as strings below */
+	if (strnlen(mti->mti_fsname, sizeof(mti->mti_fsname)) >=
+	    sizeof(mti->mti_fsname) ||
+	    strnlen(mti->mti_svname, sizeof(mti->mti_svname)) >=
+	    sizeof(mti->mti_svname) ||
+	    mgs_fsname_is_reserved(mti->mti_fsname)) {
+		rc = -EINVAL;
+		CERROR("%s: invalid filesystem name from %s: rc = %d\n",
+		       obd->obd_name, obd_export_nid2str(tsi->tsi_exp), rc);
+		GOTO(out_norevoke, rc);
+	}
+
 	if (opc == LDD_F_OPC_READY) {
 		CDEBUG(D_MGS, "fs: %s index: %d is ready to reconnect.\n",
 			mti->mti_fsname, mti->mti_stripe_index);
 		rc = mgs_ir_update(tsi->tsi_env, mgs, mti);
 		if (rc) {
-			LASSERT(!(mti->mti_flags & LDD_F_IR_CAPABLE));
+			mti->mti_flags &= ~LDD_F_IR_CAPABLE;
 			CERROR("%s: Update IR return failure: rc = %d\n",
 			       mti->mti_fsname, rc);
 		}
@@ -464,6 +476,37 @@ process:
 	/* Do not support unregistering right now. */
 	if (opc != LDD_F_OPC_REG)
 		GOTO(out_norevoke, rc = -EINVAL);
+
+	/*
+	 * With registration closed, refuse every registration, not only of
+	 * a new index: a writeconf, new device or parameter change for a
+	 * known index rewrites its logs too, and so does a restart that
+	 * finds the client log empty.  Only a plain restart of a known
+	 * target (rc == 1, none of these flags) is allowed.  Check this
+	 * before any fsdb is made for a peer-supplied fsname.
+	 * mgs_check_index() may have just armed the one-time window for a
+	 * fresh MGS, so check the live value again before refusing.
+	 */
+	if (!allow_register) {
+		rc = mgs_check_index(tsi->tsi_env, mgs, mti);
+		if (rc < 0 && rc != MGS_ERR_EMPTY_CLIENT_LOG) {
+			CERROR("%s: Error checking target index: rc = %d\n",
+			       mti->mti_svname, rc);
+			GOTO(out_norevoke, rc);
+		}
+
+		if ((rc != 1 ||
+		     mti->mti_flags & (LDD_F_WRITECONF | LDD_F_UPDATE |
+				       LDD_F_VIRGIN | LDD_F_NEED_INDEX)) &&
+		    !allow_register) {
+			/* message checked by conf-sanity test_157 */
+			LCONSOLE_ERROR("%s: %s target registration disabled, from %s. Use 'lctl set_param allow_register=1h' on the MGS to allow target registrations.\n",
+				       mti->mti_svname,
+				       rc == 1 ? "Existing" : "New",
+				       obd_export_nid2str(tsi->tsi_exp));
+			GOTO(out_norevoke, rc = -EACCES);
+		}
+	}
 
 	snprintf(barrier_name, sizeof(barrier_name) - 1, "%s-%s",
 		 mti->mti_fsname, BARRIER_FILENAME);
@@ -500,35 +543,6 @@ process:
 	if (mti->mti_flags & LDD_F_NEED_INDEX)
 		mti->mti_flags |= LDD_F_WRITECONF;
 
-	/* Check if new target registration is allowed */
-	if (!allow_register) {
-		rc = mgs_check_index(tsi->tsi_env, mgs, mti);
-		/*
-		 * A brand-new filesystem returns MGS_ERR_EMPTY_CLIENT_LOG.
-		 * So rc == 0 here means allow_register was armed/opened
-		 * concurrently elsewhere. Re-check the live value before
-		 * rejecting, so we don't undo that window.
-		 */
-		if (rc == 0 && !allow_register) {
-			/* Target index not found - this is a new target */
-			rc = -EACCES;
-			LCONSOLE_ERROR("%s: New target registration disabled. Use 'lctl set_param allow_register=1h' to allow new target registrations.\n",
-				       mti->mti_svname);
-			GOTO(out_norevoke, rc);
-		}
-
-		if (rc < 0 && rc != MGS_ERR_EMPTY_CLIENT_LOG) {
-			/* Error checking index */
-			CERROR("%s: Error checking target index: rc = %d\n",
-			       mti->mti_svname, rc);
-			GOTO(out_norevoke, rc);
-		}
-		/* rc == 1 means target was previously registered, allow it */
-		/* rc == MGS_ERR_EMPTY_CLIENT_LOG:
-		 * empty client log, will be handled below
-		 */
-	}
-
 	if (!(mti->mti_flags & (LDD_F_WRITECONF | LDD_F_UPDATE))) {
 		/* We're just here as a startup ping. */
 		CDEBUG(D_MGS, "Server %s is running on %s\n",
@@ -549,10 +563,6 @@ process:
 	if (mti->mti_flags & LDD_F_WRITECONF) {
 		if (mti->mti_flags & LDD_F_SV_TYPE_MDT &&
 		    mti->mti_stripe_index == 0) {
-			if (!allow_register)
-				LCONSOLE_WARN("%s: writeconf is about to erase the config logs for %s while new target registration is disabled. If MDT0000 or any other target fails to re-register afterwards with 'Can't get db for %s: rc = -13', open a registration window first with 'lctl set_param allow_register=1h' on the MGS, then retry.\n",
-					      obd->obd_name, mti->mti_fsname,
-					      mti->mti_fsname);
 			mgs_put_fsdb(mgs, b_fsdb);
 			b_fsdb = NULL;
 			rc = mgs_erase_logs(tsi->tsi_env, mgs,

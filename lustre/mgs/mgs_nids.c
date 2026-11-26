@@ -571,7 +571,8 @@ static int mgs_nidtbl_write(const struct lu_env *env, struct fs_db *fsdb,
 
 	ENTRY;
 	type &= ~LDD_F_SV_TYPE_MGS;
-	LASSERT(type != 0);
+	if (type != LDD_F_SV_TYPE_MDT && type != LDD_F_SV_TYPE_OST)
+		RETURN(-EINVAL);
 
 	tbl = &fsdb->fsdb_nidtbl;
 	down_write(&tbl->mn_lock);
@@ -787,6 +788,13 @@ int mgs_ir_update(const struct lu_env *env, struct mgs_device *mgs,
 	rc = mgs_find_or_make_fsdb(env, mgs, mti->mti_fsname, &fsdb);
 	if (rc)
 		return rc;
+
+	/*
+	 * Only a registered target may publish its NIDs.  This message is
+	 * not a registration, so it must not add a target to the NID table.
+	 */
+	if (mgs_check_index(env, mgs, mti) != 1)
+		GOTO(out, rc = -ENOENT);
 
 	rc = mgs_nidtbl_write(env, fsdb, mti);
 	if (rc)

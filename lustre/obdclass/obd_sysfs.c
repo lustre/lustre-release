@@ -246,12 +246,67 @@ void class_allow_register_arm_default(const char *fsname)
 		allow_register = ALLOW_REGISTER_DEFAULT_SECONDS;
 		mod_timer(&allow_register_timer,
 			  jiffies + cfs_time_seconds(ALLOW_REGISTER_DEFAULT_SECONDS));
-		LCONSOLE_WARN("%s: first target registration detected: opening a one-time 24-hour registration window. Use 'lctl set_param allow_register=0' to close it early, or 'lctl set_param -P allow_register=0' to lock down permanently.\n",
+		LCONSOLE_WARN("%s: first target registration detected: opening a one-time 24-hour registration window. Use 'lctl set_param allow_register=0' to close it early, or 'options mgs allow_register=0' to lock down permanently.\n",
 			      fsname);
 	}
 	mutex_unlock(&allow_register_mutex);
 }
 EXPORT_SYMBOL(class_allow_register_arm_default);
+
+/**
+ * class_allow_register_arm_pending() - can the default window still open
+ *
+ * Lets the MGS skip scanning CONFIGS for an unknown filesystem when
+ * class_allow_register_arm_default() would do nothing anyway.
+ *
+ * Return: true if the one-time default window may still be armed.
+ */
+bool class_allow_register_arm_pending(void)
+{
+	bool pending;
+
+	mutex_lock(&allow_register_mutex);
+	pending = allow_register_arm_pending && !allow_register_user_set;
+	mutex_unlock(&allow_register_mutex);
+
+	return pending;
+}
+EXPORT_SYMBOL(class_allow_register_arm_pending);
+
+/**
+ * class_allow_register_open() - open a registration window for an admin
+ * action on the MGS node
+ * @name: target or filesystem name, for the console message
+ * @reason: what opened the window, for the console message
+ * @seconds: length of the window
+ *
+ * A writeconf of a target on the MGS node, or 'lctl lcfg_erase' on the
+ * MGS, must let the other targets of the filesystem register again.
+ * Open a timed window as 'lctl set_param allow_register=<seconds>s'
+ * would.  An unlimited window or a longer running one is left alone.
+ */
+void class_allow_register_open(const char *name, const char *reason,
+			       unsigned long seconds)
+{
+	unsigned long expires = jiffies + cfs_time_seconds(seconds);
+
+	mutex_lock(&allow_register_mutex);
+	allow_register_user_set = true;
+	if (allow_register == ALLOW_REGISTER_UNLIMITED ||
+	    (allow_register && timer_pending(&allow_register_timer) &&
+	     time_after_eq(allow_register_timer.expires, expires))) {
+		mutex_unlock(&allow_register_mutex);
+		return;
+	}
+	timer_delete_sync(&allow_register_timer);
+	allow_register = seconds;
+	mod_timer(&allow_register_timer, expires);
+	mutex_unlock(&allow_register_mutex);
+
+	LCONSOLE_WARN("%s: %s: opening a %lu second target registration window. Use 'lctl set_param allow_register=0' on the MGS to close it early.\n",
+		      name, reason, seconds);
+}
+EXPORT_SYMBOL(class_allow_register_open);
 
 static ssize_t allow_register_show(struct kobject *kobj, struct attribute *attr,
 				   char *buf)
@@ -1123,7 +1178,7 @@ static int allow_register_param_value(const char *param, char *val, size_t vsz)
 	return 1;
 }
 
-#ifdef CONFIG_LUSTRE_FS_SERVER
+#if IS_ENABLED(CONFIG_LUSTRE_FS_SERVER)
 int class_allow_register_check_persist(const char *param, bool del)
 {
 	char val[16];
@@ -1195,7 +1250,7 @@ int __init class_procfs_init(void)
 
 	ENTRY;
 
-#ifdef CONFIG_LUSTRE_FS_SERVER
+#if IS_ENABLED(CONFIG_LUSTRE_FS_SERVER)
 	timer_setup(&allow_register_timer, allow_register_timeout_handler, 0);
 #endif
 
@@ -1235,7 +1290,7 @@ int __init class_procfs_init(void)
 
 	proc_lustre_root = entry;
 out:
-#ifdef CONFIG_LUSTRE_FS_SERVER
+#if IS_ENABLED(CONFIG_LUSTRE_FS_SERVER)
 	if (rc)
 		timer_delete_sync(&allow_register_timer);
 #endif
@@ -1258,7 +1313,7 @@ int class_procfs_clean(void)
 
 	kset_unregister(lustre_kset);
 
-#ifdef CONFIG_LUSTRE_FS_SERVER
+#if IS_ENABLED(CONFIG_LUSTRE_FS_SERVER)
 	timer_delete_sync(&allow_register_timer);
 #endif
 

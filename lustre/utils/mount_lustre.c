@@ -426,7 +426,9 @@ out:
 	return rc;
 }
 
-static int clear_update_ondisk(char *source, struct lustre_disk_data *ldd)
+/* write @ldd to @source, with LDD_F_UPDATE set only if @update */
+static int write_update_ondisk(char *source, struct lustre_disk_data *ldd,
+			       bool update)
 {
 	char wanted_mountopts[512] = "";
 	struct mkfs_opts mkop;
@@ -435,7 +437,10 @@ static int clear_update_ondisk(char *source, struct lustre_disk_data *ldd)
 
 	memset(&mkop, 0, sizeof(mkop));
 	mkop.mo_ldd = *ldd;
-	mkop.mo_ldd.ldd_flags &= ~LDD_F_UPDATE;
+	if (update)
+		mkop.mo_ldd.ldd_flags |= LDD_F_UPDATE;
+	else
+		mkop.mo_ldd.ldd_flags &= ~LDD_F_UPDATE;
 	mkop.mo_flags = MO_NOHOSTID_CHECK; /* Ignore missing hostid */
 	if (strlen(source) > sizeof(mkop.mo_device) - 1) {
 		fatal();
@@ -525,8 +530,16 @@ static int parse_ldd(char *source, struct mount_opts *mop,
 		return EINVAL;
 	}
 
-	if (ldd->ldd_flags & LDD_F_UPDATE)
-		clear_update_ondisk(source, ldd);
+	/*
+	 * The update is passed to the kernel as a mount option.  Keep the
+	 * ldd as it was, to set LDD_F_UPDATE again if the mount fails,
+	 * e.g. if the MGS refuses the registration with allow_register=0.
+	 */
+	if (ldd->ldd_flags & LDD_F_UPDATE) {
+		mop->mo_ldd_update = *ldd;
+		mop->mo_update_cleared =
+			write_update_ondisk(source, ldd, false) == 0;
+	}
 
 	/* Since we never rewrite ldd, ignore temp flags */
 	ldd->ldd_flags &= ~(LDD_F_VIRGIN | LDD_F_WRITECONF |
@@ -1206,6 +1219,13 @@ int main(int argc, char *const argv[])
 		char *cli;
 
 		rc = errno;
+#ifdef HAVE_SERVER_SUPPORT
+		/* keep the update for the next mount */
+		if (!client && mop.mo_update_cleared)
+			write_update_ondisk(mop.mo_source, &mop.mo_ldd_update,
+					    true);
+		errno = rc;
+#endif
 
 		cli = strrchr(mop.mo_usource, ':');
 		if (cli && (strlen(cli) > 2))

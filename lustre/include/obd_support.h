@@ -68,6 +68,9 @@ extern bool obd_enable_fname_encoding;
  */
 #define ALLOW_REGISTER_UNLIMITED	((7UL * 24 * 3600) + 1)
 
+/* Window opened by a writeconf or config erase on the MGS node */
+#define ALLOW_REGISTER_LOCAL_SECONDS	3600UL
+
 /* Some hash init argument constants */
 #define HASH_GEN_BKT_BITS 5
 #define HASH_GEN_CUR_BITS 7

@@ -1,0 +1,166 @@
+# ---
+# keywords: [mgs, allow_register]
+# requires:
+#   mgs_version: 2.17.62
+#   reason: allow_register refuses re-registration
+#   fstype: [ldiskfs, zfs]
+# subtests:
+#   157h:
+#     summary: closed allow_register refuses re-registering a known target
+#     jira: LU-18857
+#     description: >
+#       With allow_register=0, a registered OST may still restart, but a
+#       failnode change must be refused without changing the MGS logs, and
+#       be applied by the next mount once a window is open.  A writeconf
+#       of the OST is refused too, unless the OST is on the MGS node,
+#       where it opens a window itself.
+#     start: mounted
+#     end: formatted
+#     modifies: [config, mount, tunables]
+#   157i:
+#     summary: writeconf of a target on the MGS node opens allow_register
+#     jira: LU-18857
+#     description: >
+#       A writeconf of MDT0000 on the MGS node must open a registration
+#       window itself, so the writeconf'd OSTs can register again.  It
+#       used to erase the logs and then fail with -EACCES.
+#     requires:
+#       mgs_version: 2.17.62
+#       reason: writeconf on the MGS node opens allow_register
+#       fstype: [ldiskfs, zfs]
+#       mgs: combined
+#     start: stopped
+#     end: mounted
+#     modifies: [config, mount, tunables]
+#   157j:
+#     summary: reserved names cannot be registered as a filesystem
+#     jira: LU-18857
+#     description: >
+#       A target of a filesystem named "nodemap" must be refused, with
+#       allow_register closed or open.  It used to register even while
+#       registration was closed.
+#     modifies: [config, mount, tunables]
+#   157k:
+#     summary: lcfg_erase on the MGS opens allow_register
+#     jira: LU-18857
+#     description: >
+#       Erasing a filesystem's config logs on the MGS is an admin action,
+#       so it opens a registration window for the targets to come back.
+#     end: formatted
+#     modifies: [config, mount, tunables]
+# ...
+
+# print the allow_register window left on the MGS, in seconds
+allow_register_seconds_157() {
+	local val=$(do_facet mgs "$LCTL get_param -n allow_register")
+
+	case $val in
+	unlimited) echo 999999;;
+	*s) echo ${val%s};;
+	*) echo 0;;
+	esac
+}
+
+test_157h() {
+	local ALLOW_REGISTER_AT_MOUNT=false # sets allow_register itself
+	local nid=192.0.2.157@$NETTYPE
+	local ostdev=$(ostdevname 1)
+	local secs
+
+	stack_trap "do_facet mgs $LCTL set_param allow_register=5m"
+	do_facet mgs "$LCTL set_param allow_register=0" ||
+		error "failed to set allow_register=0"
+
+	stop ost1 || error "failed to stop ost1"
+	start_ost || error "a plain restart of ost1 must be allowed"
+	stop ost1 || error "failed to stop ost1"
+
+	[[ "$ost1_FSTYPE" != zfs ]] || import_zpool ost1
+	do_facet ost1 "$TUNEFS --failnode=$nid $ostdev" ||
+		error "tunefs --failnode failed"
+	start_ost && error "ost1 failnode change registered while closed"
+	do_facet mgs "$LCTL --device MGS llog_print $FSNAME-client" |
+		grep $nid && error "$nid added to $FSNAME-client while closed"
+
+	# the refused update must be kept for the next mount
+	do_facet mgs "$LCTL set_param allow_register=5m" ||
+		error "failed to set allow_register=5m"
+	start_ost || error "ost1 must register with the window open"
+	do_facet mgs "$LCTL --device MGS llog_print $FSNAME-client" |
+		grep $nid || error "$nid not in $FSNAME-client after register"
+	stop ost1 || error "failed to stop ost1"
+
+	do_facet mgs "$LCTL set_param allow_register=0" ||
+		error "failed to set allow_register=0"
+	writeconf_facet ost1 $ostdev || error "writeconf of ost1 failed"
+	if [[ $(facet_active_host ost1) == $(facet_active_host mgs) ]]; then
+		start_ost || error "ost1 writeconf on the MGS node refused"
+		secs=$(allow_register_seconds_157)
+		(( secs > 3000 )) ||
+			error "ost1 writeconf opened no window: $secs s"
+	else
+		start_ost && error "ost1 writeconf registered while closed"
+		do_facet mgs "$LCTL set_param allow_register=5m" ||
+			error "failed to set allow_register=5m"
+		start_ost || error "ost1 writeconf must register when open"
+	fi
+}
+
+test_157i() {
+	local ALLOW_REGISTER_AT_MOUNT=false # sets allow_register itself
+	local secs
+
+	stack_trap "do_facet mgs $LCTL set_param allow_register=5m"
+	writeconf_all || error "writeconf_all failed"
+	do_facet mgs "$LCTL set_param allow_register=0" ||
+		error "failed to set allow_register=0"
+
+	start_mgsmds || error "MDT0000 writeconf on the MGS node refused"
+	secs=$(allow_register_seconds_157)
+	(( secs > 3000 )) ||
+		error "MDT0000 writeconf did not open a window: $secs s left"
+
+	for num in $(seq $OSTCOUNT); do
+		start ost$num $(ostdevname $num) $OST_MOUNT_OPTS ||
+			error "writeconf'd ost$num did not register"
+	done
+	mount_client $MOUNT || error "client mount failed"
+}
+
+test_157j() {
+	local ALLOW_REGISTER_AT_MOUNT=false # sets allow_register itself
+	local dev=$(ostdevname 1_2)
+	local vdev=$(ostvdevname 1_2)
+
+	stack_trap "do_facet mgs $LCTL set_param allow_register=5m"
+	stack_trap "stop fs2ost -f &>/dev/null"
+	add fs2ost $(mkfs_opts ost1 $dev) --fsname=nodemap --index=3 \
+		--reformat $dev $vdev || error "mkfs of fs2ost failed"
+
+	do_facet mgs "$LCTL set_param allow_register=0" ||
+		error "failed to set allow_register=0"
+	start fs2ost $dev $OST_MOUNT_OPTS &&
+		error "filesystem 'nodemap' registered while closed"
+
+	do_facet mgs "$LCTL set_param allow_register=5m" ||
+		error "failed to set allow_register=5m"
+	start fs2ost $dev $OST_MOUNT_OPTS &&
+		error "filesystem 'nodemap' registered with the window open"
+	return 0
+}
+
+test_157k() {
+	local secs
+
+	stack_trap "do_facet mgs $LCTL set_param allow_register=5m"
+	do_facet mgs "$LCTL set_param allow_register=0" ||
+		error "failed to set allow_register=0"
+	# lcfg_erase fails without a params log
+	do_facet mgs $LCTL set_param -P osc.$FSNAME-*.max_rpcs_in_flight=16 ||
+		error "set_param -P failed"
+	do_facet mgs "$LCTL lcfg_erase $FSNAME" || error "lcfg_erase failed"
+
+	secs=$(allow_register_seconds_157)
+	(( secs > 3000 )) ||
+		error "lcfg_erase did not open a window: $secs s left"
+}

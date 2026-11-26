@@ -1,4 +1,4 @@
-.TH ALLOW_REGISTER 4 2026-10-06 Lustre "Lustre Kernel Interfaces"
+.TH ALLOW_REGISTER 4 2026-11-26 Lustre "Lustre Kernel Interfaces"
 .SH NAME
 allow_register \- control registration of new Lustre targets (MDTs/OSTs)
 .SH SYNOPSIS
@@ -53,8 +53,20 @@ new filesystems or targets can be added to the cluster.
 The parameter supports three types of values:
 .TP
 .B 0
-Registration is disabled. No new targets can register with the MGS.
-Existing targets can continue to operate normally.
+Registration is disabled. No target can register with the MGS: neither a
+new target, nor an already registered target that asks the MGS to rewrite
+its configuration, such as after
+.BR "tunefs.lustre \-\-writeconf" ,
+.BR "tunefs.lustre \-\-param" ,
+.BR \-\-erase\-params ,
+.BR \-\-failnode ,
+.BR \-\-servicenode ,
+.BR \-\-network ,
+or a new device formatted with the index of an existing target.
+Targets that register at every mount, such as
+.B wbcfs
+targets, are refused too.
+Registered targets can still restart and continue to operate normally.
 .TP
 .B unlimited
 Registration is enabled indefinitely.
@@ -373,19 +385,30 @@ Use
 .B unlimited
 only in development or test environments
 .IP \(bu 2
-Before running
+A
 .B "tunefs.lustre \-\-writeconf"
-on any target while
+of a target on the MGS node, usually MDT0000, opens a one-hour
+registration window when that target mounts and its MGS connection is to
+the local MGS, so that the other targets
+of the filesystem can register again.  So does
+.B "lctl lcfg_erase"
+on the MGS.  A window that is already longer, or
+.BR unlimited ,
+is kept.  A writeconf of a target on another node opens no window: with
 .B allow_register
-is
+at
 .BR 0 ,
-open a registration window first. A
-.B \-\-writeconf
-erases that filesystem's config logs on the MGS. If registration is
-still disabled when the targets restart and try to re-register, they
-fail with a database access error and the erased logs are not
-regenerated. See
+that target is refused before any config log is erased.  Open a window
+on the MGS first.  See
 .BR tunefs.lustre (8)
+.IP \(bu 2
+The names of the MGS internal logs
+.RB ( params ,
+.BR nodemap ,
+.BR sptlrpc ,
+.BR mountdata ,
+.BR _mgs )
+cannot be used as a filesystem name, even while registration is allowed.
 .SH MODULES
 This parameter is available on the MGS in the following modules:
 .EX
