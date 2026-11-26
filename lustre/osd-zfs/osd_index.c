@@ -169,7 +169,7 @@ static void osd_index_it_fini(const struct lu_env *env, struct dt_it *di)
 
 static void osd_index_it_put(const struct lu_env *env, struct dt_it *di)
 {
-	/* PBS: do nothing : ref are incremented at retrive and decreamented
+	/* PBS: do nothing : ref are incremented at retrieve and decremented
 	 *      next/finish.
 	 */
 }
@@ -421,7 +421,7 @@ out:
  * MDT-object before locating item under the striped directory, then when
  * osd_fid_lookup(), it will find that the OI mapping for the slave MDT-object
  * is invalid and does not know what the right OI mapping is, then the MDT has
- * to return -EINPROGRESS to the client to notify that the OI scrub is rebuiding
+ * to return -EINPROGRESS to the client to notify that the OI scrub is rebuilding
  * the OI file, related OI mapping is unknown yet, please try again later. And
  * then client will re-try the RPC again and again until related OI mapping has
  * been updated. That is quite inefficient.
@@ -1278,7 +1278,7 @@ out:
 
 static void osd_dir_it_put(const struct lu_env *env, struct dt_it *di)
 {
-	/* PBS: do nothing : ref are incremented at retrive and decreamented
+	/* PBS: do nothing : ref are incremented at retrieve and decremented
 	 *      next/finish.
 	 */
 }
@@ -1900,7 +1900,7 @@ static int osd_index_it_get(const struct lu_env *env, struct dt_it *di,
 	 *	to implement this API
 	 */
 	if (*((const __u64 *)key) != 0)
-		CERROR("NOT IMPLEMETED YET (move to %#llx)\n", *((__u64 *)key));
+		CERROR("NOT IMPLEMENTED YET (move to %#llx)\n", *((__u64 *)key));
 
 	zap_cursor_fini(it->ozi_zc);
 	zap_cursor_init(it->ozi_zc, osd->od_os, obj->oo_dn->dn_object);

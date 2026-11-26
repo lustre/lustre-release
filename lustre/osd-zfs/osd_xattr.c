@@ -832,7 +832,7 @@ static int osd_xattr_split_pfid(const struct lu_env *env,
  * as 'tar' can handle the object properly.
  *
  * We handle the agent entry during set linkEA that is the common interface
- * for both regular file and directroy, can handle kinds of cases, such as
+ * for both regular file and directory, can handle kinds of cases, such as
  * create/link/unlink/rename, and so on.
  *
  * NOTE: we need to do that for both directory and regular file, so we can NOT

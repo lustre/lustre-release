@@ -281,7 +281,7 @@ struct inode *memfs_create_inode(struct super_block *sb, struct inode *dir,
 	case S_IFLNK:
 		break;
 	default:
-		CERROR("Unsupport file mode %#o\n", mode);
+		CERROR("Unsupported file mode %#o\n", mode);
 		iput(inode);
 		/*
 		 * TODO: Add support for other file types.
@@ -909,7 +909,7 @@ static void memfs_destroy_callback(struct rcu_head *head)
 	struct inode *inode = container_of(head, struct inode, i_rcu);
 
 	ENTRY;
-	/* TOOD: free symlink name. */
+	/* TODO: free symlink name. */
 	kmem_cache_free(memfs_inode_cachep, MEMFS_I(inode));
 	EXIT;
 }
@@ -1042,7 +1042,7 @@ static const struct address_space_operations memfs_aops = {
 	 *   once the file data was modified.
 	 * - Here it can be optimized to use light weight function:
 	 *   __set_page_dirty_no_writeback(); The writeback related data
-	 *   structure can be delayed to initilize during data assimliation.
+	 *   structure can be delayed to initialize during data assimilation.
 	 */
 	.set_page_dirty	= __set_page_dirty_nobuffers,
 #endif

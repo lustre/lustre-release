@@ -1665,7 +1665,7 @@ static int osd_read_prep(const struct lu_env *env, struct dt_object *dt,
 			 */
 			break;
 
-		/* instead of looking if we go beyong isize, send complete
+		/* instead of looking if we go beyond isize, send complete
 		 * pages all the time
 		 */
 		lnb[i].lnb_rc = lnb[i].lnb_len;

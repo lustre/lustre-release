@@ -35,7 +35,7 @@ static struct lu_kmem_descr wbcfs_caches[] = {
 	}
 };
 
-/* Copied form osd-ldiskfs to open/put file handle in kenrel. */
+/* Copied from osd-ldiskfs to open/put file handle in kernel. */
 struct work_struct flush_fput;
 atomic_t descriptors_cnt;
 unsigned int wbcfs_flush_descriptors_cnt = 5000;

@@ -51,7 +51,7 @@ static uint64_t osd_objset_user_iused(struct osd_device *osd, uint64_t uidbytes)
  *         disk usage.
  *
  * Return space usage consumed by a given uid or gid or projid.
- * Block usage is accurrate since it is maintained by DMU itself.
+ * Block usage is accurate since it is maintained by DMU itself.
  * However, DMU does not provide inode accounting, so the #inodes in use
  * is estimated from the block usage and statfs information.
  *
@@ -232,7 +232,7 @@ static int osd_zap_locate(struct osd_it_quota *it, zap_attribute_t *za)
  * Return:
  * * %positive iterator reached the end
  * * %0 iterator has not reached the end yet
- * * %negitive unexpected failure
+ * * %negative unexpected failure
  */
 static int osd_it_acct_next(const struct lu_env *env, struct dt_it *di)
 {

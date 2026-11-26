@@ -294,14 +294,14 @@ static int osd_inode_setattr(const struct lu_env *env,
 #if defined(S_ENCRYPTED)
 		/* Always remove S_ENCRYPTED, because ldiskfs must not be
 		 * aware of encryption status. It is just stored into LMA
-		 * so that it can be forwared to client side.
+		 * so that it can be forwarded to client side.
 		 */
 		inode->i_flags &= ~S_ENCRYPTED;
 #endif
 		/*
 		 * MemFS did not transfer inherit flags from
 		 * @inode->i_flags to raw inode i_flags when writing
-		 * flags, we do it explictly here.
+		 * flags, we do it explicitly here.
 		 */
 		if (attr->la_flags & LUSTRE_PROJINHERIT_FL)
 			MEMFS_I(inode)->mei_flags |= LUSTRE_PROJINHERIT_FL;
@@ -618,7 +618,7 @@ static void osd_ah_init(const struct lu_env *env, struct dt_allocation_hint *ah,
 	ah->dah_parent = parent;
 }
 
-/* OSD layer object creation funcation for OST objects. */
+/* OSD layer object creation function for OST objects. */
 static int osd_create(const struct lu_env *env, struct dt_object *dt,
 		      struct lu_attr *attr, struct dt_allocation_hint *hint,
 		      struct dt_object_format *dof, struct thandle *th)
@@ -706,8 +706,8 @@ static int osd_ref_add(const struct lu_env *env, struct dt_object *dt,
 	/*
 	 * The DIR_NLINK feature allows directories to exceed LDISKFS_LINK_MAX
 	 * (65000) subdirectories by storing "1" in i_nlink if the link count
-	 * would otherwise overflow. Directory tranversal tools understand
-	 * that (st_nlink == 1) indicates that the filesystem dose not track
+	 * would otherwise overflow. Directory traversal tools understand
+	 * that (st_nlink == 1) indicates that the filesystem does not track
 	 * hard links count on the directory, and will not abort subdirectory
 	 * scanning early once (st_nlink - 2) subdirs have been found.
 	 *

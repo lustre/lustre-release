@@ -184,7 +184,7 @@ out_iput:
 }
 
 /*
- * Index delete funtion.
+ * Index delete function.
  * It will remove the directory entry added by index insert.
  * This entry is needed to maintain name->fid mapping.
  */

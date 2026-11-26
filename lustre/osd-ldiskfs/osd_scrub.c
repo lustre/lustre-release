@@ -2363,7 +2363,7 @@ osd_ios_ROOT_scan(struct osd_thread_info *info, struct osd_device *dev,
 	/* It is existing MDT0 device. We only allow the case of object without
 	 * LMA to happen on the MDT0, which is usually for old 1.8 MDT. Then we
 	 * can generate IGIF mode FID for the object and related OI mapping. If
-	 * it is on other MDTs, then becuase file-level backup/restore, related
+	 * it is on other MDTs, then because file-level backup/restore, related
 	 * OI mapping may be invalid already, we do not know which is the right
 	 * FID for the object. We only allow IGIF objects to reside on the MDT0.
 	 *
@@ -2569,7 +2569,7 @@ static void osd_initial_OI_scrub(struct osd_thread_info *info,
 
 	while (1) {
 		/* Don't take inode_lock here since scandir() callbacks
-		 * can call VFS functions which may manully take the
+		 * can call VFS functions which may manually take the
 		 * inode lock itself like iterate_dir(). Since this
 		 * is the case it is best to leave the scandir()
 		 * callbacks to managing the inode lock.
@@ -2984,7 +2984,7 @@ static struct dt_it *osd_otable_it_init(const struct lu_env *env,
 		OBD_FREE_PTR(it);
 		it = ERR_PTR(rc);
 	} else {
-		/* We have to start from the begining. */
+		/* We have to start from the beginning. */
 		it->ooi_cache.ooc_pos_preload =
 			LDISKFS_FIRST_INO(osd_sb(dev)) + 1;
 	}
@@ -3103,7 +3103,7 @@ static int osd_otable_it_rec(const struct lu_env *env, const struct dt_it *di,
 
 	*(struct lu_fid *)rec = ooc->ooc_cache[ooc->ooc_consumer_idx].oic_fid;
 
-	/* Filter out Invald FID already. */
+	/* Filter out Invalid FID already. */
 	LASSERTF(fid_is_sane((struct lu_fid *)rec),
 		 "Invalid FID "DFID", p_idx = %d, c_idx = %d\n",
 		 PFID((struct lu_fid *)rec),

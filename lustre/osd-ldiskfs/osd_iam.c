@@ -309,7 +309,7 @@ int iam_node_read(struct iam_container *c, iam_ptr_t ptr,
 	/*
 	 * NB: it can be called by iam_lfix_guess() which is still at
 	 * very early stage, c->ic_root_bh and c->ic_descr->id_ops
-	 * haven't been intialized yet.
+	 * haven't been initialized yet.
 	 * Also, we don't have this for IAM dir.
 	 */
 	if (c->ic_root_bh != NULL &&
@@ -822,7 +822,7 @@ static int iam_lookup_try(struct iam_path *path)
 		/*
 		 * splitting may change root index block and move hash we're
 		 * looking for into another index block so, we have to check
-		 * this situation and repeat from begining if path got changed
+		 * this situation and repeat from beginning if path got changed
 		 * -bzzz
 		 */
 		if (i > 0) {
@@ -1222,7 +1222,7 @@ static int iam_htree_advance(struct inode *dir, __u32 hash,
 		 * If the hash is 1, then continue only if the next page has a
 		 * continuation hash of any value.  This is used for readdir
 		 * handling.  Otherwise, check to see if the hash matches the
-		 * desired contiuation hash.  If it doesn't, return since
+		 * desired continuation hash.  If it doesn't, return since
 		 * there's no point to read in the successive index pages.
 		 */
 		dx_get_ikey(path, p->at, (struct iam_ikey *)&bhash);
@@ -2129,7 +2129,7 @@ static inline int iam_idle_blocks_limit(struct inode *inode)
 }
 
 /*
- * If the leaf cannnot be recycled, we will lose one block for reusing.
+ * If the leaf cannot be recycled, we will lose one block for reusing.
  * It is not a serious issue because it almost the same of non-recycle.
  */
 static iam_ptr_t iam_index_shrink(handle_t *h, struct iam_path *p,
@@ -2182,7 +2182,7 @@ static iam_ptr_t iam_index_shrink(handle_t *h, struct iam_path *p,
 	pos = iam_find_position(p, frame);
 	/*
 	 * There may be some new leaf nodes have been added or empty leaf nodes
-	 * have been shrinked during my delete operation.
+	 * have been shrunk during my delete operation.
 	 *
 	 * If the empty leaf is not under current index node because the index
 	 * node has been split, then just skip the empty leaf, which is rare.
@@ -2253,7 +2253,7 @@ iam_install_idle_blocks(handle_t *h, struct iam_path *p, struct buffer_head *bh,
 }
 
 /*
- * If the leaf cannnot be recycled, we will lose one block for reusing.
+ * If the leaf cannot be recycled, we will lose one block for reusing.
  * It is not a serious issue because it almost the same of non-recycle.
  */
 static void iam_recycle_leaf(handle_t *h, struct iam_path *p,

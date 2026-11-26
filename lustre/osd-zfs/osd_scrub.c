@@ -285,7 +285,7 @@ cleanup:
 	}
 
 	/* There may be conflict unlink during the OI scrub,
-	 * if happend, then remove the new added OI mapping.
+	 * if that happens, then remove the newly added OI mapping.
 	 */
 	if (ops == DTO_INDEX_INSERT && dn && dn->dn_free_txg)
 		osd_scrub_refresh_mapping(env, dev, fid, oid,
@@ -1129,7 +1129,7 @@ static int osd_ios_uld_hd(const struct lu_env *env, struct osd_device *dev,
 }
 
 /*
- * General scanner for the directories execpt /ROOT during initial OI scrub.
+ * General scanner for the directories except /ROOT during initial OI scrub.
  * It scans the name entries under the given directory one by one. For each
  * entry, verifies its OI mapping via the given @handle_dirent.
  */

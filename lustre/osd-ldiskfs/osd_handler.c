@@ -503,7 +503,7 @@ static struct inode *osd_iget2(struct osd_thread_info *info,
 	int rc = 0;
 
 	/*
-	 * if we look for an inode withing a running
+	 * if we look for an inode within a running
 	 * transaction, then we risk to deadlock
 	 * osd_dirent_check_repair() breaks this
 	 */
@@ -1006,7 +1006,7 @@ WRAP_FILLDIR_FN(do_, osd_stripe_dir_filldir)
  * MDT-object before locating item under the striped directory, then when
  * osd_fid_lookup(), it will find that the OI mapping for the slave MDT-object
  * is invalid and does not know what the right OI mapping is, then the MDT has
- * to return -EINPROGRESS to the client to notify that the OI scrub is rebuiding
+ * to return -EINPROGRESS to the client to notify that the OI scrub is rebuilding
  * the OI file, related OI mapping is unknown yet, please try again later. And
  * then client will re-try the RPC again and again until related OI mapping has
  * been updated. That is quite inefficient.
@@ -1367,7 +1367,7 @@ check_lma:
 		if (!result) {
 			/*
 			 * The OI mapping is still there, the inode is still
-			 * valid. It is just becaues the inode has no LMA EA.
+			 * valid. It is just because the inode has no LMA EA.
 			 */
 			if (saved_ino == id->oii_ino &&
 			    saved_gen == id->oii_gen)
@@ -2387,7 +2387,7 @@ static int osd_trans_stop(const struct lu_env *env, struct dt_device *dt,
 	 * don't do direct IO (except read/write), thus this wait_event becomes
 	 * no-op for them.
 	 *
-	 * IMPORTANT: we have to wait till any IO submited by the thread is
+	 * IMPORTANT: we have to wait till any IO submitted by the thread is
 	 * completed otherwise iobuf may be corrupted by different request
 	 */
 	osd_iobuf_wait(iobuf);
@@ -2462,7 +2462,7 @@ static void osd_drop_preallocated_space(struct osd_object *o)
 	 * osd_ldiskfs_write_fast() because e2fsck can not
 	 * handle the orphan list (where we put inodes with
 	 * preallocated space) properly and e2fsck is used
-	 * in testing to verify filesystem's consitency.
+	 * in testing to verify filesystem's consistency.
 	 * ext4 on its own can handle the orphan list doing
 	 * deallocation at mount.
 	 */
@@ -2860,7 +2860,7 @@ static int osd_sync(const struct lu_env *env, struct dt_device *d)
  * Start commit for OSD device.
  *
  * An implementation of dt_commit_async method for OSD device.
- * Asychronously starts underlayng fs sync and thereby a transaction
+ * Asynchronously starts underlying fs sync and thereby a transaction
  * commit.
  *
  * \param env environment
@@ -2939,7 +2939,7 @@ const int osd_dto_credits_noquota[DTO_NR] = {
 	/**
 	 * Xattr set. The same as xattr of EXT3.
 	 * DATA_TRANS_BLOCKS(14)
-	 * XXX Note: in original MDS implmentation INDEX_EXTRA_TRANS_BLOCKS
+	 * XXX Note: in original MDS implementation INDEX_EXTRA_TRANS_BLOCKS
 	 * are also counted in. Do not know why?
 	 */
 	[DTO_XATTR_SET]     = 14,
@@ -3221,7 +3221,7 @@ static int osd_declare_attr_set(const struct lu_env *env, struct dt_object *dt,
 		RETURN(0);
 
 	/*
-	 * Changing ownership is always preformed by super user, it should not
+	 * Changing ownership is always performed by super user, it should not
 	 * fail with EDQUOT unless required explicitly.
 	 *
 	 * We still need to call the osd_declare_qid() to calculate the journal
@@ -3331,14 +3331,14 @@ static int osd_inode_setattr(const struct lu_env *env,
 #if defined(S_ENCRYPTED)
 		/* Always remove S_ENCRYPTED, because ldiskfs must not be
 		 * aware of encryption status. It is just stored into LMA
-		 * so that it can be forwared to client side.
+		 * so that it can be forwarded to client side.
 		 */
 		inode->i_flags &= ~S_ENCRYPTED;
 #endif
 		/*
 		 * Ext4 did not transfer inherit flags from
 		 * @inode->i_flags to raw inode i_flags when writing
-		 * flags, we do it explictly here.
+		 * flags, we do it explicitly here.
 		 */
 		ei->i_flags = (ei->i_flags & ~LDISKFS_OSD_USER_MODIFIABLE) |
 			      (attr->la_flags & LDISKFS_OSD_USER_MODIFIABLE);
@@ -4395,7 +4395,7 @@ static int osd_add_dot_dotdot_internal(struct osd_thread_info *info,
 				    dir, dot_ldp, dot_dot_ldp);
 	/*
 	 * The ldiskfs_add_dot_dotdot() may dir->i_nlink as 2, then
-	 * the subseqent ref_add() will increase the dir->i_nlink
+	 * the subsequent ref_add() will increase the dir->i_nlink
 	 * as 3. That is incorrect for new created directory.
 	 *
 	 * It looks like hack, because we want to make the OSD API
@@ -4403,7 +4403,7 @@ static int osd_add_dot_dotdot_internal(struct osd_thread_info *info,
 	 * between dt_insert(..) and ref_add() operations.
 	 *
 	 * Here, we only restore the in-RAM dir-inode's nlink attr,
-	 * becuase if the nlink attr is not 2, then there will be
+	 * because if the nlink attr is not 2, then there will be
 	 * ref_add() called following the dt_insert(..), such call
 	 * will make both the in-RAM and on-disk dir-inode's nlink
 	 * attr to be set as 2. LU-7447
@@ -4730,8 +4730,8 @@ static int osd_ref_add(const struct lu_env *env, struct dt_object *dt,
 	/*
 	 * The DIR_NLINK feature allows directories to exceed LDISKFS_LINK_MAX
 	 * (65000) subdirectories by storing "1" in i_nlink if the link count
-	 * would otherwise overflow. Directory tranversal tools understand
-	 * that (st_nlink == 1) indicates that the filesystem dose not track
+	 * would otherwise overflow. Directory traversal tools understand
+	 * that (st_nlink == 1) indicates that the filesystem does not track
 	 * hard links count on the directory, and will not abort subdirectory
 	 * scanning early once (st_nlink - 2) subdirs have been found.
 	 *
@@ -5064,7 +5064,7 @@ static int osd_xattr_set_pfid(const struct lu_env *env, struct osd_object *obj,
 
 	rc = osd_get_lma(info, inode, dentry, loa);
 	if (rc == -ENODATA) {
-		/* Usually for upgarding from old device */
+		/* Usually for upgrading from old device */
 		lustre_loa_init(loa, lu_object_fid(&obj->oo_dt.do_lu),
 				LMAC_FID_ON_OST, 0);
 		flags = XATTR_CREATE;
@@ -5095,7 +5095,7 @@ static int osd_xattr_set_pfid(const struct lu_env *env, struct osd_object *obj,
 
 		/*
 		 * Old client does not send stripe information,
-		 * then store the PFID EA on disk separatedly.
+		 * then store the PFID EA on disk separately.
 		 */
 		if (unlikely(buf->lb_len == sizeof(struct lu_fid) ||
 			     ol->ol_stripe_size == 0))
@@ -5146,7 +5146,7 @@ static int osd_xattr_set_pfid(const struct lu_env *env, struct osd_object *obj,
  * such as 'tar' can handle the object properly.
  *
  * We handle the agent entry during set linkEA that is the common interface
- * for both regular file and directroy, can handle kinds of cases, such as
+ * for both regular file and directory, can handle kinds of cases, such as
  * create/link/unlink/rename, and so on.
  *
  * NOTE: we can NOT do that when ea_{insert,delete} that is only for directory.
@@ -8523,7 +8523,7 @@ static int osd_mount(const struct lu_env *env,
 		GOTO(out, rc = -ENOMEM);
 	*options = '\0';
 	if (opts != NULL) {
-		/* strip out the options for back compatiblity */
+		/* strip out the options for back compatibility */
 		static const char * const sout[] = {
 			"extents",
 			"iopen",
@@ -8916,7 +8916,7 @@ static int osd_process_config(const struct lu_env *env,
 	case LCFG_CLEANUP:
 		/*
 		 * For the case LCFG_PRE_CLEANUP is not called in advance,
-		 * that may happend if hit failure during mount process.
+		 * that may happen if a failure is hit during the mount process.
 		 */
 		osd_index_backup(env, o, false);
 		lu_dev_del_linkage(d->ld_site, d);

@@ -180,7 +180,7 @@ static struct inode *osd_oi_index_open(struct osd_thread_info *info,
 }
 
 /**
- * Open an OI(Ojbect Index) container.
+ * Open an OI(Object Index) container.
  *
  * \param       name    Name of OI container
  * \param       objp    Pointer of returned OI

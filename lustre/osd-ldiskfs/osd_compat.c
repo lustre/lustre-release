@@ -1201,7 +1201,7 @@ int osd_obj_map_recover(struct osd_thread_info *info,
 		 *	2) There are race conditions that: someone may just want
 		 *	   to modify the current one. Even if the OI scrub takes
 		 *	   the object lock when remove the current one, it still
-		 *	   cause the modification to be lost becasue the target
+		 *	   cause the modification to be lost because the target
 		 *	   has been removed when the RPC service thread waiting
 		 *	   for the lock.
 		 *

@@ -103,7 +103,7 @@ found:
 	if (lt == DLT_WRITE) {
 		/* exclusive lock: user don't want to share lock at all
 		 * NOTE: one process may take the same lock several times
-		 * this functionaly is useful for rename operations */
+		 * this functionality is useful for rename operations */
 		while ((hl->dh_writers && hl->dh_pid != current->pid) ||
 				hl->dh_readers) {
 			spin_unlock(&dl->dl_list_lock);

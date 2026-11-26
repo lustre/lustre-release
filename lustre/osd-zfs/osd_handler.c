@@ -1520,7 +1520,7 @@ static int osd_process_config(const struct lu_env *env,
 		break;
 	case LCFG_CLEANUP:
 		/* For the case LCFG_PRE_CLEANUP is not called in advance,
-		 * that may happend if hit failure during mount process.
+		 * that may happen if a failure is hit during the mount process.
 		 */
 		osd_index_backup(env, o, false);
 		rc = osd_shutdown(env, o);
