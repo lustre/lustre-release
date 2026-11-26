@@ -2398,6 +2398,17 @@ int ptlrpc_disconnect_and_idle_import(struct obd_import *imp)
 		spin_unlock(&imp->imp_lock);
 		RETURN(0);
 	}
+	/*
+	 * a tricky check here to check for IO on-going activity
+	 * in the layers above as RPC is the final step and we
+	 * don't want to go idle if this is the case. one possible
+	 * issue would be that we lose already consumed grant.
+	 */
+	if (obd_import_event(imp->imp_obd, imp, IMP_EVENT_IDLE)) {
+		__ptlrpc_req_put(req, true);
+		spin_unlock(&imp->imp_lock);
+		RETURN(0);
+	}
 	import_set_state_nolock(imp, LUSTRE_IMP_CONNECTING);
 	/* don't make noise at reconnection */
 	set_bit(IMPF_WAS_IDLE, imp->imp_flags);

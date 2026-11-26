@@ -104,6 +104,7 @@ enum obd_import_event {
 	IMP_EVENT_OCD        = 0x808005,
 	IMP_EVENT_DEACTIVATE = 0x808006,
 	IMP_EVENT_ACTIVATE   = 0x808007,
+	IMP_EVENT_IDLE       = 0x808008, /* imp_lock is held */
 };
 
 /* Definition of import connection structure */

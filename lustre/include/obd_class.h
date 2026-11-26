@@ -1230,22 +1230,23 @@ static inline int obd_iocontrol(unsigned int cmd, struct obd_export *exp,
 	RETURN(rc);
 }
 
-static inline void obd_import_event(struct obd_device *obd,
-				    struct obd_import *imp,
-				    enum obd_import_event event)
+static inline int obd_import_event(struct obd_device *obd,
+				   struct obd_import *imp,
+				   enum obd_import_event event)
 {
+	int rc = 0;
 	ENTRY;
 
 	if (!obd) {
 		CERROR("NULL device\n");
-		RETURN_EXIT;
+		RETURN(0);
 	}
 
 	if (test_bit(OBDF_SET_UP, obd->obd_flags) &&
 	    obd->obd_type->typ_dt_ops->o_import_event)
-		obd->obd_type->typ_dt_ops->o_import_event(obd, imp, event);
+		rc = obd->obd_type->typ_dt_ops->o_import_event(obd, imp, event);
 
-	EXIT;
+	RETURN(rc);
 }
 
 static inline int obd_notify(struct obd_device *obd,

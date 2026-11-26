@@ -4140,6 +4140,21 @@ static int osc_import_event(struct obd_device *obd, struct obd_import *imp,
 		RETURN(-ENODEV);
 
 	switch (event) {
+	case IMP_EVENT_IDLE: {
+		cli = &obd->u.cli;
+		if (!cli)
+			RETURN(-ENODEV);
+		spin_lock(&cli->cl_loi_list_lock);
+		if (cli->cl_reserved_grant > 0 || cli->cl_dirty_grant > 0) {
+			rc = -EBUSY;
+		} else {
+			cli->cl_avail_grant = 0;
+			cli->cl_lost_grant = 0;
+			cli->cl_reserved_grant = 0;
+		}
+		spin_unlock(&cli->cl_loi_list_lock);
+		break;
+	}
 	case IMP_EVENT_DISCON: {
 		cli = &obd->u.cli;
 		if (!cli)

@@ -7259,6 +7259,9 @@ test_44f() {
 			Ow10485760Z10485760w10485760Ic ||
 			error "multiop failed"
 	done
+	dmesg | awk '/DEBUG.*sanity.*44f/{found=1}{if(found)print}' |
+		grep -i osc_init_grant && error "grant failed"
+	return 0
 }
 run_test 44f "Check fiemap for sparse files"
 
