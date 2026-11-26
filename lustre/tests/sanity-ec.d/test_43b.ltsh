@@ -1,0 +1,145 @@
+# ---
+# summary: copy of an EC layout by lustre.lov keeps the data parity pairs
+# jira: LU-21143
+# description: >
+#   A layout copied from an existing EC file through the lustre.lov xattr,
+#   as tar or rsync restore it, pairs data and parity by the mirror ids of
+#   the source file.  The MDS gave the copy new mirror ids and cleared the
+#   link id and EC stripe counts of its data components, so degraded reads
+#   of the copy were not rebuilt from parity.  Make the source mirror ids
+#   differ from the ids the copy gets, so a link id that is only kept and
+#   not bound to the new mirrors is also caught.  "lfs setstripe --copy"
+#   and "lfs migrate" without a new layout send the layout the same way.
+# keywords: [lod, ec, flr, layout, migrate]
+# duration: 10
+# requires:
+#   ostcount: 3
+#   mds1_version: 2.17.62.63
+#   reason: EC pairs of a copied layout
+#   tools: [getfattr, setfattr]
+# modifies: [tunables, fail_loc]
+# observes: []
+# ...
+
+#
+# Print "<dstripe> <cstripe>" for each data component of a file, one per
+# line.  They are read from the lustre.lov xattr, since "lfs getstripe"
+# shows the EC stripe counts of parity components only.
+#	$1 file
+#
+sub_test_43b_data_ec_counts() {
+	local tf=$1
+	local hex
+
+	hex=$(getfattr -e hex -n lustre.lov $tf 2> /dev/null |
+	      sed -n 's/^lustre.lov=0x//p')
+	[[ -n "$hex" ]] || error "getfattr lustre.lov on $tf failed"
+	# lcm_entry_count is the little-endian __u16 at byte 14
+	local count=$((16#${hex:30:2}${hex:28:2}))
+	local i
+	for ((i = 0; i < count; i++)); do
+		# 48-byte entries after the 32-byte lov_comp_md_v1 header
+		local off=$(((32 + i * 48) * 2))
+		# LCME_FL_PARITY (0x80) is in the low byte of lcme_flags
+		(( 16#${hex:off + 8:2} & 0x80 )) && continue
+		# lcme_dstripe_count at byte 44, lcme_cstripe_count in the
+		# low 4 bits of byte 45
+		echo "$((16#${hex:off + 88:2}))" \
+		     "$((16#${hex:off + 90:2} & 0x0f))"
+	done
+}
+
+#
+# Check that the EC data mirror and the parity mirror of a file link to
+# each other, and that each data component has 2 data and 1 parity stripe.
+# Sets ec_data_id and ec_parity_id.
+#	$1 file
+#
+sub_test_43b_check_pairs() {
+	local tf=$1
+
+	identify_ec_mirrors $tf
+	[[ -n $ec_data_id && -n $ec_parity_id ]] || {
+		$LFS getstripe -v $tf
+		error "no EC data/parity mirror pair in $tf"
+	}
+	verify_mirror_link $tf $ec_data_id $ec_parity_id
+	verify_mirror_link $tf $ec_parity_id $ec_data_id
+
+	local counts
+	counts=$(sub_test_43b_data_ec_counts $tf)
+	[[ "$counts" == $'2 1\n2 1' ]] || {
+		$LFS getstripe -v $tf
+		error "data EC stripe counts of $tf: '${counts//$'\n'/, }'"
+	}
+}
+
+test_43b() {
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local copy=$tf.copy
+	local copy2=$tf.copy2
+
+	stack_trap "rm -f $tf $copy $copy2"
+
+	# mirror 1 is plain, mirror 2 the EC data and mirror 3 its parity;
+	# without mirror 1 the copy names them 1 and 2
+	$LFS mirror create -N -E 4M -c 2 -E -1 -c 2 \
+		-N -E 4M -c 2 --ec 2+1 -E -1 -c 2 --ec 2+1 $tf ||
+		error "mirror create $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 conv=fsync status=none ||
+		error "write $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	identify_ec_mirrors $tf
+	[[ -n $ec_plain_id ]] || error "no plain mirror in $tf"
+	$LFS mirror split --mirror-id $ec_plain_id -d $tf ||
+		error "split mirror $ec_plain_id of $tf failed"
+	sub_test_43b_check_pairs $tf
+
+	local sum
+	sum=$(md5sum < $tf | awk '{ print $1 }')
+
+	# copy the layout as "tar --xattrs" restores it, then the data
+	local value
+	value=$(getfattr -e hex -n lustre.lov $tf 2> /dev/null |
+		sed -n 's/^lustre.lov=//p')
+	[[ -n "$value" ]] || error "getfattr lustre.lov on $tf failed"
+	$MCREATE $copy || error "mcreate $copy failed"
+	setfattr -n lustre.lov -v $value $copy ||
+		error "setfattr lustre.lov on $copy failed"
+	cp $tf $copy || error "cp $tf $copy failed"
+	$LFS mirror resync $copy || error "resync $copy failed"
+
+	# the copy has new mirror ids, and its pairs are bound to them
+	verify_mirror_count $copy 2
+	[[ "$(mirror_ids_of $tf)" != "$(mirror_ids_of $copy)" ]] ||
+		error "mirror ids of $copy same as $tf: $(mirror_ids_of $tf)"
+	sub_test_43b_check_pairs $copy
+	$LFS mirror verify $copy || error "verify $copy failed"
+	cancel_lru_locks osc
+	[[ "$(md5sum < $copy | awk '{ print $1 }')" == "$sum" ]] ||
+		error "$copy differs from $tf"
+
+	# "lfs setstripe --copy" sends the source layout the same way
+	$LFS setstripe --copy $tf $copy2 ||
+		error "setstripe --copy $tf $copy2 failed"
+	cp $tf $copy2 || error "cp $tf $copy2 failed"
+	$LFS mirror resync $copy2 || error "resync $copy2 failed"
+	sub_test_43b_check_pairs $copy2
+	$LFS mirror verify $copy2 || error "verify $copy2 failed"
+
+	# so does "lfs migrate" without a new layout, which leaves the
+	# parity stale (LU-21130)
+	$LFS migrate $tf || error "migrate $tf failed"
+	$LFS mirror resync $tf || error "resync $tf after migrate failed"
+	sub_test_43b_check_pairs $tf
+	$LFS mirror verify $tf || error "verify $tf after migrate failed"
+	cancel_lru_locks osc
+	[[ "$(md5sum < $tf | awk '{ print $1 }')" == "$sum" ]] ||
+		error "$tf differs after migrate"
+
+	# a read with one data OST down is rebuilt from the parity
+	stack_trap "ec_stop_read_fault"
+	ec_check_degraded $copy $sum one
+}
