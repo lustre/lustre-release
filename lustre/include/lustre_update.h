@@ -394,7 +394,7 @@ struct tx_arg {
 	} u;
 };
 
-/* Structure for holding all update executations of one transaction */
+/* Structure for holding all update executions of one transaction */
 struct thandle_exec_args {
 	struct thandle		*ta_handle;
 	int			ta_argno;   /* used args */

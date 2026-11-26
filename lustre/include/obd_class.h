@@ -1339,7 +1339,7 @@ static inline int obd_health_check(const struct lu_env *env,
 {
 	/* returns: 0 on healthy
 	 *	   >0 on unhealthy + reason code/flag
-	 *	      however the only suppored reason == 1 right now
+	 *	      however the only supported reason == 1 right now
 	 *	      We'll need to define some better reasons
 	 *	      or flags in the future.
 	 *	   <0 on error
@@ -2076,7 +2076,7 @@ enum obd_dump_subsystem {
 static inline bool do_dump_subs_mask(unsigned int val,
 				     enum obd_dump_subsystem subs)
 {
-	/* supporing old behaviour for val = 1 */
+	/* supporting old behaviour for val = 1 */
 	if (unlikely((val & DUMP_SUBS_OLD &&
 	    subs & (DUMP_PTLRPC_CONN | DUMP_LDLM_LOCK | DUMP_RECOVERY_STALE)) ||
 	    val & subs))

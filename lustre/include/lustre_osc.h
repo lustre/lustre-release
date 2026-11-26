@@ -422,7 +422,7 @@ struct osc_lock {
 				ols_locklessable:1,
 	/**
 	 * if set, the osc_lock is a glimpse lock. For glimpse locks, we treat
-	 * the EVAVAIL error as torerable, this will make upper logic happy
+	 * the ENAVAIL error as tolerable, this will make upper logic happy
 	 * to wait all glimpse locks to each OSTs to be completed.
 	 * Glimpse lock converts to normal lock if the server lock is granted.
 	 * Glimpse lock should be destroyed immediately after use.
@@ -957,7 +957,7 @@ struct osc_extent {
 	int			oe_rc;
 	/** max pages per rpc when this extent was created */
 	unsigned int		oe_mppr;
-	/** FLR: layout version when this osc_extent is publised */
+	/** FLR: layout version when this osc_extent is published */
 	__u32			oe_layout_version;
 };
 

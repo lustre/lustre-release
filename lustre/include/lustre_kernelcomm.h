@@ -29,7 +29,7 @@
  * enum lustre_device_attrs	      - Lustre general top-level netlink
  *					attributes that describe lustre
  *					'devices'. These values are used
- *					to piece togther messages for
+ *					to piece together messages for
  *					sending and receiving.
  *
  * @LUSTRE_DEVICE_ATTR_UNSPEC:		unspecified attribute to catch errors
@@ -121,7 +121,7 @@ enum lustre_stats_attrs {
  * @LUSTRE_STATS_ATTR_DATASET_PAD:	padding for 64-bit attributes, ignore
  *
  * @LUSTRE_STATS_ATTR_DATASET_NAME:	name of counter (NLA_NUL_STRING)
- * @LUSTRE_STATS_ATTR_DATASET_COUNT:	counter interation (NLA_U64)
+ * @LUSTRE_STATS_ATTR_DATASET_COUNT:	counter iteration (NLA_U64)
  * @LUSTRE_STATS_ATTR_DATASET_UNITS:	units of counter values (NLA_STRING)
  * @LUSTRE_STATS_ATTR_DATASET_MINIMUM:	smallest counter value collected
  *					(NLA_U64)

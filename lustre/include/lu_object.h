@@ -554,7 +554,7 @@ enum lu_object_header_flags {
 	LU_OBJECT_UNHASHED,
 	/**
 	 * Object is initialized, when object is found in cache, it may not be
-	 * intialized yet, the object allocator will initialize it.
+	 * initialized yet, the object allocator will initialize it.
 	 */
 	LU_OBJECT_INITED,
 	/**
@@ -591,8 +591,8 @@ enum lu_object_header_attr {
  * it is created for things like not-yet-existing child created by mkdir or
  * create calls. lu_object_operations::loo_exists() can be used to check
  * whether object is backed by persistent storage entity.
- * Any object containing this structre which might be placed in an
- * rhashtable via loh_hash MUST be freed using call_rcu() or rcu_kfree().
+ * Any object containing this structure which might be placed in an
+ * rhashtable via loh_hash MUST be freed using call_rcu() or kfree_rcu().
  */
 struct lu_object_header {
 	/*

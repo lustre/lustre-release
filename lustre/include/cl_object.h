@@ -1518,7 +1518,7 @@ enum cl_io_priority {
 	/*
 	 * The system or a certain memcg is under high memory pressure. Need to
 	 * flush dirty pages to OSTs immediately and I/O RPC must wait the write
-	 * transcation commit on OSTs synchronously to release unstable pages.
+	 * transaction commit on OSTs synchronously to release unstable pages.
 	 */
 	IO_PRIO_HARD_SYNC,
 	IO_PRIO_MAX,
@@ -2045,9 +2045,9 @@ struct cl_io {
 			     ci_need_pccro_clear:1,
 	/**
 	 * Check if layout changed after the IO finishes. Mainly for HSM
-	 * requirement. If IO occurs to openning files, it doesn't need to
-	 * verify layout because HSM won't release openning files.
-	 * Right now, only two opertaions need to verify layout: glimpse
+	 * requirement. If IO occurs to open files, it does not need to
+	 * verify layout because HSM won't release open files.
+	 * Right now, only two operations need to verify layout: glimpse
 	 * and setattr.
 	 */
 			     ci_verify_layout:1,
@@ -2833,7 +2833,7 @@ ssize_t ll_dio_user_copy(struct cl_sub_dio *sdio);
  *
  *     - call chains have no non-lustre portions inserted between lustre code.
  *
- * On a client both these assumtpion fails, because every user thread can
+ * On a client both these assumptions fail, because every user thread can
  * potentially execute lustre code as part of a system call, and lustre calls
  * into VFS or MM that call back into lustre.
  *

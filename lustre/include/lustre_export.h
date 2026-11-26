@@ -214,7 +214,7 @@ struct obd_export {
 	 */
 	struct obd_import        *exp_imp_reverse;
 	struct nid_stat          *exp_nid_stats;
-	/** Active connetion */
+	/** Active connection */
 	struct ptlrpc_connection *exp_connection;
 	/** Connection count value from last successful reconnect rpc */
 	__u32			  exp_conn_cnt;

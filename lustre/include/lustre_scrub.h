@@ -97,7 +97,7 @@ enum osd_lf_flags {
 
 /* There are some overhead to detect OI inconsistency automatically
  * during normal RPC handling. We do not want to always auto detect
- * OI inconsistency especailly when OI scrub just done recently.
+ * OI inconsistency especially when OI scrub just done recently.
  *
  * The 'auto_scrub' defines the time (united as second) interval to
  * enable auto detect OI inconsistency since last OI scurb done.

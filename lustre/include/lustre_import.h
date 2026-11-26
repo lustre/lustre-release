@@ -138,7 +138,7 @@ enum import_flags {
 	IMPF_SERVER_TIMEOUT,	/* use 1/2 timeout on MDS' OSCs */
 	IMPF_DELAYED_RECOVERY,	/* VBR: imp in delayed recovery */
 	IMPF_VBR_FAILED,		/* recovery by versions was failed */
-	IMPF_FORCE_VERIFY,	/* force an immidiate ping */
+	IMPF_FORCE_VERIFY,	/* force an immediate ping */
 	IMPF_FORCE_NEXT_VERIFY,	/* force a scheduled ping */
 	IMPF_PINGABLE,		/* pingable */
 	IMPF_RESEND_REPLAY,	/* resend for replay */
@@ -149,7 +149,7 @@ enum import_flags {
 	IMPF_CONNECT_TRIED,	/* import has tried to connect with server */
 	IMPF_CONNECTED,		/* connected but not FULL yet */
 	IMPF_GRANT_SHRINK_DISABLED, /* grant shrink disabled */
-	IMPF_WAS_IDLE,		/* to supress LCONSOLE() at conn.restore */
+	IMPF_WAS_IDLE,		/* to suppress LCONSOLE() at conn.restore */
 	IMPF_NO_CACHED_DATA,	/* no data from the server has been cached
 				 * on the client.
 				 */
@@ -157,7 +157,7 @@ enum import_flags {
 	IMPF_NUM_FLAGS
 };
 
-/* Defintion of PortalRPC import structure.
+/* Definition of PortalRPC import structure.
  * Imports are representing client-side view to remote target.
  */
 struct obd_import {

@@ -1064,8 +1064,8 @@ static inline bool it_has_reply_body(const struct lookup_intent *it)
 }
 
 struct md_op_data {
-	struct lu_fid		op_fid1; /* operation fid1 (usualy parent) */
-	struct lu_fid		op_fid2; /* operation fid2 (usualy child) */
+	struct lu_fid		op_fid1; /* operation fid1 (usually parent) */
+	struct lu_fid		op_fid2; /* operation fid2 (usually child) */
 	struct lu_fid		op_fid3; /* 2 extra fids to find conflicting */
 	struct lu_fid		op_fid4; /* to the operation locks. */
 	u32			op_mds;  /* what mds server open will go to */

@@ -49,7 +49,7 @@ extern struct kset *ldlm_svc_kset;
 #define LDLM_DEFAULT_LRU_MAX_AGE	600	/* 600 seconds = 10 min */
 #define LDLM_CTIME_AGE_LIMIT (10)
 /* if client lock is unused for that time it can be cancelled if any other
- * client shows interest in that lock, e.g. glimpse is occured.
+ * client shows interest in that lock, e.g. a glimpse occurs.
  */
 #define LDLM_DIRTY_AGE_LIMIT (10)
 #define LDLM_DEFAULT_PARALLEL_AST_LIMIT 1024
@@ -133,7 +133,7 @@ enum ldlm_side {
  *   other.
  * - COS: Commit-on-Sharing mode. If Commit-on-Sharing is enabled, PW/EX locks
  *   held in transactions are downgraded to COS mode after transaction stop.
- * - TXN: Transaction mode. If Commit-on-Sharing is diabled on a DNE system,
+ * - TXN: Transaction mode. If Commit-on-Sharing is disabled on a DNE system,
  *   PW/EX locks held in transactions are downgraded to TXN mode after
  *   transaction stop.
  *
@@ -832,7 +832,7 @@ struct ldlm_flock_node {
 /** Cancel flags. */
 enum ldlm_cancel_flags {
 	LCF_ASYNC	= 0x1, /* Cancel locks asynchronously. */
-	LCF_LOCAL	= 0x2, /* Cancel locks locally, not notifing server */
+	LCF_LOCAL	= 0x2, /* Cancel locks locally, not notifying server */
 	LCF_BL_AST	= 0x4, /* Cancel LDLM_FL_BL_AST locks in the same RPC */
 	LCF_PLACEHOLDER	= 0x8, /* Only cancel EC placeholder locks */
 };
@@ -1248,7 +1248,7 @@ struct ldlm_resource {
 
 	union {
 		/**
-		 * Store infomation about lock contention of this resource
+		 * Store information about lock contention of this resource
 		 * by using fixed time-based sliding windows to account the
 		 * rating of lock contention events.
 		 */

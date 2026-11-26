@@ -448,7 +448,7 @@
   * cut off the value to OSS_NTHRS_MAX(512) / 4 which is 128 threads
   * for each partition.
   *
-  * So we can see that with these constants, threads number wil be at the
+  * So we can see that with these constants, threads number will be at the
   * similar level of old versions, unless the server has many cores.
   */
  /* depress threads factor for VM with small memory size */
@@ -685,7 +685,7 @@ struct ptlrpc_reply_state {
 	/** Lnet metadata handle for the reply */
 	struct lnet_handle_md	rs_md_h;
 
-	/** Context for the sevice thread */
+	/** Context for the service thread */
 	struct ptlrpc_svc_ctx	*rs_svc_ctx;
 	/** Reply buffer (actually sent to the client), encoded if needed */
 	struct lustre_msg	*rs_repbuf;	/* wrapper */
@@ -694,9 +694,9 @@ struct ptlrpc_reply_state {
 	/** Size of the reply message */
 	int			rs_repdata_len;	/* wrapper msg length */
 	/**
-	 * Actual reply message. Its content is encrupted (if needed) to
+	 * Actual reply message. Its content is encrypted (if needed) to
 	 * produce reply buffer for actual sending. In simple case
-	 * of no network encryption we jus set \a rs_repbuf to \a rs_msg
+	 * of no network encryption we just set \a rs_repbuf to \a rs_msg
 	 */
 	struct lustre_msg	*rs_msg;	/* reply message */
 
@@ -737,7 +737,7 @@ struct ptlrpc_request_pool {
 	spinlock_t		prp_lock;
 	/** list of ptlrpc_request structs */
 	struct list_head	prp_req_list;
-	/** Maximum message size that would fit into a rquest from this pool */
+	/** Maximum message size that would fit into a request from this pool */
 	int			prp_rq_size;
 	/** Function to allocate more requests for this pool */
 	int (*prp_populate)(struct ptlrpc_request_pool *, int);
@@ -900,7 +900,7 @@ struct ptlrpc_srv_req {
 	struct list_head		 sr_timed_list;
 	/** server-side per-export list */
 	struct list_head		 sr_exp_list;
-	/** server-side history, used for debuging purposes. */
+	/** server-side history, used for debugging purposes. */
 	struct list_head		 sr_hist_list;
 	/** history sequence # */
 	__u64				 sr_hist_seq;
@@ -1035,7 +1035,7 @@ struct ptlrpc_request {
 	/** one of RQ_PHASE_* to be used next */
 	enum rq_phase			 rq_next_phase;
 	/**
-	 * client-side refcount for SENT race, server-side refcounf
+	 * client-side refcount for SENT race, server-side refcount
 	 * for multiple replies
 	 */
 	atomic_t			 rq_refcount;
@@ -1301,7 +1301,7 @@ do {                                                                          \
 } while (0)
 
 /**
- * This is the debug print function you need to use to print request sturucture
+ * This is the debug print function you need to use to print request structure
  * content into lustre debug log.
  * for most callers (level is a constant) this is resolved at compile time
  */

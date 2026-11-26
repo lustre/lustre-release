@@ -529,7 +529,7 @@ struct dt_object_operations {
 	 * @env: execution environment for this thread
 	 * @dt: object to lock for reading
 	 *
-	 * Notity the underlying filesystem that the caller may request regular
+	 * Notify the underlying filesystem that the caller may request regular
 	 * attributes with ->do_attr_get() soon. This allows OSD to implement
 	 * prefetching logic in an object-oriented manner. The implementation
 	 * can be noop. This method should avoid expensive delays such as
@@ -617,7 +617,7 @@ struct dt_object_operations {
 
 	/**
 	 * do_declare_xattr_get() - Declare intention to request
-	 *                          extented attribute.
+	 *                          extended attribute.
 	 *
 	 * @env: execution environment for this thread
 	 * @dt: object to lock for reading
@@ -988,7 +988,7 @@ struct dt_object_operations {
 			    struct thandle *th);
 
 	/**
-	 * do_object_sync() - Sync obect.
+	 * do_object_sync() - Sync object.
 	 *
 	 * @env: execution environment for this thread
 	 * @dt: object
@@ -1465,17 +1465,17 @@ struct dt_body_operations {
 			   struct thandle *th);
 
 	/**
-	 * dbo_ladvice() - Give advices on specified region in an object.
+	 * dbo_ladvice() - Give advice on specified region in an object.
 	 *
 	 * @env: execution environment for this thread
 	 * @dt: object
 	 * @start: the start of the region affected
-	 * @end: the end of the region to affected
+	 * @end: the end of the region affected
 	 * @advice: advice type
 	 *
-	 * This method is used to give advices about access pattern on an
+	 * This method is used to give advice about access pattern on a
 	 * given region of the object. The disk filesystem understands
-	 * the advices and tunes cache/read-ahead policies.
+	 * the advice and tunes cache/read-ahead policies.
 	 *
 	 * Return: 0 on success, negative on error
 	 */
@@ -2103,7 +2103,7 @@ struct thandle {
 
 	/** whether we need sync commit */
 	unsigned int		th_sync:1,
-	/* local transation, no need to inform other layers */
+	/* local transaction, no need to inform other layers */
 				th_local:1,
 	/* Do we wait the transaction to be submitted (send to remote target) */
 				th_wait_submit:1,

@@ -366,7 +366,7 @@ struct ptlrpc_nrs {
 	 */
 	unsigned			nrs_stopping:1;
 	/**
-	 * NRS policy is throttling reqeust
+	 * NRS policy is throttling request
 	 */
 	unsigned			nrs_throttling:1;
 };
@@ -415,7 +415,7 @@ struct ptlrpc_nrs_pol_conf {
 	 */
 	struct module			  *nc_owner;
 	/**
-	 * Policy registration flags; a bitmast of \e nrs_policy_flags
+	 * Policy registration flags; a bitmask of \e nrs_policy_flags
 	 */
 	unsigned int			   nc_flags;
 };
@@ -726,7 +726,7 @@ struct ptlrpc_nrs_request {
 		struct nrs_fifo_req	fifo;
 #ifdef CONFIG_LUSTRE_FS_SERVER
 		/**
-		 * CRR-N request defintion
+		 * CRR-N request definition
 		 */
 		struct nrs_crrn_req	crr;
 		/** ORR and TRR share the same request definition */

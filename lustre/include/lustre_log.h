@@ -506,7 +506,7 @@ static inline int llog_is_full(struct llog_handle *llh)
 	return (llh->lgh_hdr && llh->lgh_last_idx >= llog_max_idx(llh));
 }
 
-/* Determine if a llog plain of a catalog could be skiped based on record
+/* Determine if a llog plain of a catalog could be skipped based on record
  * custom indexes.
  * This assumes that indexes follow each other. The number of records to skip
  * can be computed base on a starting offset and the index of the current

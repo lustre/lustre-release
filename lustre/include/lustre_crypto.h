@@ -180,7 +180,7 @@ void ll_sbi_set_name_encrypt(struct ll_sb_info *sbi, bool set);
  * If such a char is found, it is replaced with '=' followed by
  * the char value + 64.
  * All other chars are left untouched.
- * Efficiency of this encoding depends on the occurences of the
+ * Efficiency of this encoding depends on the occurrences of the
  * critical chars, but statistically on binary data it can be much higher
  * than base64 for instance.
  */

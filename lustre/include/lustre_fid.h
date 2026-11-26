@@ -442,8 +442,8 @@ struct lu_client_seq {
 	struct mutex		lcs_mutex;
 
 	/*
-	 * Range of allowed for allocation sequeces. When using lu_client_seq on
-	 * clients, this contains meta-sequence range. And for servers this
+	 * Range of allowed for allocation sequences. When using lu_client_seq
+	 * on clients, this contains meta-sequence range. And for servers this
 	 * contains super-sequence range.
 	 */
 	struct lu_seq_range	lcs_space;
@@ -673,14 +673,14 @@ static inline void fid_extract_from_quota_res(struct lu_fid *glb_fid,
  * finally, when we replace ost_id with FID in data stack.
  *
  * Currently, resid from the old client, whose res[0] = object_id,
- * res[1] = object_seq, is just oposite with Metatdata
+ * res[1] = object_seq, is just opposite with Metadata
  * resid, where, res[0] = fid->f_seq, res[1] = fid->f_oid.
- * To unifiy the resid identification, we will reverse the data
+ * To unify the resid identification, we will reverse the data
  * resid to keep it same with Metadata resid, i.e.
  *
  * For resid from the old client,
  *    res[0] = objid,  res[1] = 0, still keep the original order,
- *    for compatiblity.
+ *    for compatibility.
  *
  * For new resid
  *    res will be built from normal FID directly, i.e. res[0] = f_seq,

@@ -15,7 +15,7 @@
  *
  * 1. Under DNE mode, if we do not restrict the linkEA size, and if there
  *    are too many cross-MDTs hard links to the same object, then it will
- *    casue the llog overflow.
+ *    cause the llog overflow.
  *
  * 2. Some backend has limited size for EA. For example, if without large
  *    EA enabled, the ldiskfs will make all EAs to share one (4K) EA block.
@@ -31,7 +31,7 @@ struct linkea_data {
 	 */
 	struct lu_buf		*ld_buf;
 	/**
-	 * The matched header, entry and its lenght in the EA
+	 * The matched header, entry and its length in the EA
 	 */
 	struct link_ea_header	*ld_leh;
 	struct link_ea_entry	*ld_lee;

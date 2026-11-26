@@ -131,7 +131,7 @@
 #define LDLM_FL_MATCH_LOCK               0x0000000000100000ULL // bit  20
 
 /**
- * Immediatelly cancel such locks when they block some other locks. Send
+ * Immediately cancel such locks when they block some other locks. Send
  * cancel notification to original lock holder, but expect no reply. This
  * is for clients (like liblustre) that cannot be expected to reliably
  * response to blocking AST.
