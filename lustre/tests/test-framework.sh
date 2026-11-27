@@ -4235,10 +4235,12 @@ ost_watermarks_clear_enospc() {
 	echo "set OST$ost_idx lwm back to $old_lwm, hwm back to $old_hwm"
 }
 
-# Free destroyed objects even when the MDT counters are already zero.
+# Free destroyed objects even when the MDT counters are already zero,
+# and drop the statfs data cached before the free.
 wait_delete_completed_osts() {
 	do_nodes $(osts_nodes) \
-		"$LCTL set_param -n obdfilter.*.force_sync=1 ||
+		"$LCTL set_param -n obdfilter.*.force_sync=1 \
+			obdfilter.*.statfs_refresh=1 ||
 		 $LCTL set_param -n osd*.*OS*.force_sync=1" \
 		&> /dev/null || true
 }
@@ -4482,10 +4484,15 @@ fstrim_inram_devs() {
 wait_delete_completed_statfs() {
 	local nodes=$(mdts_nodes)
 	local cmd="$LCTL get_param -n osp.*OST*.prealloc_status"
+	local refresh="$LCTL set_param -n osp.*OST*.statfs_refresh=1"
 	local maxage
 	local end
 
 	do_nodes $nodes "$cmd" 2>/dev/null | grep -q -- -28 || return 0
+	if (( MDS1_VERSION >= $(version_code 2.17.61.1) )); then
+		do_nodes $nodes "$refresh; $cmd" 2>/dev/null |
+			grep -q -- -28 || return 0
+	fi
 	maxage=$(do_nodes $nodes "$LCTL get_param -n osp.*OST*.maxage" \
 		 2>/dev/null | awk '{ print $NF }' | sort -n | tail -1)
 	end=$((SECONDS + ${maxage:-5} + 2))
