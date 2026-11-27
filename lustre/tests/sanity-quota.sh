@@ -1164,7 +1164,7 @@ test_1h() {
 	local testdir="$DIR/$tdir"
 	local testfile="$DIR/$tdir/$tfile-0"
 
-	check_fallocate_or_skip ost1 alloc # Probe for feature support
+	check_fallocate_or_skip ost1 alloc
 	check_set_fallocate_or_skip
 
 	setup_quota_test || error "setup quota failed with $?"
@@ -1672,6 +1672,65 @@ test_1l() {
 	}
 }
 run_test 1l "Async writes should not be rejected by quota with root_prj_enable"
+
+test_1m() {
+	local tfile2=$MOUNT2/$tdir/$tfile
+	local tfile=$DIR/$tdir/$tfile
+	local used
+	local fd
+	local i
+
+	(( $OST1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need OST >= 2.17.62 for LU-21323"
+
+	check_fallocate_or_skip ost1 alloc # Probe for feature support
+	check_set_fallocate_or_skip
+	mount_client $MOUNT2 || error "mount client2 failed"
+	stack_trap "umount_client $MOUNT2"
+	setup_quota_test || error "setup quota failed with $?"
+	set_ost_qtype $QTYPE || error "enable ost quota failed"
+
+	$LFS setstripe -c 1 -i 0 $DIR/$tdir || error "setstripe failed"
+	$RUNAS dd if=/dev/zero of=$tfile bs=1M count=1 oflag=sync ||
+		error "dd failed"
+	cancel_lru_locks osc
+
+	# the space written above must be charged to the creator
+	used=$(getquota -u $TSTUSR global curspace)
+	[ "$used" -ge 1000 ] || error "1MiB not charged to $TSTUSR: $used KB"
+
+	# Open the file on this mount so that the inode attributes are cached.
+	# The chown will be done from the second mount and does not update the
+	# attributes cached in this mount.
+	exec {fd}<>$tfile || error "open $tfile failed"
+	stack_trap "exec $fd<&-" EXIT
+
+	chown $TSTID2:$TSTID2 $tfile2 || error "chown $tfile2 failed"
+
+	# Wait the new owner to be synced to the OST
+	for i in $(seq 1 60); do
+		used=$(getquota -u $TSTUSR global curspace)
+		[ -n "$used" ] && [ "$used" -eq 0 ] && break
+		sleep 1
+	done
+	[ -n "$used" ] && [ "$used" -eq 0 ] ||
+		error "chown not propagated to the OST: $used KB still used"
+
+	# fallocate through the stale fd: opening the /proc/<pid>/fd path jumps
+	# to the same cached inode without revalidating its attributes, so the
+	# OST_FALLOCATE RPC still carries the old owner ids
+	fallocate -l 21MiB /proc/$BASHPID/fd/$fd || error "fallocate failed"
+	exec {fd}<&-
+
+	used=$(getquota -u $TSTUSR global curspace)
+	[ "$used" -lt 5000 ] || quota_error u $TSTUSR \
+		"stale fallocate charged the old owner: $used KB"
+
+	used=$(getquota -u $TSTUSR2 global curspace)
+	[ "$used" -ge 20000 ] || quota_error u $TSTUSR2 \
+		"new owner not charged: $used KB"
+}
+run_test 1m "fallocate via stale fd should charge quota on new owner"
 
 # test inode hardlimit
 test_2() {

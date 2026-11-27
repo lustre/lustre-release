@@ -894,7 +894,14 @@ int ofd_object_fallocate(const struct lu_env *env, struct ofd_object *fo,
 
 		restart = false;
 
-		rc = ofd_attr_handle_id(env, fo, la, 1 /* is_setattr */);
+		/*
+		 * Not a setattr: the ids sent by the client come from its
+		 * cached inode and may be stale (LU-21323).  Accept them only
+		 * to initialize a precreated object (LU-19018), never to
+		 * overwrite an already-set UID/GID.  The project ID is still
+		 * taken when the object has none yet (LU-16265).
+		 */
+		rc = ofd_attr_handle_id(env, fo, la, 0 /* !is_setattr */);
 		if (rc != 0)
 			RETURN(rc);
 
