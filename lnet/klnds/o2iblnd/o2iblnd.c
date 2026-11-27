@@ -2880,7 +2880,7 @@ kiblnd_dev_need_failover(struct kib_dev *dev, struct net *ns)
 {
 	struct rdma_cm_id *cmid;
 	struct sockaddr_storage srcaddr;
-	struct sockaddr dstaddr;
+	struct sockaddr_storage dstaddr;
 	int rc;
 
 	if (dev->ibd_hdev == NULL || /* initializing */
@@ -2909,8 +2909,9 @@ kiblnd_dev_need_failover(struct kib_dev *dev, struct net *ns)
 
 	memcpy(&srcaddr, &dev->ibd_addr, sizeof(struct sockaddr_storage));
 	memset(&dstaddr, 0, sizeof(dstaddr));
-	dstaddr.sa_family = dev->ibd_addr.ss_family;
-	rc = rdma_resolve_addr(cmid, (struct sockaddr *)&srcaddr, &dstaddr, 1);
+	dstaddr.ss_family = dev->ibd_addr.ss_family;
+	rc = rdma_resolve_addr(cmid, (struct sockaddr *)&srcaddr,
+			       (struct sockaddr *)&dstaddr, 1);
 	if (rc != 0 || cmid->device == NULL) {
 		CERROR("Failed to bind %s:%pISc to device(%p): %d\n",
 		       dev->ibd_ifname, &dev->ibd_addr,
