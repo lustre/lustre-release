@@ -180,7 +180,6 @@ struct kefa_obj_pool {
 	void *obj_arr;
 	struct list_head free_obj;
 	struct list_head free_pend_obj;	/* Objects pending to be freed */
-	atomic_t pending_work;		/* Pending list have objects on */
 	spinlock_t lock;		/* multithread lock */
 	u32 pool_size;
 	int cpt;

@@ -285,7 +285,6 @@ kefalnd_obj_pool_init(struct kefa_ni *efa_ni, struct kefa_obj_pool *pool,
 	pool->efa_ni = efa_ni;
 	pool->pool_size = pool_size;
 	pool->cpt = cpt;
-	atomic_set(&pool->pending_work, false);
 	spin_lock_init(&pool->lock);
 	INIT_LIST_HEAD(&pool->free_obj);
 	INIT_LIST_HEAD(&pool->free_pend_obj);
@@ -316,7 +315,6 @@ kefalnd_obj_pool_put_on_pend_list(struct kefa_obj_pool *pool,
 
 	spin_lock_irqsave(&pool->lock, flags);
 	list_add_tail(node, &pool->free_pend_obj);
-	atomic_set(&pool->pending_work, true);
 	spin_unlock_irqrestore(&pool->lock, flags);
 }
 
@@ -647,7 +645,7 @@ kefalnd_post_finv_failure(struct kefa_dev *efa_dev, struct kefa_qp *qp,
 }
 
 static void
-kefalnd_launch_pending_finvs(struct kefa_dev *efa_dev)
+kefalnd_retry_deferred_finvs(struct kefa_dev *efa_dev)
 {
 	struct kefa_obj_pool *fmr_pool = &efa_dev->fmr_pool;
 	struct kefa_fmr *fmr, *temp_fmr;
@@ -669,9 +667,6 @@ kefalnd_launch_pending_finvs(struct kefa_dev *efa_dev)
 		}
 	}
 
-	if (list_empty(&fmr_pool->free_pend_obj))
-		atomic_set(&fmr_pool->pending_work, false);
-
 	spin_unlock_irqrestore(&fmr_pool->lock, flags);
 }
 
@@ -690,9 +685,6 @@ kefalnd_launch_finv(struct kefa_dev *efa_dev, struct kefa_fmr *fmr)
 		kefalnd_obj_pool_put_on_pend_list(&efa_dev->fmr_pool,
 						  &fmr->list_node);
 	}
-
-	if (atomic_read(&efa_dev->fmr_pool.pending_work))
-		kefalnd_launch_pending_finvs(efa_dev);
 }
 
 static void
@@ -2161,6 +2153,9 @@ again:
 
 		if (!list_empty(&cq->efa_dev->efa_ni->deferred_work_conns))
 			kefalnd_retry_deferred_conns(cq->efa_dev->efa_ni);
+
+		if (!list_empty(&cq->efa_dev->fmr_pool.free_pend_obj))
+			kefalnd_retry_deferred_finvs(cq->efa_dev);
 
 		/* respect periodic scheduling  */
 		if (need_resched())
