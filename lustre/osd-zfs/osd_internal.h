@@ -408,6 +408,10 @@ struct osd_device {
 	struct list_head	 od_ios_list;
 	struct list_head	 od_index_backup_list;
 	struct list_head	 od_index_restore_list;
+	/* large object frees running, under osd_unlinked_free_lock */
+	struct list_head	 od_unlinked_free_link;
+	unsigned int		 od_unlinked_free_active;
+	u64			 od_unlinked_free_bytes;
 	spinlock_t		 od_lock;
 	unsigned long long	 od_readcache_max_filesize;
 

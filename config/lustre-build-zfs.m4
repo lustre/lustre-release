@@ -147,15 +147,33 @@ AC_DEFUN([LB_ZFS], [
 		AC_MSG_CHECKING([zfs file name for module symbols])
 		AS_IF([test -r $zfsobj/$SYMVERFILE], [
 			zfssym=$SYMVERFILE
-			EXTRA_SYMBOLS="$EXTRA_SYMBOLS $zfsobj/$SYMVERFILE"
+			zfssymfile=$zfsobj/$SYMVERFILE
 		], [test -r $zfsobj/module/$SYMVERFILE], [
 			zfssym=$SYMVERFILE
-			EXTRA_SYMBOLS="$EXTRA_SYMBOLS $zfsobj/module/$SYMVERFILE"
+			zfssymfile=$zfsobj/module/$SYMVERFILE
 		], [
 			zfssym="[Not found]"
 			enable_zfs=no
 		])
 		AC_MSG_RESULT([$zfssym])
+	])
+
+	AS_IF([test x$enable_zfs = xyes], [
+		EXTRA_SYMBOLS="$EXTRA_SYMBOLS $zfssymfile"
+
+		#
+		# The header declares zfs_dirty_data_max in all versions,
+		# so only the module symbols show whether ZFS exports it.
+		#
+		AC_MSG_CHECKING([if ZFS exports zfs_dirty_data_max])
+		AS_IF([grep -q -E '[[[:space:]]]zfs_dirty_data_max[[[:space:]]]' \
+		       $zfssymfile], [
+			AC_DEFINE(HAVE_ZFS_DIRTY_DATA_MAX, 1,
+				  [ZFS exports zfs_dirty_data_max])
+			AC_MSG_RESULT([yes])
+		], [
+			AC_MSG_RESULT([no])
+		])
 	])
 
 	AS_IF([test x$enable_zfs = xyes], [

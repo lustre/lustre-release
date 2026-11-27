@@ -1039,12 +1039,169 @@ out:
 	RETURN(rc);
 }
 
+/*
+ * Freeing an object dirties the L1 indirect blocks of all its data.  ZFS
+ * limits the frees and dirty data of each pool separately, to about
+ * zfs_dirty_data_max, so frees running on many pools at once can dirty more
+ * memory than the node has (LU-20276).  Estimate the indirect blocks each
+ * free dirties, and start a free only while the total for all OSDs stays
+ * within a quarter of RAM.  This bounds the frees in progress only: the
+ * blocks a free dirtied stay in memory until their txg syncs, and ZFS's own
+ * per-pool limit on dirty frees bounds those.  If no free starts or ends
+ * for a while, e.g. a pool's I/O hangs, the first waiter starts anyway, so
+ * a stuck pool cannot block the frees on all other OSDs.
+ *
+ * The caller must not hold an assigned tx on any OSD, or it could wait
+ * for a free that is waiting for that tx's txg to sync.
+ */
+static LIST_HEAD(osd_unlinked_free_list);
+static DEFINE_SPINLOCK(osd_unlinked_free_lock);
+static DECLARE_WAIT_QUEUE_HEAD(osd_unlinked_free_waitq);
+static unsigned long osd_unlinked_free_next;	/* ticket of next waiter */
+static unsigned long osd_unlinked_free_turn;	/* ticket of first waiter */
+static unsigned long osd_unlinked_free_progress; /* frees started/ended */
+#define OSD_UNLINKED_FREE_WAIT		30	/* seconds between rechecks */
+#define OSD_UNLINKED_FREE_STALLS	10	/* waits with no progress */
+
+/* bytes of L1 indirect blocks mapping the object, if none are holes */
+static u64 osd_unlinked_free_bytes(const struct lu_env *env,
+				   struct osd_device *osd, uint64_t oid)
+{
+	dmu_object_info_t *doi = &osd_oti_get(env)->oti_doi;
+
+	if (dmu_object_info(osd->od_os, oid, doi) != 0 ||
+	    doi->doi_data_block_size == 0)
+		return 0;
+
+	return div_u64(doi->doi_max_offset, doi->doi_data_block_size) *
+	       sizeof(blkptr_t);
+}
+
+static u64 osd_zfs_dirty_data_max(void)
+{
+#ifdef HAVE_ZFS_DIRTY_DATA_MAX
+	return READ_ONCE(zfs_dirty_data_max);
+#else
+	/* the default zfs_dirty_data_max, as ZFS does not export it */
+	return min_t(u64, ((u64)totalram_pages() << PAGE_SHIFT) / 10,
+		     4ULL << 30);
+#endif
+}
+
+/* frees on a suspended pool may never finish, so do not count them */
+static u64 osd_unlinked_free_used(struct osd_device *skip, u64 dirty_max)
+{
+	struct osd_device *osd;
+	u64 used = 0;
+
+	list_for_each_entry(osd, &osd_unlinked_free_list, od_unlinked_free_link)
+		if (osd != skip && !spa_suspended(dmu_objset_spa(osd->od_os)))
+			used += min(osd->od_unlinked_free_bytes, dirty_max);
+
+	return used;
+}
+
+/*
+ * If @stuck is set, it is the progress count when the waiter started to
+ * see no progress, and the free starts even over the limit if no free has
+ * started or ended since then.
+ */
+static bool osd_unlinked_free_get(struct osd_device *osd, u64 bytes,
+				  bool queued, unsigned long *ticket,
+				  const unsigned long *stuck)
+{
+	u64 limit = ((u64)totalram_pages() << PAGE_SHIFT) / 4;
+	u64 dirty_max = min(osd_zfs_dirty_data_max(), limit);
+	bool forced = false;
+	bool got = false;
+
+	spin_lock(&osd_unlinked_free_lock);
+	/*
+	 * Frees start in the order they arrived, so a large free is not
+	 * starved by smaller ones.  A free on one OSD fits by itself.
+	 */
+	if (queued ? *ticket == osd_unlinked_free_turn :
+		     osd_unlinked_free_next == osd_unlinked_free_turn) {
+		got = osd_unlinked_free_used(osd, dirty_max) +
+		      min(osd->od_unlinked_free_bytes + bytes, dirty_max) <=
+		      limit;
+		if (!got && stuck && *stuck == osd_unlinked_free_progress)
+			got = forced = true;
+	}
+	if (got) {
+		if (osd->od_unlinked_free_active++ == 0)
+			list_add(&osd->od_unlinked_free_link,
+				 &osd_unlinked_free_list);
+		osd->od_unlinked_free_bytes += bytes;
+		if (queued) {
+			osd_unlinked_free_turn++;
+			osd_unlinked_free_progress++;
+		}
+	} else if (!queued) {
+		*ticket = osd_unlinked_free_next++;
+	}
+	spin_unlock(&osd_unlinked_free_lock);
+
+	if (forced)
+		CWARN("%s: no object free started or ended in %ds, freeing %llu indirect bytes over the limit\n",
+		      osd_name(osd),
+		      OSD_UNLINKED_FREE_WAIT * OSD_UNLINKED_FREE_STALLS, bytes);
+
+	return got;
+}
+
+static void osd_unlinked_free_put(struct osd_device *osd, u64 bytes)
+{
+	spin_lock(&osd_unlinked_free_lock);
+	osd->od_unlinked_free_bytes -= bytes;
+	if (--osd->od_unlinked_free_active == 0)
+		list_del_init(&osd->od_unlinked_free_link);
+	osd_unlinked_free_progress++;
+	spin_unlock(&osd_unlinked_free_lock);
+
+	wake_up(&osd_unlinked_free_waitq);
+}
+
+static u64 osd_unlinked_free_wait(const struct lu_env *env,
+				  struct osd_device *osd, uint64_t oid)
+{
+	u64 bytes = osd_unlinked_free_bytes(env, osd, oid);
+	unsigned long ticket;
+	unsigned long progress;
+	int stalls = 0;
+
+	if (osd_unlinked_free_get(osd, bytes, false, &ticket, NULL))
+		return bytes;
+
+	CDEBUG(D_INODE, "%s: wait to free object %llu, %llu indirect bytes\n",
+	       osd_name(osd), oid, bytes);
+	progress = READ_ONCE(osd_unlinked_free_progress);
+	/* recheck periodically for a suspended or stuck pool */
+	while (!wait_event_idle_timeout(osd_unlinked_free_waitq,
+			osd_unlinked_free_get(osd, bytes, true, &ticket,
+				stalls >= OSD_UNLINKED_FREE_STALLS ?
+				&progress : NULL),
+			cfs_time_seconds(OSD_UNLINKED_FREE_WAIT))) {
+		if (READ_ONCE(osd_unlinked_free_progress) != progress) {
+			progress = READ_ONCE(osd_unlinked_free_progress);
+			stalls = 0;
+		} else if (stalls < OSD_UNLINKED_FREE_STALLS) {
+			stalls++;
+		}
+	}
+	/* the next waiter may fit as well */
+	wake_up(&osd_unlinked_free_waitq);
+
+	return bytes;
+}
+
 int osd_unlinked_object_free(const struct lu_env *env, struct osd_device *osd,
 			 uint64_t oid)
 {
 	char *key = osd_oti_get(env)->oti_str;
-	int rc;
 	dmu_tx_t *tx;
+	u64 bytes;
+	int rc;
 
 	if (osd->od_dt_dev.dd_rdonly) {
 		rc = -EROFS;
@@ -1054,7 +1211,9 @@ int osd_unlinked_object_free(const struct lu_env *env, struct osd_device *osd,
 		return rc;
 	}
 
+	bytes = osd_unlinked_free_wait(env, osd, oid);
 	rc = -dmu_free_long_range(osd->od_os, oid, 0, DMU_OBJECT_END);
+	osd_unlinked_free_put(osd, bytes);
 	if (rc != 0) {
 		CWARN("%s: Cannot truncate %llu: rc = %d\n",
 		      osd->od_svname, oid, rc);
@@ -1392,6 +1551,7 @@ static int osd_device_init0(const struct lu_env *env,
 	o->od_dt_dev.dd_ops = &osd_dt_ops;
 	sema_init(&o->od_otable_sem, 1);
 	INIT_LIST_HEAD(&o->od_ios_list);
+	INIT_LIST_HEAD(&o->od_unlinked_free_link);
 	o->od_sync_on_lseek = B_TRUE;
 
 	/* ZFS does not support reporting nonrotional status yet, so this flag
