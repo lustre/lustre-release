@@ -5362,7 +5362,7 @@ setup_nodemap_77kj() {
 			--property admin --value 1
 	do_facet mgs $LCTL nodemap_modify --name $nm \
 			--property trusted --value 1
-	wait_nm_sync $nm
+	wait_nm_sync $nm trusted_nodemap
 }
 
 cleanup_nodemap_77kj() {
