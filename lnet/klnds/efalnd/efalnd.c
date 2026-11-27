@@ -530,7 +530,33 @@ kefalnd_device_get_qp(struct kefa_dev *efa_dev)
 	return efa_dev->qps + (local_qpn % efa_dev->nqps);
 }
 
+/* Queue a connection whose pending TXs found no room on the SQ, to post
+ * them again once completions free SQ entries. The caller must not hold
+ * the connection lock.
+ */
 void
+kefalnd_conn_defer(struct kefa_conn *conn)
+{
+	struct kefa_ni *efa_ni = conn->efa_ni;
+	unsigned long flags;
+
+	spin_lock_irqsave(&efa_ni->deferred_work_lock, flags);
+	if (list_empty(&conn->deferred_work_node)) {
+		/* The list holds a reference until the connection is retried */
+		kefalnd_conn_incref(conn);
+		list_add_tail(&conn->deferred_work_node,
+			      &efa_ni->deferred_work_conns);
+	}
+	spin_unlock_irqrestore(&efa_ni->deferred_work_lock, flags);
+}
+
+/* Post the pending TXs of the connection until one fails to post.
+ *
+ * Return 0 if all were posted, or the post error. -ENOMEM means the SQ is
+ * full, and the caller should queue the connection for a retry with
+ * kefalnd_conn_defer() once it releases the connection lock.
+ */
+int
 kefalnd_conn_post_tx_locked(struct kefa_conn *conn)
 __must_hold(&conn->lock)
 {
@@ -568,19 +594,18 @@ __must_hold(&conn->lock)
 			atomic64_set(&tx->send_time, 0);
 			list_move(&tx->list_node, &conn->pend_tx);
 
-			/* TODO - TX might stay stuck on connection.
-			 * Need to trigger kefalnd_conn_post_tx_locked() from
-			 * other context.
-			 */
-			break;
+			return rc;
 		}
 	}
+
+	return 0;
 }
 
 static void
 kefalnd_launch_tx(struct kefa_conn *conn, struct kefa_tx *tx)
 {
 	unsigned long flags;
+	int rc = 0;
 
 	spin_lock_irqsave(&conn->lock, flags);
 	if (!list_empty(&tx->list_node))
@@ -598,10 +623,15 @@ kefalnd_launch_tx(struct kefa_conn *conn, struct kefa_tx *tx)
 		tx->conn = conn;
 	}
 
-	/* TODO - consider all pending connections. i.e. connection arbitration */
 	if (conn->state == KEFA_CONN_ACTIVE)
-		kefalnd_conn_post_tx_locked(conn);
+		rc = kefalnd_conn_post_tx_locked(conn);
 	spin_unlock_irqrestore(&conn->lock, flags);
+
+	/* The SQ is full, so it has completions to come that will retry the
+	 * post.
+	 */
+	if (rc == -ENOMEM)
+		kefalnd_conn_defer(conn);
 }
 
 static inline void
@@ -2020,6 +2050,35 @@ kefalnd_complete(struct kefa_ni *efa_ni, struct ib_wc *wc)
 	}
 }
 
+/* Post again the pending TXs of the connections that found the SQ full,
+ * now that completions freed SQ entries.
+ */
+static void
+kefalnd_retry_deferred_conns(struct kefa_ni *efa_ni)
+{
+	struct kefa_conn *conn, *temp_conn;
+	unsigned long flags;
+	int rc;
+
+	spin_lock_irqsave(&efa_ni->deferred_work_lock, flags);
+	list_for_each_entry_safe(conn, temp_conn, &efa_ni->deferred_work_conns,
+				 deferred_work_node) {
+		rc = 0;
+		spin_lock(&conn->lock);
+		if (conn->state == KEFA_CONN_ACTIVE)
+			rc = kefalnd_conn_post_tx_locked(conn);
+		spin_unlock(&conn->lock);
+
+		/* Still no room on the SQ, retry on the next completions */
+		if (rc == -ENOMEM)
+			continue;
+
+		list_del_init(&conn->deferred_work_node);
+		kefalnd_conn_decref(conn);
+	}
+	spin_unlock_irqrestore(&efa_ni->deferred_work_lock, flags);
+}
+
 static int
 kefalnd_scheduler(void *arg)
 {
@@ -2099,6 +2158,9 @@ again:
 
 		for (i = 0; i < cqe_cnt; i++)
 			kefalnd_complete(cq->efa_dev->efa_ni, wc + i);
+
+		if (!list_empty(&cq->efa_dev->efa_ni->deferred_work_conns))
+			kefalnd_retry_deferred_conns(cq->efa_dev->efa_ni);
 
 		/* respect periodic scheduling  */
 		if (need_resched())
@@ -2228,6 +2290,21 @@ kefalnd_dev_start_threads(struct kefa_dev *efa_dev)
 	}
 
 	return 0;
+}
+
+static void
+kefalnd_clear_deferred_conns(struct kefa_ni *efa_ni)
+{
+	struct kefa_conn *conn, *temp_conn;
+	unsigned long flags;
+
+	spin_lock_irqsave(&efa_ni->deferred_work_lock, flags);
+	list_for_each_entry_safe(conn, temp_conn, &efa_ni->deferred_work_conns,
+				 deferred_work_node) {
+		list_del_init(&conn->deferred_work_node);
+		kefalnd_conn_decref(conn);
+	}
+	spin_unlock_irqrestore(&efa_ni->deferred_work_lock, flags);
 }
 
 static u32
@@ -3239,6 +3316,7 @@ kefalnd_shutdown(struct lnet_ni *ni)
 
 	/* remove network resources - connections pools, etc */
 	kefalnd_destroy_tx_pool(efa_ni);
+	kefalnd_clear_deferred_conns(efa_ni);
 	kefalnd_destroy_all_conns(efa_ni);
 
 	/* Unbind NI from the device entry */
@@ -3312,6 +3390,8 @@ kefalnd_startup(struct lnet_ni *ni)
 	INIT_LIST_HEAD(&efa_ni->cleanup_conns);
 	INIT_LIST_HEAD(&efa_ni->deactivate_conns);
 	INIT_LIST_HEAD(&efa_ni->cm_node);
+	spin_lock_init(&efa_ni->deferred_work_lock);
+	INIT_LIST_HEAD(&efa_ni->deferred_work_conns);
 
 	kefalnd_tunables_setup(ni);
 

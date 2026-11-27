@@ -296,6 +296,8 @@ struct kefa_ni {
 	rwlock_t conn_lock;
 	struct list_head cleanup_conns;		/* conns pending cleanup by CM daemon */
 	struct kefa_peer_ni *self_peer_ni;	/* Only valid for small NID NI*/
+	spinlock_t deferred_work_lock;	/* protects deferred_work_conns */
+	struct list_head deferred_work_conns;	/* conns waiting for SQ room */
 };
 
 enum kefa_conn_state {
@@ -341,6 +343,7 @@ struct kefa_conn {
 	u64 requests;
 
 	struct list_head abort_tx;		/* Only CM iterates this list */
+	struct list_head deferred_work_node;	/* on NI deferred_work_conns */
 	struct list_head cleanup_node;		/* node on kefa_ni cleanup/deactivate list */
 	enum lnet_msg_hstatus cleanup_hstatus;
 	int cleanup_status;
@@ -468,7 +471,8 @@ void kefalnd_force_cancel_tx(struct kefa_tx *tx, enum lnet_msg_hstatus hstatus,
 void kefalnd_init_tx_protocol_msg(struct kefa_tx *tx, struct kefa_conn *conn,
 				  int type, int body_nob, u8 proto_ver);
 struct kefa_tx *kefalnd_get_idle_tx(struct kefa_ni *efa_ni);
-void kefalnd_conn_post_tx_locked(struct kefa_conn *conn);
+int kefalnd_conn_post_tx_locked(struct kefa_conn *conn);
+void kefalnd_conn_defer(struct kefa_conn *conn);
 void kefalnd_get_srcnid_from_msg(struct kefa_msg *msg, struct lnet_nid *srcnid);
 void kefalnd_get_dstnid_from_msg(struct kefa_msg *msg, struct lnet_nid *dstnid);
 

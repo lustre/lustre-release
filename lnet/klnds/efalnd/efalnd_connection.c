@@ -395,6 +395,7 @@ kefalnd_create_conn(struct kefa_ni *efa_ni, struct lnet_nid *peer_nid,
 	INIT_LIST_HEAD(&conn->pend_tx);
 	INIT_LIST_HEAD(&conn->active_tx);
 	INIT_LIST_HEAD(&conn->abort_tx);
+	INIT_LIST_HEAD(&conn->deferred_work_node);
 	INIT_LIST_HEAD(&conn->cleanup_node);
 	INIT_HLIST_NODE(&conn->ni_node);
 	spin_lock_init(&conn->lock);
@@ -716,8 +717,10 @@ kefalnd_handle_conn_req_ack(struct kefa_ni *efa_ni,
 	kefalnd_set_conn_state_locked(conn, KEFA_CONN_ACTIVE);
 
 	/* Post all pending TXs on the connection. */
-	kefalnd_conn_post_tx_locked(conn);
+	rc = kefalnd_conn_post_tx_locked(conn);
 	spin_unlock_irqrestore(&conn->lock, flags);
+	if (rc == -ENOMEM)
+		kefalnd_conn_defer(conn);
 
 	kefalnd_conn_decref(conn);
 	return 0;
