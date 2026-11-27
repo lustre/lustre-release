@@ -220,15 +220,20 @@ kefalnd_get_dev_prio(struct lnet_ni *ni, struct lnet_device_id *dev_id)
 
 static inline int kefalnd_dma_map_sg(struct kefa_dev *efa_dev,
 				     struct scatterlist *sg, int nents,
-				     enum dma_data_direction direction)
+				     enum dma_data_direction direction,
+				     bool p2p)
 {
 	int count;
 
-	count = lnet_rdma_map_sg_attrs(efa_dev->ib_dev->dma_device,
-				       sg, nents, direction);
-
-	if (count != 0)
-		return count;
+	/* GDS can report host pages as GPU pages (LU-15189), so map with
+	 * it only buffers of P2P MDs.
+	 */
+	if (p2p) {
+		count = lnet_rdma_map_sg_attrs(efa_dev->ib_dev->dma_device,
+					       sg, nents, direction);
+		if (count != 0)
+			return count;
+	}
 
 	count = ib_dma_map_sg(efa_dev->ib_dev, sg, nents, direction);
 	return count ?: -EIO;
@@ -236,14 +241,17 @@ static inline int kefalnd_dma_map_sg(struct kefa_dev *efa_dev,
 
 static inline void kefalnd_dma_unmap_sg(struct kefa_dev *efa_dev,
 					struct scatterlist *sg, int nents,
-					enum dma_data_direction direction)
+					enum dma_data_direction direction,
+					bool p2p)
 {
 	int count;
 
-	count = lnet_rdma_unmap_sg(efa_dev->ib_dev->dma_device,
-				   sg, nents, direction);
-	if (count != 0)
-		return;
+	if (p2p) {
+		count = lnet_rdma_unmap_sg(efa_dev->ib_dev->dma_device,
+					   sg, nents, direction);
+		if (count != 0)
+			return;
+	}
 
 	ib_dma_unmap_sg(efa_dev->ib_dev, sg, nents, direction);
 }
@@ -709,14 +717,15 @@ kefalnd_unmap_tx(struct kefa_tx *tx)
 
 	if (tx->nfrags) {
 		kefalnd_dma_unmap_sg(efa_dev, tx->frags, tx->nfrags,
-				     tx->dmadir);
+				     tx->dmadir, tx->p2p);
 		tx->nfrags = 0;
+		tx->p2p = false;
 	}
 }
 
 static int
 kefalnd_map_tx(struct kefa_ni *efa_ni, struct kefa_tx *tx,
-	       bool remote_access_fmr)
+	       bool remote_access_fmr, bool p2p)
 {
 	struct kefa_dev *efa_dev = efa_ni->efa_dev;
 	struct kefa_rdma_desc *rd = &tx->rdma_desc;
@@ -726,11 +735,14 @@ kefalnd_map_tx(struct kefa_ni *efa_ni, struct kefa_tx *tx,
 	u32 nob;
 	int rc;
 
+	tx->p2p = p2p;
 	tx->dmadir = remote_access_fmr ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
-	sg_nsegs = kefalnd_dma_map_sg(efa_dev, tx->frags, tx->nfrags, tx->dmadir);
+	sg_nsegs = kefalnd_dma_map_sg(efa_dev, tx->frags, tx->nfrags,
+				      tx->dmadir, tx->p2p);
 	if (unlikely(sg_nsegs < 0)) {
 		EFA_DEV_ERR(efa_dev, "Failed to DMA map TX, err %d\n", sg_nsegs);
-		return sg_nsegs;
+		rc = sg_nsegs;
+		goto failed;
 	}
 
 	for (i = 0, nob = 0; i < sg_nsegs; i++)
@@ -782,7 +794,11 @@ free_fmr:
 	kefalnd_obj_pool_free(&efa_dev->fmr_pool, &tx->fmr->list_node);
 	tx->fmr = NULL;
 unmap_dma:
-	kefalnd_dma_unmap_sg(efa_dev, tx->frags, tx->nfrags, tx->dmadir);
+	kefalnd_dma_unmap_sg(efa_dev, tx->frags, tx->nfrags, tx->dmadir,
+			     tx->p2p);
+failed:
+	tx->p2p = false;
+	tx->dmadir = DMA_BIDIRECTIONAL;
 	return rc;
 }
 
@@ -847,7 +863,7 @@ kefalnd_bio_vec_to_sgl(struct kefa_ni *efa_ni, struct scatterlist *sg,
 static int
 kefalnd_map_msg_iov(struct kefa_ni *efa_ni, struct kefa_tx *tx, int nkiov,
 		    struct bio_vec *kiov, int offset, int nob,
-		    bool remote_access_fmr)
+		    bool remote_access_fmr, bool p2p)
 {
 	int rc;
 
@@ -859,7 +875,7 @@ kefalnd_map_msg_iov(struct kefa_ni *efa_ni, struct kefa_tx *tx, int nkiov,
 	tx->nfrags = rc;
 
 	/* Map the SGs to our device */
-	rc = kefalnd_map_tx(efa_ni, tx, remote_access_fmr);
+	rc = kefalnd_map_tx(efa_ni, tx, remote_access_fmr, p2p);
 	if (likely(!rc))
 		return 0;
 
@@ -1147,7 +1163,7 @@ kefalnd_send(struct lnet_ni *ni, void *private, struct lnet_msg *lntmsg)
 		/* RDMA based flow */
 		rc = kefalnd_map_msg_iov(efa_ni, tx, msg_md->md_niov,
 					 msg_md->md_kiov, 0, msg_md->md_length,
-					 false);
+					 false, is_p2p);
 		if (rc != 0) {
 			EFA_DEV_ERR(efa_ni->efa_dev,
 				    "can't setup GET destination for peer NI[%s]. err[%d]\n",
@@ -1191,7 +1207,7 @@ kefalnd_send(struct lnet_ni *ni, void *private, struct lnet_msg *lntmsg)
 		/* RDMA based flow */
 		rc = kefalnd_map_msg_iov(efa_ni, tx, lntmsg->msg_niov,
 					 lntmsg->msg_kiov, lntmsg->msg_offset,
-					 lntmsg->msg_len, true);
+					 lntmsg->msg_len, true, is_p2p);
 		if (rc != 0) {
 			EFA_DEV_ERR(efa_ni->efa_dev,
 				    "can't setup PUT src for peer NI[%s]. err[%d]\n",
@@ -1311,7 +1327,7 @@ kefalnd_handle_putr_req(struct kefa_ni *efa_ni, struct kefa_conn *conn,
 
 	rc = kefalnd_map_msg_iov(efa_ni, tx, lntmsg->msg_niov,
 				 lntmsg->msg_kiov, lntmsg->msg_offset,
-				 nob, false);
+				 nob, false, lnet_md_is_p2p(lntmsg->msg_md));
 	if (unlikely(rc != 0)) {
 		EFA_DEV_ERR(efa_ni->efa_dev,
 			    "can't setup GET src for peer NI[%s]. err[%d]\n",
@@ -1375,7 +1391,8 @@ kefalnd_handle_getr_req(struct kefa_ni *efa_ni, struct kefa_conn *conn,
 	if (nob != 0) {
 		rc = kefalnd_map_msg_iov(efa_ni, tx, lntmsg->msg_niov,
 					 lntmsg->msg_kiov, lntmsg->msg_offset,
-					 nob, true);
+					 nob, true,
+					 lnet_md_is_p2p(lntmsg->msg_md));
 		if (rc != 0) {
 			EFA_DEV_ERR(efa_ni->efa_dev,
 				    "can't setup GET src for peer NI[%s]. err[%d]\n",

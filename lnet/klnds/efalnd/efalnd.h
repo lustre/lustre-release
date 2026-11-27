@@ -271,6 +271,7 @@ struct kefa_tx {
 	struct scatterlist *frags;	/* mapped buffer fragments */
 	struct kefa_rdma_desc rdma_desc;/* rdma descriptor to read/write */
 	enum dma_data_direction dmadir;
+	bool p2p;			/* buffer is P2P (GPU) memory */
 	atomic_t ref_cnt;		/* track sends and completions */
 	atomic_t resp_id;
 	u32 resp_counter;		/* response counter, incremented per request */
