@@ -1933,16 +1933,21 @@ struct fiemap_state {
 	bool			fs_enough;	/* enough for this call */
 };
 
-static int fiemap_unknown(struct fiemap_state *fs, u64 obd_start, u64 obd_end)
+/*
+ * If the OST is inactive, or the layout is not supported or available, then
+ * report the range as one extent with the UNKNOWN flag.
+ */
+static int fiemap_unknown(struct fiemap_state *fs, struct fiemap *fiemap,
+			  u64 obd_start, u64 obd_end)
 {
-	/* If OST is inactive or layout is not supported or available
-	 * then return extent with UNKNOWN flag.
-	 */
-	fs->fs_fm->fm_mapped_extents = 1;
-	if (fs->fs_fm->fm_extent_count) {
-		fs->fs_fm->fm_extents[0].fe_logical = obd_start;
-		fs->fs_fm->fm_extents[0].fe_length = obd_end - obd_start + 1;
-		fs->fs_fm->fm_extents[0].fe_flags |= FIEMAP_EXTENT_UNKNOWN;
+	struct fiemap_extent *fe = &fs->fs_fm->fm_extents[0];
+
+	/* fs_fm has no room for an extent for a count-only request */
+	if (fiemap->fm_extent_count) {
+		memset(fe, 0, sizeof(*fe));
+		fe->fe_logical = obd_start;
+		fe->fe_length = obd_end - obd_start + 1;
+		fe->fe_flags = FIEMAP_EXTENT_UNKNOWN;
 	}
 	fs->fs_device_done = true;
 	return 1;
@@ -1964,6 +1969,7 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 	u64 len_mapped_single_call;
 	u64 obd_start;
 	u64 obd_end;
+	unsigned int req_count;
 	unsigned int ext_count;
 	int devnr = 0;
 	int rc = 0;
@@ -1989,7 +1995,7 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 	len_mapped_single_call = 0;
 
 	if (lo->lo_type != LLT_COMP || !lle->lle_valid) {
-		ext_count = fiemap_unknown(fs, obd_start, obd_end);
+		ext_count = fiemap_unknown(fs, fiemap, obd_start, obd_end);
 		GOTO(out_unknown, rc = -EOPNOTSUPP);
 	}
 
@@ -2014,7 +2020,8 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 			RETURN(-EINVAL);
 		tgt = lov_tgt(lov, devnr);
 		if (!tgt || !tgt->ltd_active) {
-			ext_count = fiemap_unknown(fs, obd_start, obd_end);
+			ext_count = fiemap_unknown(fs, fiemap, obd_start,
+						   obd_end);
 			GOTO(out_unknown, rc = -ENODEV);
 		}
 		break;
@@ -2030,7 +2037,7 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 		break;
 	}
 	default:
-		ext_count = fiemap_unknown(fs, obd_start, obd_end);
+		ext_count = fiemap_unknown(fs, fiemap, obd_start, obd_end);
 		GOTO(out_unknown, rc = -EOPNOTSUPP);
 	}
 
@@ -2056,7 +2063,8 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 		 * to see whether we coincidentally finished all available
 		 * extent map, so that FIEMAP_EXTENT_LAST would be set.
 		 */
-		fsm->fm_extent_count = fs->fs_enough ? 1 : fs->fs_cnt_need;
+		req_count = fs->fs_enough ? 1 : fs->fs_cnt_need;
+		fsm->fm_extent_count = req_count;
 		fsm->fm_mapped_extents = 0;
 		fsm->fm_flags = fiemap->fm_flags;
 		fsm->fm_start = obd_start;
@@ -2066,10 +2074,23 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 		rc = cl_object_fiemap(env, subobj, fmkey, fsm, buflen);
 		if (rc) {
 			/* Can we report as UNKNOWN all subdev error? */
-			ext_count = fiemap_unknown(fs, obd_start, obd_end);
+			ext_count = fiemap_unknown(fs, fiemap, obd_start,
+						   obd_end);
 			GOTO(out_unknown, rc);
 		}
+		/*
+		 * Only req_count extents fit in fsm and in @fiemap, whatever
+		 * the reply says (LU-19463).  A count-only request gets just
+		 * the number of extents.
+		 */
 		ext_count = fsm->fm_mapped_extents;
+		if (fiemap->fm_extent_count > 0 && ext_count > req_count) {
+			CDEBUG(D_INODE,
+			       DFID": stripe %d mapped %u > %u extents\n",
+			       PFID(lu_object_fid(&obj->co_lu)), stripeno,
+			       ext_count, req_count);
+			ext_count = req_count;
+		}
 		if (ext_count == 0) {
 			fs->fs_device_done = true;
 			/* If last stripe has hold at the end,
@@ -2080,13 +2101,14 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 				RETURN(0);
 			}
 			break;
-		} else if (fs->fs_enough) {
-			/*
-			 * We've collected enough extents and there are
-			 * more extents after it.
-			 */
-			RETURN(0);
 		}
+out_unknown:
+		/*
+		 * We've collected enough extents and there are more extents
+		 * after them, for which @fiemap has no room.
+		 */
+		if (fs->fs_enough)
+			RETURN(0);
 
 		/* If we just need num of extents, got to next device */
 		if (fiemap->fm_extent_count == 0) {
@@ -2114,7 +2136,6 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 				    stripeno) >= fmkey->lfik_oa.o_size) {
 			fs->fs_device_done = true;
 		}
-out_unknown:
 		fiemap_prepare_and_copy_exts(fiemap, fm_ext, devnr,
 					     ext_count, fs->fs_cur_extent,
 					     stripe_last + stripeno);

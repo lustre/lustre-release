@@ -303,6 +303,9 @@ static int osc_object_fiemap(const struct lu_env *env, struct cl_object *obj,
 	}
 
 skip_locking:
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(OSC_FIEMAP_ERR)))
+		GOTO(drop_lock, rc = -EIO);
+
 	req = ptlrpc_request_alloc(class_exp2cliimp(exp),
 				   &RQF_OST_GET_INFO_FIEMAP);
 	if (req == NULL)
@@ -335,6 +338,10 @@ skip_locking:
 		GOTO(fini_req, rc = -EPROTO);
 
 	memcpy(fiemap, reply, *buflen);
+	/* a reply that maps more extents than the request asked for */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(OSC_FIEMAP_EXTRA)) &&
+	    fiemap->fm_extent_count)
+		fiemap->fm_mapped_extents = fiemap->fm_extent_count + 1;
 fini_req:
 	ptlrpc_req_put(req);
 drop_lock:

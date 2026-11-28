@@ -63,7 +63,7 @@ char usage[] =
 "	 G gid get grouplock\n"
 "	 H[num] create HSM released file with num stripes\n"
 "	 i  random fadvise\n"
-"	 I  fiemap\n"
+"	 I[num] fiemap [optional number of extents, default all]\n"
 "	 J  madvise(MADV_HUGEPAGE)\n"
 "	 K  link path to filename\n"
 "	 l  symlink filename to path\n"
@@ -223,15 +223,32 @@ out_closedir:
 	return rc;
 }
 
-static int do_fiemap(int fd)
+static void print_fiemap(struct fiemap *pf)
+{
+	struct fiemap_extent *fe;
+	unsigned int e;
+
+	for (e = 0; e < pf->fm_mapped_extents; e++) {
+		fe = &pf->fm_extents[e];
+		printf("extent %u: logical %llu length %llu flags %#x\n", e,
+		       (unsigned long long)fe->fe_logical,
+		       (unsigned long long)fe->fe_length, fe->fe_flags);
+	}
+}
+
+/*
+ * Map @count extents, or with @count == 0 get the number of extents first and
+ * then map them all.  If @verbose, print the extents.
+ */
+static int do_fiemap(int fd, unsigned int count, int verbose)
 {
 	struct fiemap *pf;
-	int extents;
+	unsigned int extents;
 	int save_errno;
 	int i;
 
-	extents = 0;
-	for (i = 0; i < 2; i++) {
+	extents = count;
+	for (i = count ? 1 : 0; i < 2; i++) {
 		if ((pf = malloc(sizeof(struct fiemap) +
 			extents * sizeof(struct fiemap_extent))) == NULL) {
 			perror("malloc failed");
@@ -250,6 +267,14 @@ static int do_fiemap(int fd)
 				perror("fiemap failed");
 			exit(save_errno);
 		}
+		/* pf has no room for more, so the kernel wrote past its end */
+		if (i == 1 && extents && pf->fm_mapped_extents > extents) {
+			fprintf(stderr, "fiemap mapped %u > %u extents\n",
+				pf->fm_mapped_extents, extents);
+			exit(EOVERFLOW);
+		}
+		if (i == 1 && extents && verbose)
+			print_fiemap(pf);
 		extents = pf->fm_mapped_extents;
 		free(pf);
 	}
@@ -505,7 +530,8 @@ int main(int argc, char **argv)
 			rc = fd;
 			break;
 		case 'I':
-			do_fiemap(fd);
+			len = strtoul(commands + 1, &endptr, 10);
+			do_fiemap(fd, len, verbose);
 			break;
 		case 'i':
 			rc = posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);

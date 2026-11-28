@@ -7369,6 +7369,15 @@ static int ll_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
 
 	rc = ll_do_fiemap(inode, fiemap, num_bytes);
 
+	/* a lower layer mapping more extents wrote past @fiemap (LU-19463) */
+	if (extent_count > 0 && fiemap->fm_mapped_extents > extent_count) {
+		rc = -EIO;
+		CERROR("%s: FIEMAP of "DFID" mapped %u > %u extents: rc = %d\n",
+		       ll_i2sbi(inode)->ll_fsname, PFID(ll_inode2fid(inode)),
+		       fiemap->fm_mapped_extents, extent_count, rc);
+		GOTO(out, rc);
+	}
+
 	if (IS_ENCRYPTED(inode) && extent_count > 0) {
 		int i;
 

@@ -1,0 +1,63 @@
+# ---
+# summary: FIEMAP never maps more extents than the buffer holds
+# jira: LU-19463
+# description: >
+#   lov_object_fiemap() trusted the extent count of each OST reply, and
+#   it added an UNKNOWN extent for an OST error or an inactive OST even
+#   when the user buffer was full or only the extents were counted.  It
+#   then wrote past the FIEMAP buffer, and ll_fiemap() copied out more
+#   extents than the buffer holds, which CONFIG_HARDENED_USERCOPY
+#   reports as a kernel BUG.  Map one extent of a file with two while
+#   the next OST request fails, or while the OST reply claims one extent
+#   too many, and count the extents of a file on an inactive OST.
+# keywords: [lov, osc, llite, fiemap]
+# duration: 5
+# requires:
+#   ost1_fstype: [ldiskfs]
+#   reason: FIEMAP unimplemented on ZFS (LU-1941)
+# modifies: [fail_loc, tunables]
+# observes: []
+# ...
+
+test_130k() {
+	local file=$DIR/$tfile
+	local flags
+	local osc
+	local out
+
+	[[ $(getconf LONG_BIT) == 64 ]] ||
+		skip "named fail_loc needs a 64-bit kernel"
+
+	$LFS setstripe -c 1 -i 0 $file || error "setstripe $file failed"
+	stack_trap "rm -f $file"
+	# two data extents with a hole between them
+	dd if=/dev/zero of=$file bs=1M count=1 status=none ||
+		error "first write to $file failed"
+	dd if=/dev/zero of=$file bs=1M count=1 seek=2 conv=notrunc,fsync \
+		status=none || error "second write to $file failed"
+
+	# the OST request after the first extent filled the buffer fails
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+	$LCTL set_param fail_loc=OSC_FIEMAP_ERR,once,skip fail_val=1 ||
+		error "set fail_loc=OSC_FIEMAP_ERR failed"
+	$MULTIOP $file oI1c || error "FIEMAP with OST error failed"
+
+	# each OST reply maps one extent more than requested
+	$LCTL set_param fail_loc=OSC_FIEMAP_EXTRA fail_val=0 ||
+		error "set fail_loc=OSC_FIEMAP_EXTRA failed"
+	$MULTIOP $file oI1c || error "FIEMAP with extra extent failed"
+	$MULTIOP $file oIc || error "FIEMAP of all with extra extent failed"
+	$LCTL set_param fail_loc=0
+
+	# an inactive OST is mapped as one UNKNOWN extent, also when the
+	# extents are only counted
+	osc=osc.$FSNAME-OST0000-osc-$($LFS getname -i $DIR)
+	$LCTL set_param $osc.active=0 || error "deactivate $osc failed"
+	stack_trap "$LCTL set_param $osc.active=1;
+		    wait_import_state '(FULL|IDLE)' $osc.ost_server_uuid"
+	out=$($MULTIOP $file ovIc) || error "FIEMAP with inactive OST failed"
+	echo "$out"
+	#define FIEMAP_EXTENT_UNKNOWN	0x00000002
+	flags=$(awk '/^extent 0:/ { print $NF }' <<< "$out")
+	(( flags & 0x2 )) || error "extent 0 flags '$flags' without UNKNOWN"
+}
