@@ -1,0 +1,107 @@
+# ---
+# summary: blocks of deleted OST llogs are revoked in the journal
+# jira: LU-21146
+# description: >
+#   The OSD writes local files such as llogs through the journal, so
+#   ldiskfs must add a revoke record for each of their blocks that it
+#   frees.  Without one, journal replay after a crash writes the old
+#   llog data over the block once it is reused, e.g. for file data
+#   (LU-13416).  Linux 6.16 to 6.18 ignored the journal data flag for
+#   new files whose mapping allows large folios, so their blocks were
+#   freed without revoke records (LU-21146).
+#
+#   At mount, the MGC copies the config llogs of the target through a
+#   temporary llog that it deletes again.  After a remount of ost1,
+#   check that no block in the journal is free without a revoke.
+# keywords: [osd-ldiskfs, ldiskfs, llog, recovery]
+# duration: 20
+# requires:
+#   ost1_fstype: [ldiskfs]
+#   ost1_version: 2.17.62.63
+#   client_version: 2.17.62.63
+#   reason: revoke records for blocks of deleted local files
+# modifies: [mount]
+# observes: []
+# ...
+
+# Write to OUTFILE the blocks that journal replay on FACET would write
+# although they are free: logged before the bitmaps were read, with no
+# revoke record in the same or a later transaction.  Fail the test if the
+# journal has no revoke records at all.
+# Usage: sub_test_20_unrevoked FACET OUTFILE
+sub_test_20_unrevoked() {
+	local facet=$1
+	local out=$2
+	local tmp=$TMP/$tfile.$facet
+	local param
+	local dev
+
+	# use the mounted device: it shares the page cache with ldiskfs
+	param=osd-ldiskfs.$(facet_svc $facet).mntdev
+	dev=$(do_facet $facet "$LCTL get_param -n $param") ||
+		error "get_param $param failed"
+	stack_trap "rm -f $tmp.*"
+
+	# Read the bitmaps between two journal dumps.  A block that is
+	# logged in the first dump and free in the bitmaps was freed before
+	# the second dump, so its revoke record must be in the second one.
+	do_facet $facet "sync; $DEBUGFS -c -R 'logdump -a' $dev" \
+		> $tmp.j1 2>&1 || error "logdump $dev failed"
+	do_facet $facet "$DUMPE2FS $dev" > $tmp.bitmaps 2>/dev/null ||
+		error "dumpe2fs $dev failed"
+	do_facet $facet "sync; $DEBUGFS -c -R 'logdump -a' $dev" \
+		> $tmp.j2 2>&1 || error "logdump $dev failed"
+
+	awk 'FILENAME == ARGV[1] && /^Found expected sequence / {
+		last = $4 + 0
+	}
+	FILENAME == ARGV[2] && /^  Free blocks: [0-9]/ {
+		sub(/^  Free blocks: /, "")
+		n = split($0, range, ", ")
+		for (i = 1; i <= n; i++) {
+			if (split(range[i], end, "-") == 1)
+				end[2] = end[1]
+			lo[++nfree] = end[1] + 0
+			hi[nfree] = end[2] + 0
+		}
+	}
+	FILENAME == ARGV[3] && /^Dumping (descriptor|revoke) block, / {
+		seq = $5 + 0
+	}
+	FILENAME == ARGV[3] && /^  FS block [0-9]+ logged at / {
+		logged[$3] = seq
+	}
+	FILENAME == ARGV[3] && /^  Revoke FS block [0-9]+/ {
+		revoked[$4] = seq
+		nrevoked++
+	}
+	END {
+		for (b in logged) {
+			if (logged[b] > last ||
+			    (b in revoked && revoked[b] >= logged[b]))
+				continue
+			for (i = 1; i <= nfree; i++) {
+				if (b + 0 >= lo[i] && b + 0 <= hi[i]) {
+					print b
+					break
+				}
+			}
+		}
+		exit nrevoked == 0
+	}' $tmp.j1 $tmp.bitmaps $tmp.j2 > $out ||
+		error "no revoke records in the $facet journal"
+}
+
+test_20() {
+	local out=$TMP/$tfile.blocks
+	local -a blocks
+
+	stack_trap "rm -f $out"
+	# the remount creates and deletes temporary config llogs on ost1
+	fail ost1
+
+	sub_test_20_unrevoked ost1 $out
+	mapfile -t blocks < $out
+	(( ${#blocks[@]} == 0 )) ||
+		error "${#blocks[@]} unrevoked free blocks: ${blocks[*]:0:20}"
+}

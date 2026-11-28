@@ -1379,6 +1379,7 @@ int osd_calc_bkmap_credits(struct super_block *sb, struct inode *inode,
 			   const loff_t size, const loff_t pos,
 			   const int blocks);
 
+bool osd_set_journal_data(struct inode *inode);
 int osd_ldiskfs_read(struct inode *inode, void *buf, int size, loff_t *offs);
 int osd_ldiskfs_write(struct osd_device *osd, struct inode *inode, void *buf,
 		      int bufsize, int write_NUL, loff_t *offs,

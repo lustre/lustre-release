@@ -2538,8 +2538,8 @@ static void osd_object_delete(const struct lu_env *env, struct lu_object *l)
 		obj->oo_on_orphan_list = 0;
 	}
 
-	if (osd_has_index(obj) &&  obj->oo_dt.do_index_ops == &osd_index_iam_ops)
-		ldiskfs_set_inode_flag(inode, LDISKFS_INODE_JOURNAL_DATA);
+	if (osd_has_index(obj) && obj->oo_dt.do_index_ops == &osd_index_iam_ops)
+		osd_set_journal_data(inode);
 
 	uid = i_uid_read(inode);
 	gid = i_gid_read(inode);

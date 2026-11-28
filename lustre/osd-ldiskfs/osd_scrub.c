@@ -2779,7 +2779,7 @@ int osd_scrub_setup(const struct lu_env *env, struct osd_device *dev,
 	}
 
 	inode = file_inode(filp);
-	ldiskfs_set_inode_flag(inode, LDISKFS_INODE_JOURNAL_DATA);
+	osd_set_journal_data(inode);
 	if (!dev->od_dt_dev.dd_rdonly) {
 		/* 'What the @fid is' is not imporatant, because the object
 		 * has no OI mapping, and only is visible inside the OSD.*/

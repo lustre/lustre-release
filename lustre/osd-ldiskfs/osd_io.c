@@ -2212,6 +2212,46 @@ static struct buffer_head *osd_brm_getblk(handle_t *handle,
 	return bh;
 }
 
+/**
+ * osd_set_journal_data() - mark an inode whose data the OSD journals
+ * @inode: inode of a file written through the journal
+ *
+ * The OSD writes local files (llogs, last_rcvd, IAM indexes) through the
+ * journal.  When their blocks are freed, ldiskfs must add revoke records,
+ * or journal replay can write old data over a block that was reused
+ * (LU-13416).  It does that only if ldiskfs_should_journal_data(), so set
+ * LDISKFS_INODE_JOURNAL_DATA on the inode.
+ *
+ * Linux 6.16 to 6.18 ignore this flag if the mapping allows large folios,
+ * which ldiskfs allows when it creates or loads a regular file without the
+ * flag.  Limit the mapping to its minimum folio order, as ldiskfs itself
+ * does for journalled files since Linux 6.19 (LU-21146).  The OSD writes
+ * these files through block device buffers, not their page cache, so this
+ * is safe on an inode in use.  Then make a_ops match the journal mode
+ * (LU-19862).
+ *
+ * Return: %true if the flag was not set before
+ */
+bool osd_set_journal_data(struct inode *inode)
+{
+	struct address_space *mapping = inode->i_mapping;
+	unsigned int order;
+
+	if (test_and_set_bit(LDISKFS_INODE_JOURNAL_DATA,
+			     &LDISKFS_I(inode)->i_flags))
+		return false;
+
+	/* ldiskfs ignores the flag and has no data a_ops for other types */
+	if (!S_ISREG(inode->i_mode))
+		return true;
+
+	order = mapping_min_folio_order(mapping);
+	mapping_set_folio_order_range(mapping, order, order);
+	ldiskfs_set_aops(inode);
+
+	return true;
+}
+
 static int osd_ldiskfs_write_fast(struct osd_object *o,  void *buf, int bufsize,
 				  loff_t *offs, handle_t *handle)
 {
@@ -2224,11 +2264,7 @@ static int osd_ldiskfs_write_fast(struct osd_object *o,  void *buf, int bufsize,
 	loff_t offset = *offs;
 	int rc, dirty_inode;
 
-	/* only the first flag-set matters */
-	dirty_inode = !test_and_set_bit(LDISKFS_INODE_JOURNAL_DATA,
-					&ei->i_flags);
-	if (dirty_inode)
-		ldiskfs_set_aops(inode);
+	dirty_inode = osd_set_journal_data(inode);
 
 	rc = osd_attach_jinode(inode);
 	if (rc)
@@ -2321,11 +2357,7 @@ int osd_ldiskfs_write(struct osd_device *osd, struct inode *inode, void *buf,
 		++bufsize;
 	}
 
-	/* only the first flag-set matters */
-	dirty_inode = !test_and_set_bit(LDISKFS_INODE_JOURNAL_DATA,
-				       &ei->i_flags);
-	if (dirty_inode)
-		ldiskfs_set_aops(inode);
+	dirty_inode = osd_set_journal_data(inode);
 
 	/* sparse checking is racy, but sparse is very rare case, leave as is */
 	sparse = (new_size > 0 && (inode->i_blocks >> (inode->i_blkbits - 9)) <
