@@ -1,0 +1,97 @@
+# ---
+# summary: hybrid IO leaves unaligned IO buffered without unaligned DIO
+# jira: LU-21034
+# description: >
+#   Hybrid IO must not switch an unaligned buffered IO to DIO when
+#   unaligned DIO is not available, because llite.*.unaligned_dio is off
+#   or an OST does not support it (2.15 servers).  Such an IO failed
+#   with EINVAL, or was redone as buffered IO and flushed in the same
+#   call, which is slower than buffered IO and hung 2.17.0 clients.
+#   Aligned IO at the hybrid thresholds is still switched to DIO.
+# keywords: [llite, dio, hybrid_io, interop]
+# duration: 10
+# modifies: [tunables]
+# observes: [stats]
+# ...
+
+# sub_test_119la_stat NAME: print the sum of llite stats counter NAME
+sub_test_119la_stat() {
+	$LCTL get_param -n llite.*.stats |
+		awk -v name=$1 '$1 == name { sum += $2 } END { print sum + 0 }'
+}
+
+# sub_test_119la MODE FILE BS: write and read FILE in BS sized IOs, which
+# hybrid IO switches to DIO only when page aligned.  MODE names the case.
+sub_test_119la() {
+	local mode=$1
+	local file=$2
+	local bs=$3
+	local count
+
+	$LCTL set_param -n llite.*.stats=clear
+
+	# aligned writes are switched to DIO
+	dd if=/dev/zero of=$file bs=$bs count=2 status=none ||
+		error "$mode: aligned write failed"
+	count=$(sub_test_119la_stat hybrid_writesize_switch)
+	(( count == 2 )) || error "$mode: $count aligned writes switched, not 2"
+
+	# an unaligned write stays buffered, and used to fail with EINVAL
+	dd if=/dev/zero of=$file bs=$bs count=1 seek=$((bs + 1000)) \
+		oflag=seek_bytes conv=notrunc status=none ||
+		error "$mode: unaligned write failed"
+	count=$(sub_test_119la_stat hybrid_writesize_switch)
+	(( count == 2 )) || error "$mode: unaligned write switched to DIO"
+
+	# so does an append at the unaligned end of file it left
+	dd if=/dev/zero of=$file bs=$bs count=1 oflag=append conv=notrunc \
+		status=none || error "$mode: unaligned append failed"
+	count=$(sub_test_119la_stat hybrid_writesize_switch)
+	(( count == 2 )) || error "$mode: unaligned append switched to DIO"
+
+	# reads likewise, from the OST rather than the page cache
+	cancel_lru_locks osc
+	dd if=$file of=/dev/null bs=$bs count=1 status=none ||
+		error "$mode: aligned read failed"
+	count=$(sub_test_119la_stat hybrid_readsize_switch)
+	(( count == 1 )) || error "$mode: $count aligned reads switched, not 1"
+
+	cancel_lru_locks osc
+	dd if=$file of=/dev/null bs=$bs count=1 skip=1000 iflag=skip_bytes \
+		status=none || error "$mode: unaligned read failed"
+	count=$(sub_test_119la_stat hybrid_readsize_switch)
+	(( count == 1 )) || error "$mode: unaligned read switched to DIO"
+}
+
+test_119la() {
+	local wthresh=$($LCTL get_param -n \
+			llite.*.hybrid_io_write_threshold_bytes | head -n1)
+	local rthresh=$($LCTL get_param -n \
+			llite.*.hybrid_io_read_threshold_bytes | head -n1)
+	local bs=$((wthresh > rthresh ? wthresh : rthresh))
+	local hybrid=$($LCTL get_param -n llite.*.hybrid_io | head -n1)
+	local udio=$($LCTL get_param -n llite.*.unaligned_dio | head -n1)
+	local file=$DIR/$tfile
+
+	stack_trap "rm -f $file"
+	stack_trap "$LCTL set_param -n llite.*.hybrid_io=$hybrid"
+	stack_trap "$LCTL set_param -n llite.*.unaligned_dio=$udio"
+	$LCTL set_param llite.*.hybrid_io=1 || error "set hybrid_io=1 failed"
+	$LFS setstripe -c 1 -i 0 $file || error "setstripe $file failed"
+
+	# unaligned DIO turned off on the client
+	$LCTL set_param llite.*.unaligned_dio=0 ||
+		error "set unaligned_dio=0 failed"
+	sub_test_119la "unaligned_dio=0" $file $bs
+
+	# OSTs without unaligned DIO support
+	$LCTL set_param llite.*.unaligned_dio=1 ||
+		error "set unaligned_dio=1 failed"
+	if unaligned_dio; then
+		echo "OSTs support unaligned DIO, skip that case"
+		return 0
+	fi
+	$LCTL get_param -n llite.*.sbi_flags | grep -q ost_no_unaligned_dio ||
+		error "ost_no_unaligned_dio not in sbi_flags"
+	sub_test_119la "OST without unaligned DIO" $file $bs
+}

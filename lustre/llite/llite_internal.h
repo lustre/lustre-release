@@ -866,6 +866,7 @@ enum ll_sbi_flags {
 	LL_SBI_HYBRID_IO,		/* allow BIO as DIO */
 	LL_SBI_LAYOUT_LOCK,		/* layout lock support */
 	LL_SBI_NOROOTSQUASH,		/* do not apply root squash */
+	LL_SBI_OST_NO_UNALIGNED_DIO,	/* an OST without unaligned DIO */
 	LL_SBI_PARALLEL_DIO,		/* parallel (async) O_DIRECT RPCs */
 	LL_SBI_TINY_WRITE,		/* tiny write support */
 	LL_SBI_UNALIGNED_DIO,		/* unaligned DIO */

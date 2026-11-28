@@ -2321,6 +2321,19 @@ ll_hybrid_bio_dio_switch_check(struct file *file, struct kiocb *iocb,
 	}
 
 out:
+	/* Without unaligned DIO, on this client or on some OST, an unaligned
+	 * DIO fails with -EINVAL or is redone as buffered IO and flushed in
+	 * the same call, slower than buffered IO, so leave it buffered.  The
+	 * offset of an append is not known yet.
+	 */
+	if (dio_switch &&
+	    (!ll_sbi_has_unaligned_dio(sbi) ||
+	     test_bit(LL_SBI_OST_NO_UNALIGNED_DIO, sbi->ll_flags)) &&
+	    ((iot == CIT_WRITE && iocb->ki_flags & IOCB_APPEND) ||
+	     iocb->ki_pos & ~PAGE_MASK || ll_iov_iter_is_unaligned(iter))) {
+		op = LPROC_LL_HYBRID_NOSWITCH;
+		dio_switch = false;
+	}
 	ll_stats_ops_tally(sbi, op, 1);
 	RETURN(dio_switch);
 }

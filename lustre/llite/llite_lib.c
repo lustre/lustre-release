@@ -378,13 +378,18 @@ out_gssiam:
 #define LL_ZFS_OST_MAXBYTES	(1ULL << 60)
 
 /**
- * ll_hybrid_io_check_ost() - turn hybrid IO off by default for a ZFS OST
+ * ll_hybrid_io_check_ost() - adapt hybrid IO to an OST that has connected
  * @sbi: client super block info
  * @osc: OSC device that has just connected
  *
+ * An OST without unaligned DIO support cannot take an unaligned DIO, so
+ * note that hybrid IO must leave unaligned IO buffered until the next
+ * mount (LU-21034).
+ *
  * Each direct write RPC to a ZFS OST forces a transaction group sync, so
  * hybrid IO is far slower there than the buffered IO it replaces
- * (LU-21016). A value set through llite.*.hybrid_io is left alone.
+ * (LU-21016), and is turned off by default. A value set through
+ * llite.*.hybrid_io is left alone.
  */
 static void ll_hybrid_io_check_ost(struct ll_sb_info *sbi,
 				   struct obd_device *osc)
@@ -392,6 +397,9 @@ static void ll_hybrid_io_check_ost(struct ll_sb_info *sbi,
 	struct obd_connect_data *ocd;
 
 	ocd = &osc->u.cli.cl_import->imp_connect_data;
+	if (!obd_connect_has_unaligned_dio(ocd))
+		set_bit(LL_SBI_OST_NO_UNALIGNED_DIO, sbi->ll_flags);
+
 	if (!(ocd->ocd_connect_flags & OBD_CONNECT_MAXBYTES) ||
 	    ocd->ocd_maxbytes < LL_ZFS_OST_MAXBYTES)
 		return;
@@ -1028,14 +1036,6 @@ retry_connect:
 		LCONSOLE_WARN("Test dummy encryption mode enabled\n");
 	}
 
-	/* If unaligned DIO is not supported, hybrid IO will result in EINVAL,
-	 * so turn hybrid IO off by default.  If the user turns it back on, they
-	 * will get EINVAL, but should be able to figure out the cause.
-	 */
-	if (test_bit(LL_SBI_HYBRID_IO, sbi->ll_flags) &&
-	    !obd_connect_has_unaligned_dio(&sbi->ll_dt_obd->u.lov.lov_ocd))
-		clear_bit(LL_SBI_HYBRID_IO, sbi->ll_flags);
-
 	sbi->ll_dt_exp->exp_connect_data = *data;
 
 	mutex_lock(&sbi->ll_lco.lco_lock);
@@ -1412,6 +1412,7 @@ static const match_table_t ll_sbi_flags_name = {
 	{LL_SBI_HYBRID_IO,		"hybrid_io"},
 	{LL_SBI_LAYOUT_LOCK,		"layout"},
 	{LL_SBI_NOROOTSQUASH,		"norootsquash"},
+	{LL_SBI_OST_NO_UNALIGNED_DIO,	"ost_no_unaligned_dio"},
 	{LL_SBI_PARALLEL_DIO,		"parallel_dio"},
 	{LL_SBI_TINY_WRITE,		"tiny_write"},
 	{LL_SBI_UNALIGNED_DIO,		"unaligned_dio"},
