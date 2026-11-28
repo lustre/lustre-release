@@ -1971,6 +1971,7 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 	u64 obd_end;
 	unsigned int req_count;
 	unsigned int ext_count;
+	bool ndelay = false;
 	int devnr = 0;
 	int rc = 0;
 
@@ -2024,6 +2025,11 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 						   obd_end);
 			GOTO(out_unknown, rc = -ENODEV);
 		}
+		/* The data of the stripe can be read from parity or another
+		 * mirror while its OST is unavailable, so report its extent
+		 * as UNKNOWN rather than wait for the OST (LU-20960).
+		 */
+		ndelay = lov_comp_is_redundant(lo, index);
 		break;
 	}
 	case LOV_PATTERN_MDT:
@@ -2071,7 +2077,7 @@ static int fiemap_for_stripe(const struct lu_env *env, struct cl_object *obj,
 		fsm->fm_flags &= ~FIEMAP_FLAG_DEVICE_ORDER;
 		fmkey->lfik_fiemap = *fsm;
 		*buflen = fiemap_count_to_size(fsm->fm_extent_count);
-		rc = cl_object_fiemap(env, subobj, fmkey, fsm, buflen);
+		rc = cl_object_fiemap(env, subobj, fmkey, fsm, buflen, ndelay);
 		if (rc) {
 			/* Can we report as UNKNOWN all subdev error? */
 			ext_count = fiemap_unknown(fs, fiemap, obd_start,
@@ -2159,6 +2165,7 @@ out_unknown:
  * @fiemap: fiemap buffer holding retrived map extents [out]
  * @buflen: max buffer length of @fiemap, when iterate each OST, it is used
  *          to limit max map needed [in/out]
+ * @ndelay: ignored, fiemap_for_stripe() decides for each stripe
  *
  * Break down the FIEMAP request and send appropriate calls to individual OSTs.
  * This also handles the restarting of FIEMAP calls in case mapping overflows
@@ -2170,7 +2177,7 @@ out_unknown:
  */
 static int lov_object_fiemap(const struct lu_env *env, struct cl_object *obj,
 			     struct ll_fiemap_info_key *fmkey,
-			     struct fiemap *fiemap, size_t *buflen)
+			     struct fiemap *fiemap, size_t *buflen, bool ndelay)
 {
 	struct lov_stripe_md_entry *lsme;
 	struct lov_stripe_md *lsm;

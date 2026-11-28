@@ -254,7 +254,7 @@ static int osc_object_conf_set(const struct lu_env *env, struct cl_object *obj,
 
 static int osc_object_fiemap(const struct lu_env *env, struct cl_object *obj,
 			     struct ll_fiemap_info_key *fmkey,
-			     struct fiemap *fiemap, size_t *buflen)
+			     struct fiemap *fiemap, size_t *buflen, bool ndelay)
 {
 	struct obd_export *exp = osc_export(cl2osc(obj));
 	struct ldlm_res_id resid;
@@ -328,6 +328,8 @@ skip_locking:
 	tmp = req_capsule_client_get(&req->rq_pill, &RMF_FIEMAP_VAL);
 	memcpy(tmp, fiemap, *buflen);
 	ptlrpc_request_set_replen(req);
+	if (ndelay)
+		osc_req_set_ndelay(req);
 
 	rc = ptlrpc_queue_wait(req);
 	if (rc != 0)

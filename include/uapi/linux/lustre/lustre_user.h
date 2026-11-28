@@ -2582,7 +2582,14 @@ enum ioc_data_version_flags {
 	LL_DV_RD_FLUSH	= (1 << 0), /* Flush dirty pages from clients */
 	LL_DV_WR_FLUSH	= (1 << 1), /* Flush all caching pages from clients */
 	LL_DV_SZ_UPDATE	= (1 << 2), /* Update the file size on the client */
+	/* bit 16 and above are used only inside the kernel */
 };
+
+/* Set in idv_version when the version leaves out a stripe whose OST could
+ * not be reached, while parity or another mirror holds its data.  Such a
+ * version never matches one taken with every stripe (LU-20961).
+ */
+#define LL_DATA_VERSION_DEGRADED	(1ULL << 63)
 
 #ifndef offsetof
 #define offsetof(typ, memb)     ((unsigned long)((char *)&(((typ *)0)->memb)))

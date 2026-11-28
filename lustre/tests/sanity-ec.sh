@@ -14242,6 +14242,126 @@ test_75f() {
 }
 run_test 75f "EC stripe rotation across files"
 
+test_80a() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	! filefrag -l 2>&1 | grep -q "invalid option" ||
+		skip_env "filefrag missing logical ordering"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local out=$TMP/$tfile.fiemap
+
+	stack_trap "rm -f $tf $out"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	filefrag -v $tf || error "filefrag $tf failed"
+
+	ec_stop_data_ost $tf
+	local dev=$(printf "%04x" $ec_stopped_ost)
+
+	# FIEMAP must not wait for the OST of a stripe parity can rebuild
+	filefrag -v $tf > $out 2>&1 &
+	wait_pid_ost_stopped 20 $! $ec_stopped_facet ||
+		{ cat $out; error "filefrag $tf failed"; }
+	cat $out
+	grep -q " $dev: .*unknown" $out ||
+		error "no unknown extent on stopped OST$ec_stopped_ost"
+	# osd-zfs has no FIEMAP, so every extent is unknown (LU-1941)
+	[[ "$ost1_FSTYPE" == "zfs" ]] ||
+		(( $(grep -c unknown $out) == $(grep -c " $dev: " $out) )) ||
+		error "unknown extent on OSTs that are running"
+}
+run_test 80a "FIEMAP of EC file does not wait for a stopped data OST"
+
+test_80b() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local out=$TMP/$tfile.dv
+	local dv0 dv1 dv2 dv3 dv4
+	local flag
+
+	stack_trap "rm -f $tf $out"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	local sum=$(md5sum < $tf)
+	dv0=$($LFS data_version $tf) || error "data_version $tf failed"
+
+	ec_stop_data_ost $tf
+
+	# the version is taken without the object on the stopped OST
+	for flag in -n -r -w; do
+		$LFS data_version $flag $tf > $out &
+		wait_pid_ost_stopped 20 $! $ec_stopped_facet ||
+			error "data_version $flag $tf failed"
+		dv2=$(< $out)
+		echo "data_version $flag: $dv2 (healthy: $dv0)"
+		[[ -z "$dv1" || "$dv2" == "$dv1" ]] ||
+			error "data_version $flag $dv2 != $dv1"
+		dv1=$dv2
+	done
+	# with the top bit set, so it never matches one with every object
+	awk '{ exit !($1 >= 2^63) }' <<< "$dv1" ||
+		error "degraded data_version $dv1 has no top bit set"
+	# HSM must not keep it
+	$LFS data_version -s $tf &&
+		error "data_version --set-hsm of degraded $tf succeeded"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "degraded read of $tf failed"
+
+	start_ost_ready $ec_stopped_facet
+	dv3=$($LFS data_version $tf) || error "data_version $tf failed"
+	(( dv3 == dv0 )) || error "data_version $dv3 != $dv0 before stop"
+
+	# Write only the stripe of that OST, so the version of no other data
+	# object changes, then stop the OST again: the degraded version must
+	# still change.
+	dd if=/dev/urandom of=$tf bs=1M count=1 conv=notrunc ||
+		error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	ec_stop_data_ost $tf
+	$LFS data_version $tf > $out &
+	wait_pid_ost_stopped 20 $! $ec_stopped_facet ||
+		error "data_version $tf failed"
+	dv4=$(< $out)
+	echo "data_version after write: $dv4 (before: $dv1)"
+	[[ "$dv4" != "$dv1" ]] ||
+		error "data_version $dv4 unchanged after write to stopped OST"
+}
+run_test 80b "data_version of EC file does not wait for a stopped data OST"
+
+test_80c() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tdir/$tfile
+
+	test_mkdir -i 0 -c 1 $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	local sum=$(md5sum < $tf)
+
+	ec_stop_data_ost $tf
+	# MDT0000 skips the parent FID update only for an OST it sees offline
+	wait_osp_import mds1 $ec_stopped_facet "\(DISCONN\|CONNECTING\)"
+
+	# The OST objects stay, and the MDT does not compare the data version
+	$LFS migrate -m 1 $DIR/$tdir &
+	wait_pid_ost_stopped 20 $! $ec_stopped_facet ||
+		error "migrate -m 1 $DIR/$tdir failed"
+	(( $($LFS getstripe -m $tf) == 1 )) || error "$tf is not on MDT0001"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "migrated $tf differs"
+}
+run_test 80c "MDT migration of EC file does not wait for a stopped data OST"
+
 test_301() {
 	(( OSTCOUNT >= 4 )) || skip_env "needs >= 4 OSTs"
 	enable_ec

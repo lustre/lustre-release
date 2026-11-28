@@ -3031,8 +3031,12 @@ static int swap_hsm_update_version(struct sl_hsm_object_info *out,
 	    src_hsm.mh_flags & HS_DIRTY)
 		return 0;
 
-	/* migration with old client -> set the dirty flag */
-	if (!(flags & SWAP_LAYOUTS_WITH_DV12)) {
+	/* Migration with old client, or of a mirrored or EC file with an
+	 * unavailable OST, whose data version cannot match the archive
+	 * version (LU-20961) -> set the dirty flag
+	 */
+	if (!(flags & SWAP_LAYOUTS_WITH_DV12) ||
+	    src_dv & LL_DATA_VERSION_DEGRADED) {
 		src_hsm.mh_flags |= HS_DIRTY;
 		goto hsm2buf;
 	}

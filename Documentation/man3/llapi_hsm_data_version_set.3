@@ -1,4 +1,4 @@
-.TH LLAPI_HSM_DATA_VERSION_SET 3 2025-12-22 "Lustre User API" "Lustre Library Functions"
+.TH LLAPI_HSM_DATA_VERSION_SET 3 2026-12-02 "Lustre User API" "Lustre Library Functions"
 .SH NAME
 llapi_hsm_data_version_set \- set OST data version to HSM xattr
 .SH SYNOPSIS
@@ -29,6 +29,12 @@ returns:
 .TP
 0
 on success
+.TP
+-EAGAIN
+.I data_version
+has the
+.B LL_DATA_VERSION_DEGRADED
+bit set because an OST of the file could not be reached
 .TP
 <0
 a negative errno value on failure

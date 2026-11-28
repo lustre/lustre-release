@@ -472,6 +472,31 @@ lov_mirror_entry(struct lov_object *lov, int i)
 				lov->u.composite.lo_mirror_count - 1);	\
 	     lre++)
 
+/*
+ * Whether parity or another data mirror holds an up-to-date copy of the data
+ * of component @index, so it can be read while the OST of one of its stripes
+ * is down.  Only a file in the RDONLY state has no stale parity or mirror.
+ */
+static inline bool lov_comp_is_redundant(struct lov_object *lov, int index)
+{
+	struct lov_mirror_entry *lre;
+	int mirrors = 0;
+
+	if (lov_flr_state(lov) != LCM_FL_RDONLY)
+		return false;
+
+	if (lsme_is_ec_data(lov_lse(lov, index)))
+		return true;
+
+	lov_foreach_mirror_entry(lov, lre) {
+		if (lre->lre_valid && !lre->lre_foreign && !lre->lre_parity &&
+		    ++mirrors > 1)
+			return true;
+	}
+
+	return false;
+}
+
 static inline int
 lov_mirror_index_by_id(struct lov_object *lov, __u16 mirror_id)
 {

@@ -1,4 +1,4 @@
-.TH LFS-DATA_VERSION 1 2025-12-22 Lustre "Lustre user utilities"
+.TH LFS-DATA_VERSION 1 2026-11-29 Lustre "Lustre User Utilities"
 .SH NAME
 lfs-data_version \- display or update the stored file data version
 .SH SYNOPSIS
@@ -25,6 +25,17 @@ and should only be used for equality or inequality comparison for a single
 .I FILENAME
 to check if its data objects were changed since the last data_version read.
 .PP
+If an OST of a mirrored or erasure coded file in the read-only mirror state
+cannot be reached, the data version leaves out the data objects on that OST,
+whose data another mirror or parity holds, rather than wait for the OST to
+return.  This data version includes the layout generation of the file and
+has the
+.B LL_DATA_VERSION_DEGRADED
+bit (0x8000000000000000) set, so it never matches a data version that was
+taken with every data object.  It changes if the file data is modified while
+the same OST cannot be reached, but two data versions that leave out objects
+on different OSTs may match although the data changed.
+.PP
 The data version is typically used by data management engines such as HSM,
 OST object migration, and mirroring,
 primarily to verify that file data has not been changed concurrently by
@@ -39,24 +50,26 @@ and after data management operations to ensure the data did not change
 concurrently.
 .SH OPTIONS
 .TP
-.B -n ", " --nosync
+.BR -n ", " --nosync
 Read the data version without taking any data lock to sync file data.
 The data version could be stale if cached pages exist on filesystem clients,
 but this option avoids data flush and has less of an impact on the filesystem.
 .TP
-.B -r ", " --read-lock
+.BR -r ", " --read-lock
 Read the data version after getting a read lock on
 .I FILENAME
 to flush its dirty client pages on all clients.
 .TP
-.B -s ", " --set-hsm
+.BR -s ", " --set-hsm
 Read the data version from
 .I FILENAME
 (by default using a read lock) and write it to the
 .B trusted.hsm
 xattr.
+This fails if the data version leaves out the objects on an OST that cannot
+be reached.
 .TP
-.B -w ", " --write-lock
+.BR -w ", " --write-lock
 Read the data version after getting a write lock on
 .I FILENAME
 to flush all of its cached data pages from all clients.

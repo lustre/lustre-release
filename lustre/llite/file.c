@@ -1773,7 +1773,8 @@ static int ll_lease_file_resync(struct obd_client_handle *och,
 	 * in client memory, otherwise once the layout version is increased,
 	 * writing back cached data will be denied the OSTs.
 	 */
-	rc = ll_data_version(inode, &data_version_unused, LL_DV_WR_FLUSH);
+	rc = ll_data_version(inode, &data_version_unused,
+			     LL_DV_WR_FLUSH | LL_DV_DEGRADED_OK);
 	if (rc)
 		GOTO(out, rc);
 
@@ -3839,7 +3840,7 @@ static int ll_do_fiemap(struct inode *inode, struct fiemap *fiemap,
 	fmkey.lfik_fiemap = *fiemap;
 
 	rc = cl_object_fiemap(env, ll_i2info(inode)->lli_clob,
-			      &fmkey, fiemap, &num_bytes);
+			      &fmkey, fiemap, &num_bytes, false);
 out:
 	cl_env_put(env, &refcheck);
 	RETURN(rc);
@@ -4131,11 +4132,12 @@ ll_ioc_data_version(struct inode *inode, struct ioc_data_version *ioc)
 
 	io = vvp_env_new_io(env);
 	io->ci_obj = obj;
-	io->u.ci_data_version.dv_data_version = 0;
-	io->u.ci_data_version.dv_layout_version = UINT_MAX;
 	io->u.ci_data_version.dv_flags = ioc->idv_flags;
 
 restart:
+	/* LOV adds the version of each object, so start from 0 each time */
+	io->u.ci_data_version.dv_data_version = 0;
+	io->u.ci_data_version.dv_layout_version = UINT_MAX;
 	if (cl_io_init(env, io, CIT_DATA_VERSION, io->ci_obj) == 0)
 		result = cl_io_loop(env, io);
 	else
@@ -4161,6 +4163,7 @@ restart:
  *		0: no sync
  *		LL_DV_RD_FLUSH: flush dirty pages, LCK_PR on OSTs
  *		LL_DV_WR_FLUSH: drop all caching pages, LCK_PW on OSTs
+ *		LL_DV_DEGRADED_OK: may leave out an unavailable stripe
  *
  * This value is computed using stripe object version on OST.
  * Version is computed using server side locking.
@@ -4332,7 +4335,7 @@ static int ll_swap_layouts(struct file *file1, struct file *file2,
 	 * dataversion has changed (if requested)
 	 */
 	if (llss->lsl_check_dv1) {
-		rc = ll_data_version(llss->lsl_inode1, &dv, 0);
+		rc = ll_data_version(llss->lsl_inode1, &dv, LL_DV_DEGRADED_OK);
 		if (rc)
 			GOTO(putgl, rc);
 		if (dv != llss->lsl_dv1)
@@ -4340,7 +4343,7 @@ static int ll_swap_layouts(struct file *file1, struct file *file2,
 	}
 
 	if (llss->lsl_check_dv2) {
-		rc = ll_data_version(llss->lsl_inode2, &dv, 0);
+		rc = ll_data_version(llss->lsl_inode2, &dv, LL_DV_DEGRADED_OK);
 		if (rc)
 			GOTO(putgl, rc);
 		if (dv != llss->lsl_dv2)
@@ -4430,6 +4433,9 @@ static int ll_hsm_data_version_sync(struct inode *inode, __u64 data_version)
 
 	if (!data_version)
 		RETURN(-EINVAL);
+	/* HSM must not keep a version taken without a stripe */
+	if (data_version & LL_DATA_VERSION_DEGRADED)
+		RETURN(-EAGAIN);
 
 	op_data = ll_prep_md_op_data(NULL, inode, NULL, NULL, 0, 0,
 				     LUSTRE_OPC_ANY, NULL);
@@ -5418,7 +5424,9 @@ out:
 			RETURN(-EFAULT);
 
 		idv.idv_flags &= LL_DV_RD_FLUSH | LL_DV_WR_FLUSH;
+		idv.idv_flags |= LL_DV_DEGRADED_OK;
 		rc = ll_ioc_data_version(inode, &idv);
+		idv.idv_flags &= ~LL_DV_DEGRADED_OK;
 
 		if (rc == 0 && copy_to_user(uarg, &idv, sizeof(idv)))
 			RETURN(-EFAULT);
@@ -6770,8 +6778,9 @@ again:
 			GOTO(out_data, rc);
 		}
 
+		/* the MDT does not compare the version, the objects stay */
 		rc = ll_data_version(child_inode, &data_version,
-				     LL_DV_WR_FLUSH);
+				     LL_DV_WR_FLUSH | LL_DV_DEGRADED_OK);
 		if (rc != 0)
 			GOTO(out_close, rc);
 

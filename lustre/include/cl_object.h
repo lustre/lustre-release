@@ -425,11 +425,13 @@ struct cl_object_operations {
 	int (*coo_getstripe)(const struct lu_env *env, struct cl_object *obj,
 			     struct lov_user_md __user *lum, size_t size);
 	/**
-	 * Get FIEMAP mapping from the object.
+	 * Get FIEMAP mapping from the object.  With @ndelay, a sub-object
+	 * fails rather than wait for a target that is not connected.  LOV
+	 * ignores it, and decides for each stripe of the file.
 	 */
 	int (*coo_fiemap)(const struct lu_env *env, struct cl_object *obj,
 			  struct ll_fiemap_info_key *fmkey,
-			  struct fiemap *fiemap, size_t *buflen);
+			  struct fiemap *fiemap, size_t *buflen, bool ndelay);
 	/**
 	 * Get layout and generation of the object.
 	 */
@@ -1916,6 +1918,14 @@ struct cl_io_pt {
 	ssize_t cip_result;
 };
 
+/*
+ * Kernel-only flag of cl_data_version_io::dv_flags, never set from user
+ * space: the caller only compares the data version, so LOV may leave out
+ * a stripe whose OST cannot be reached and whose data parity or another
+ * mirror holds, and set LL_DATA_VERSION_DEGRADED (LU-20961).
+ */
+#define LL_DV_DEGRADED_OK	BIT(16)
+
 /**
  * State for io.
  *
@@ -2020,7 +2030,7 @@ struct cl_io {
 		struct cl_data_version_io {
 			u64 dv_data_version;
 			u32 dv_layout_version;
-			int dv_flags;
+			int dv_flags; /* LL_DV_* flags */
 		} ci_data_version;
 		struct cl_fault_io {
 			/** page index within file. */
@@ -2415,7 +2425,7 @@ int cl_object_getstripe(const struct lu_env *env, struct cl_object *obj,
 			struct lov_user_md __user *lum, size_t size);
 int cl_object_fiemap(const struct lu_env *env, struct cl_object *obj,
 		     struct ll_fiemap_info_key *fmkey, struct fiemap *fiemap,
-		     size_t *buflen);
+		     size_t *buflen, bool ndelay);
 int cl_object_layout_get(const struct lu_env *env, struct cl_object *obj,
 			 struct cl_layout *cl);
 loff_t cl_object_maxbytes(struct cl_object *obj);

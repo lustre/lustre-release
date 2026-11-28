@@ -1,4 +1,4 @@
-.TH LLAPI_GET_DATA_VERSION 3 2025-12-22 "Lustre User API" "Lustre Library Functions"
+.TH LLAPI_GET_DATA_VERSION 3 2026-11-29 "Lustre User API" "Lustre Library Functions"
 .SH NAME
 llapi_get_data_version \- fetch OST data version for a file
 .SH SYNOPSIS
@@ -23,6 +23,17 @@ metadata operations on the file such as file permissions, ownership, etc.
 There is no guarantee that one data version is ordered compared to another,
 and should only be used for (in)equality comparison for a single file
 to check if its data objects were changed since the last data_version read.
+.PP
+If an OST of a mirrored or erasure coded file in the read-only mirror state
+cannot be reached, the data version leaves out the data objects on that OST,
+whose data another mirror or parity holds, rather than wait for the OST to
+return.  This data version includes the layout generation of the file and
+has the
+.B LL_DATA_VERSION_DEGRADED
+bit (0x8000000000000000) set, so it never matches a data version that was
+taken with every data object.  It changes if the file data is modified while
+the same OST cannot be reached, but two data versions that leave out objects
+on different OSTs may match although the data changed.
 .PP
 The data version is typically used by data management engines such as HSM,
 OST object migration, and mirroring,
@@ -70,6 +81,7 @@ or zero if no objects are initialized for this file.
 <0
 a negative errno value on failure
 .SH EXAMPLES
+Check that the data of a file did not change while it was copied:
 .EX
 	int fd_src;
 	__u64 dv1, dv2;
@@ -79,18 +91,18 @@ again:
 	rc = llapi_get_data_version(fd_src, &dv1, 0);
 	/* perform some data copy operation */
 	rc = llapi_get_data_version(fd_src, &dv2, LL_DV_RD_FLUSH);
-        close(fd_src);
-
+	close(fd_src);
+\&
 	if (dv1 != dv2) {
 		rc = -EAGAIN;
-		fprintf(stderr, "%s: %s changed during copy, retrying\n",
-                        progname, filename);
+		fprintf(stderr, "%s: %s changed during copy, retrying\en",
+			progname, filename);
 		goto again;
 	}
 .EE
 .SH AVAILABILITY
 The
-.BR llapi_get_data_version ()
+.B llapi_get_data_version()
 API is part of the
 .BR lustre (7)
 user application interface library since release 2.3.0.

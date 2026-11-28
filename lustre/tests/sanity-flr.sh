@@ -1587,6 +1587,96 @@ test_28() {
 }
 run_test 28 "create file with 256 mirrors when mirror_count_max=256"
 
+test_29() {
+	(( OSTCOUNT >= 4 )) || skip_env "needs >= 4 OSTs"
+	! filefrag -l 2>&1 | grep -q "invalid option" ||
+		skip_env "filefrag missing logical ordering"
+
+	local tf=$DIR/$tfile
+	local tf_plain=$DIR/$tfile.plain
+	local out=$TMP/$tfile.out
+	local facet=ost1
+	local dv0 dv1 dv2 dv3 dvp
+	local flag pid
+
+	stack_trap "rm -f $tf $tf_plain $out"
+	# data_version uses the preferred mirror, whose stripe 0 is on OST0
+	$LFS mirror create -N -c 2 -o 0,1 --flags=prefer -N -c 2 -o 2,3 $tf ||
+		error "mirror create $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 conv=notrunc ||
+		error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	$LFS setstripe -c 1 -i 0 $tf_plain || error "setstripe $tf_plain failed"
+	dd if=/dev/urandom of=$tf_plain bs=1M count=1 ||
+		error "dd $tf_plain failed"
+	local sum=$(md5sum < $tf)
+	dv0=$($LFS data_version $tf) || error "data_version $tf failed"
+	dvp=$($LFS data_version $tf_plain) ||
+		error "data_version $tf_plain failed"
+
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	stack_trap "facet_up $facet || start_ost_ready $facet"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+
+	# FIEMAP must not wait for the OST of a stripe another mirror holds
+	filefrag -v $tf > $out 2>&1 &
+	wait_pid_ost_stopped 20 $! $facet ||
+		{ cat $out; error "filefrag $tf failed"; }
+	cat $out
+	grep -q " 0000: .*unknown" $out ||
+		error "no unknown extent on stopped OST0"
+	# osd-zfs has no FIEMAP, so every extent is unknown (LU-1941)
+	[[ "$ost1_FSTYPE" == "zfs" ]] ||
+		(( $(grep -c unknown $out) == $(grep -c " 0000: " $out) )) ||
+		error "unknown extent on OSTs that are running"
+
+	# nor data_version, which leaves out the object on OST0
+	for flag in -n -r -w; do
+		$LFS data_version $flag $tf > $out &
+		wait_pid_ost_stopped 20 $! $facet ||
+			error "data_version $flag $tf failed"
+		dv2=$(< $out)
+		echo "data_version $flag: $dv2 (healthy: $dv0)"
+		[[ -z "$dv1" || "$dv2" == "$dv1" ]] ||
+			error "data_version $flag $dv2 != $dv1"
+		dv1=$dv2
+	done
+	awk '{ exit !($1 >= 2^63) }' <<< "$dv1" ||
+		error "degraded data_version $dv1 has no top bit set"
+	$LFS data_version -s $tf &&
+		error "data_version --set-hsm of degraded $tf succeeded"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "read of $tf failed"
+
+	# a file with no other copy of its data still waits for the OST
+	$LFS data_version $tf_plain > $out &
+	pid=$!
+	sleep 10
+	kill -0 $pid 2> /dev/null ||
+		error "data_version $tf_plain did not wait for $facet"
+	start_ost_ready $facet
+	wait $pid || error "data_version $tf_plain failed"
+	(( $(< $out) == dvp )) || error "data_version $tf_plain changed"
+	dv2=$($LFS data_version $tf) || error "data_version $tf failed"
+	(( dv2 == dv0 )) || error "data_version $dv2 != $dv0 before stop"
+
+	# Write only stripe 0, so no other object of the preferred mirror
+	# changes, then stop OST0 again: the degraded version must change.
+	dd if=/dev/urandom of=$tf bs=1M count=1 conv=notrunc ||
+		error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+	$LFS data_version $tf > $out &
+	wait_pid_ost_stopped 20 $! $facet || error "data_version $tf failed"
+	dv3=$(< $out)
+	echo "data_version after write: $dv3 (before: $dv1)"
+	[[ "$dv3" != "$dv1" ]] ||
+		error "data_version $dv3 unchanged after write to stopped OST"
+}
+run_test 29 "FIEMAP and data_version of mirror do not wait for stopped OST"
+
 test_31() {
 	local tf=$DIR/$tfile
 

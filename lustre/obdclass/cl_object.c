@@ -422,6 +422,8 @@ EXPORT_SYMBOL(cl_object_getstripe);
  * @key: fiemap request argument
  * @fiemap: fiemap extents mapping retrived [out]
  * @buflen: max buffer length of @fiemap
+ * @ndelay: fail rather than wait for a target that is not connected; LOV
+ *	    ignores it, and decides for each stripe of the file
  *
  * Return:
  * * %0 on success
@@ -429,7 +431,7 @@ EXPORT_SYMBOL(cl_object_getstripe);
  */
 int cl_object_fiemap(const struct lu_env *env, struct cl_object *top,
 		     struct ll_fiemap_info_key *key,
-		     struct fiemap *fiemap, size_t *buflen)
+		     struct fiemap *fiemap, size_t *buflen, bool ndelay)
 {
 	struct cl_object *obj;
 	int result = 0;
@@ -439,7 +441,7 @@ int cl_object_fiemap(const struct lu_env *env, struct cl_object *top,
 	cl_object_for_each(obj, top) {
 		if (obj->co_ops->coo_fiemap) {
 			result = obj->co_ops->coo_fiemap(env, obj, key, fiemap,
-							 buflen);
+							 buflen, ndelay);
 			if (result)
 				break;
 		}

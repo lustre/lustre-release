@@ -147,6 +147,12 @@ static inline bool lsme_is_parity(const struct lov_stripe_md_entry *lsme)
 	return lsme->lsme_flags & LCME_FL_PARITY;
 }
 
+/* data component of an EC layout, whose stripes parity can rebuild */
+static inline bool lsme_is_ec_data(const struct lov_stripe_md_entry *lsme)
+{
+	return lsme->lsme_dstripe_count && !lsme_is_parity(lsme);
+}
+
 /* every parity component uses the RAID10-like LOV_PATTERN_PARITY encoding */
 static inline bool lsme_parity_raid10(const struct lov_stripe_md_entry *lsme)
 {

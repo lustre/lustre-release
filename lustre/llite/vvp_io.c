@@ -2313,6 +2313,9 @@ static const struct cl_io_operations vvp_io_ops = {
 		[CIT_LADVISE] = {
 			.cio_fini	= vvp_io_fini
 		},
+		[CIT_DATA_VERSION] = {
+			.cio_fini	= vvp_io_fini
+		},
 		[CIT_LSEEK] = {
 			.cio_fini      = vvp_io_fini,
 			.cio_lock      = vvp_io_lseek_lock,

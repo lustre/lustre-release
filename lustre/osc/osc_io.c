@@ -1108,7 +1108,7 @@ osc_data_version_interpret(const struct lu_env *env, struct ptlrpc_request *req,
 
 	ENTRY;
 	if (rc < 0)
-		GOTO(out, rc);
+		GOTO(out, rc = osc_ndelay_rc(req, rc));
 
 	body = req_capsule_server_get(&req->rq_pill, &RMF_OST_BODY);
 	if (body == NULL)
@@ -1168,6 +1168,9 @@ static int osc_io_data_version_start(const struct lu_env *env,
 	lustre_set_wire_obdo(&req->rq_import->imp_connect_data, &body->oa, oa);
 
 	ptlrpc_request_set_replen(req);
+	/* LOV can leave out a stripe that parity or another mirror holds */
+	if (slice->cis_io->ci_ndelay)
+		osc_req_set_ndelay(req);
 	req->rq_interpret_reply = osc_data_version_interpret;
 	dva = ptlrpc_req_async_args(dva, req);
 	dva->dva_oio = oio;

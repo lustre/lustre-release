@@ -1572,7 +1572,7 @@ static int mdc_object_flush(const struct lu_env *env, struct cl_object *obj,
 
 static int mdc_object_fiemap(const struct lu_env *env, struct cl_object *obj,
 			     struct ll_fiemap_info_key *fmkey,
-			     struct fiemap *fiemap, size_t *buflen)
+			     struct fiemap *fiemap, size_t *buflen, bool ndelay)
 {
 	struct osc_thread_info *info = osc_env_info(env);
 	struct osc_object *osc = cl2osc(obj);

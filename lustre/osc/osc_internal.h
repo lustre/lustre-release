@@ -214,4 +214,40 @@ static inline void osc_set_io_portal(struct ptlrpc_request *req)
 		req->rq_request_portal = OST_IO_PORTAL;
 }
 
+/* seconds a no-delay request may wait for an IDLE import to reconnect */
+#define OSC_NDELAY_LIMIT	5
+
+/**
+ * osc_req_set_ndelay() - do not wait for an unavailable OST
+ * @req: request that is not sent yet
+ *
+ * Fail @req at once if its import is not connected, and do not resend it
+ * after a timeout.  An IDLE import still reconnects for @req, so limit that
+ * wait too.  The limit is checked only when the delayed request is looked
+ * at again, e.g. when the import changes state.
+ */
+static inline void osc_req_set_ndelay(struct ptlrpc_request *req)
+{
+	req->rq_no_delay = req->rq_no_resend = 1;
+	req->rq_delay_limit_ns = ktime_set(OSC_NDELAY_LIMIT, 0);
+}
+
+/**
+ * osc_ndelay_rc() - result of a no-delay request
+ * @req: request set up by osc_req_set_ndelay()
+ * @rc: result of @req
+ *
+ * Return: -EAGAIN if @req failed because its OST could not be reached in
+ * time, either with no reply at all or with a reply saying that the
+ * target is not set up, otherwise @rc
+ */
+static inline int osc_ndelay_rc(struct ptlrpc_request *req, int rc)
+{
+	if (rc < 0 && req->rq_no_delay &&
+	    (!req->rq_replied || rc == -ENOTCONN || rc == -ENODEV ||
+	     rc == -ESHUTDOWN))
+		return -EAGAIN;
+	return rc;
+}
+
 #endif /* OSC_INTERNAL_H */

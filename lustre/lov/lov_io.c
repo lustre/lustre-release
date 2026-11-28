@@ -4640,13 +4640,43 @@ out:
 	RETURN(rc);
 }
 
+/*
+ * The data of a stripe can be read from parity or another mirror while its
+ * OST is unavailable, so do not wait for the OST of such a stripe (LU-20961),
+ * see lov_io_data_version_end().
+ */
+static int lov_io_data_version_iter_init(const struct lu_env *env,
+					 const struct cl_io_slice *ios)
+{
+	struct lov_io *lio = cl2lov_io(env, ios);
+	struct lov_object *lov = lio->lis_object;
+	struct lov_io_sub *sub;
+	int rc;
+
+	ENTRY;
+	rc = lov_io_iter_init(env, ios);
+	if (rc)
+		RETURN(rc);
+
+	list_for_each_entry(sub, &lio->lis_active, sub_linkage) {
+		int index = lov_comp_entry(sub->sub_subio_index);
+
+		if (lov_comp_is_redundant(lov, index))
+			sub->sub_io.ci_ndelay = 1;
+	}
+
+	RETURN(0);
+}
+
 static void
 lov_io_data_version_end(const struct lu_env *env, const struct cl_io_slice *ios)
 {
 	struct lov_io *lio = cl2lov_io(env, ios);
+	struct lov_object *lov = lio->lis_object;
 	struct cl_io *parent = lio->lis_cl.cis_io;
 	struct cl_data_version_io *pdv = &parent->u.ci_data_version;
 	struct lov_io_sub *sub;
+	bool degraded = false;
 
 	ENTRY;
 	list_for_each_entry(sub, &lio->lis_active, sub_linkage) {
@@ -4654,12 +4684,44 @@ lov_io_data_version_end(const struct lu_env *env, const struct cl_io_slice *ios)
 
 		lov_io_end_wrapper(sub->sub_env, &sub->sub_io);
 
+		/* The OST of a redundant stripe could not be reached.  Leave
+		 * the stripe out if the caller allows it, and clear the error,
+		 * or lov_io_call() would pass it up later.  Otherwise, e.g. for
+		 * HSM, which stores the version and releases the objects, fail
+		 * with -EAGAIN.
+		 */
+		if (sub->sub_io.ci_ndelay && sub->sub_io.ci_result == -EAGAIN &&
+		    pdv->dv_flags & LL_DV_DEGRADED_OK) {
+			CDEBUG(D_INODE,
+			       DFID": data version without stripe %#x\n",
+			       PFID(lu_object_fid(lov2lu(lov))),
+			       sub->sub_subio_index);
+			sub->sub_io.ci_result = 0;
+			degraded = true;
+			continue;
+		}
+
 		pdv->dv_data_version += sdv->dv_data_version;
 		if (pdv->dv_layout_version > sdv->dv_layout_version)
 			pdv->dv_layout_version = sdv->dv_layout_version;
 
 		if (parent->ci_result == 0)
 			parent->ci_result = sub->sub_io.ci_result;
+	}
+
+	/*
+	 * A version without a stripe must not stay the same if that stripe
+	 * changed.  No object of an RDONLY file changes without a write
+	 * intent, which changes the layout generation, as does the resync
+	 * that makes the file RDONLY again, so add the generation.  Set the
+	 * top bit, which a sum of object versions (transaction numbers)
+	 * never reaches, so the version never matches one taken with every
+	 * stripe, and check that the layout did not change during the IO.
+	 */
+	if (degraded && parent->ci_result == 0) {
+		pdv->dv_data_version += lov->lo_lsm->lsm_layout_gen;
+		pdv->dv_data_version |= LL_DATA_VERSION_DEGRADED;
+		parent->ci_verify_layout = 1;
 	}
 
 	EXIT;
@@ -5592,7 +5654,7 @@ static const struct cl_io_operations lov_io_ops = {
 		},
 		[CIT_DATA_VERSION] = {
 			.cio_fini       = lov_io_fini,
-			.cio_iter_init  = lov_io_iter_init,
+			.cio_iter_init  = lov_io_data_version_iter_init,
 			.cio_iter_fini  = lov_io_iter_fini,
 			.cio_lock       = lov_io_lock,
 			.cio_unlock     = lov_io_unlock,

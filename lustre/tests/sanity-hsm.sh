@@ -1724,6 +1724,124 @@ test_16() {
 }
 run_test 16 "Test CT bandwith control option"
 
+# Archive the EC file $f, then stop the OST of a data stripe of it that
+# holds no parity, and set f, fid, sum and facet.
+setup_19() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	(( MDS1_VERSION >= $(version_code 2.17.52) )) ||
+		skip "Need MDS version at least 2.17.52 for EC support"
+
+	local agent=$(facet_active_host $SINGLEAGT)
+	local nodes=$(comma_list $HOSTNAME $agent)
+	local pt=lov.$FSNAME-clilov-*.layout_pattern_types
+	local flr_ec=lustre.enable_flr_ec
+	local cur
+	local ec
+	local parity
+	local ost
+	local mnt
+
+	try_pattern_negotiation restore ||
+		skip "client or MDS cannot negotiate EC layout patterns"
+	# the copytool restores the EC layout on the agent node, so its
+	# mounts must negotiate parity too
+	if [[ $agent != $HOSTNAME ]] &&
+	   do_node $agent $LCTL get_param -n $pt | grep -qv parity; then
+		cur=$(do_node $agent $LCTL get_param -n --module $flr_ec)
+		stack_trap \
+			"do_node $agent $LCTL set_param --module $flr_ec=$cur"
+		do_node $agent $LCTL set_param --module $flr_ec=1
+		for mnt in $MOUNT $MOUNT2; do
+			do_node $agent "grep -q ' $mnt ' /proc/mounts" ||
+				continue
+			zconf_umount $agent $mnt && zconf_mount $agent $mnt ||
+				error "remount $mnt on $agent failed"
+		done
+		do_node $agent $LCTL get_param -n $pt | grep -qv parity &&
+			error "parity not negotiated on $agent"
+	fi
+
+	ec=$($LCTL get_param -n llite.*.enable_erasure_coding | head -n1)
+	do_nodes $nodes $LCTL set_param llite.*.enable_erasure_coding=1
+	stack_trap "do_nodes $nodes $LCTL set_param -n \
+		llite.*.enable_erasure_coding=$ec"
+	copytool setup
+	f=$DIR/$tdir/$tfile
+	mkdir_on_mdt0 $DIR/$tdir
+	LFS_EC_OK=yes $LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $f ||
+		error "setstripe --ec 4+2 $f failed"
+	dd if=/dev/urandom of=$f bs=1M count=8 || error "dd $f failed"
+	$LFS mirror resync $f || error "mirror resync $f failed"
+	sum=$(md5sum < $f)
+	fid=$(path2fid $f)
+
+	$LFS hsm_archive $f || error "archive $f failed"
+	wait_request_state $fid ARCHIVE SUCCEED
+
+	parity=" $($LFS getstripe $f | awk '/lcme_flags:/ { p = /parity/ }
+		/l_ost_idx:/ && p { printf "%d ", $5 }')"
+	for ost in $($LFS getstripe $f | awk '/lcme_flags:/ { p = /parity/ }
+		     /l_ost_idx:/ && !p { print $5 + 0 }'); do
+		[[ "$parity" != *" $ost "* ]] && break
+	done
+	[[ "$parity" != *" $ost "* ]] || skip_env "all data OSTs hold parity"
+	facet=ost$((ost + 1))
+
+	cancel_lru_locks osc
+	stop $facet || error "stop $facet failed"
+	stack_trap "facet_up $facet || start_ost_ready $facet"
+	wait_osc_import_state client $facet "\(DISCONN\|IDLE\)"
+}
+
+test_19a() {
+	local f fid sum facet
+
+	setup_19
+
+	# HSM keeps the data version, so it must fail rather than leave out
+	# the stripe of the stopped OST, but not wait for the OST either
+	$LFS hsm_release $f &
+	wait_pid_ost_stopped 20 $! $facet &&
+		error "release of $f with stopped $facet succeeded"
+	check_hsm_flags $f "0x00000009"
+
+	stack_trap "cdt_clear_no_retry"
+	cdt_set_no_retry
+	cdt_purge
+	wait_for_grace_delay
+	$LFS hsm_set --dirty $f || error "hsm_set --dirty $f failed"
+	$LFS hsm_archive $f || error "archive $f failed"
+	wait_request_state $fid ARCHIVE FAILED
+	[[ "$(md5sum < $f)" == "$sum" ]] || error "degraded read of $f failed"
+
+	start_ost_ready $facet
+	cdt_purge
+	wait_for_grace_delay
+	$LFS hsm_archive $f || error "archive $f failed"
+	wait_request_state $fid ARCHIVE SUCCEED
+	$LFS hsm_release $f || error "release $f failed"
+	check_hsm_flags $f "0x0000000d"
+	[[ "$(md5sum < $f)" == "$sum" ]] || error "restore of $f failed"
+}
+run_test 19a "HSM of EC file does not wait for a stopped data OST"
+
+test_19b() {
+	(( MDS1_VERSION >= $(version_code 2.17.62.4) )) ||
+		skip "Need MDS >= 2.17.62.4 to migrate degraded archived file"
+
+	local f fid sum facet
+
+	setup_19
+
+	# The data version leaves out the stripe of the stopped OST, so it
+	# cannot match the archive version: the file must become dirty.
+	$LFS migrate -n -c 1 -i $((${facet#ost} % OSTCOUNT)) $f &
+	wait_pid_ost_stopped 20 $! $facet || error "migrate of $f failed"
+	check_hsm_flags $f "0x0000000b"
+	[[ "$(md5sum < $f)" == "$sum" ]] || error "migrated $f differs"
+}
+run_test 19b "migrate of archived EC file with a stopped data OST"
+
 test_20() {
 	local f=$DIR/$tdir/$tfile
 	create_empty_file "$f"
