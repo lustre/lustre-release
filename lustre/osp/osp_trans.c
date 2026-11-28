@@ -1147,12 +1147,23 @@ static int osp_send_update_req(const struct lu_env *env,
 	LASSERT(oth != NULL);
 	LASSERT(osp->opd_obd);
 
-	if (ou && ou->ou_generation != our->our_generation) {
+	/* A request with a version (llog writes, a destroy) is ordered after
+	 * the requests sent before it, so it is stale once one of those
+	 * failed.  One with no version depends on none of them: it is stale
+	 * only after the import is invalidated.  Its updates may have run on
+	 * another target already, and dropping them leaves half an operation
+	 * done (LU-20421).
+	 */
+	if (ou && (our->our_version != 0 ?
+		   ou->ou_generation != our->our_generation :
+		   ou->ou_evict_generation != our->our_evict_generation)) {
 		rc = -ESTALE;
 		osp_trans_callback(env, oth, rc);
-		CDEBUG(D_HA, "%s: stale tx: gen %llu != %llu: rc = %d\n",
+		CDEBUG(D_HA,
+		       "%s: stale tx: gen %llu/%llu != %llu/%llu: rc = %d\n",
 		       osp->opd_obd->obd_name, ou->ou_generation,
-		       our->our_generation, rc);
+		       ou->ou_evict_generation, our->our_generation,
+		       our->our_evict_generation, rc);
 		RETURN(rc);
 	}
 
@@ -1388,13 +1399,16 @@ osp_get_next_request(struct osp_updates *ou, struct osp_update_request **ourp)
 /**
  * osp_invalidate_request() - Invalidate update request
  * @osp: OSP device whose update requests will be invalidated.
+ * @evicted: the import was invalidated (eviction or deactivation)
  *
  * Invalidate update request in the OSP sending list, so all of
  * requests in the sending list will return error, which happens
  * when it finds one update (with writing llog) requests fails or
  * the OSP is evicted by remote target. see osp_send_update_thread().
+ * Only an invalidated import also makes the requests with no version
+ * fail.
  */
-void osp_invalidate_request(struct osp_device *osp)
+void osp_invalidate_request(struct osp_device *osp, bool evicted)
 {
 	struct lu_env env;
 	struct osp_updates *ou = osp->opd_update;
@@ -1415,6 +1429,8 @@ void osp_invalidate_request(struct osp_device *osp)
 
 		spin_lock(&ou->ou_lock);
 		ou->ou_generation++;
+		if (evicted)
+			ou->ou_evict_generation++;
 		spin_unlock(&ou->ou_lock);
 
 		return;
@@ -1448,6 +1464,8 @@ void osp_invalidate_request(struct osp_device *osp)
 	/* Increase the generation, then the update request with old generation
 	 * will fail with -EIO. */
 	ou->ou_generation++;
+	if (evicted)
+		ou->ou_evict_generation++;
 	spin_unlock(&ou->ou_lock);
 
 	/* invalidate all of request in the sending list */
@@ -1530,7 +1548,7 @@ int osp_send_update_thread(void *arg)
 		 * list are dependent on either other, continue sending these
 		 * request might cause llog or filesystem corruption */
 		if (rc < 0)
-			osp_invalidate_request(osp);
+			osp_invalidate_request(osp, false);
 
 		/* Balanced for thandle_get in osp_check_and_set_rpc_version */
 		osp_thandle_put(env, our->our_th);
@@ -1564,6 +1582,7 @@ int osp_trans_start(const struct lu_env *env, struct dt_device *dt,
 	if (ou) {
 		LASSERT(oth->ot_our);
 		oth->ot_our->our_generation = ou->ou_generation;
+		oth->ot_our->our_evict_generation = ou->ou_evict_generation;
 
 		if (oth->ot_super.th_sync)
 			oth->ot_our->our_flags |= UPDATE_FL_SYNC;

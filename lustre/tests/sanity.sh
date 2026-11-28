@@ -39887,6 +39887,70 @@ test_427() {
 }
 run_test 427 "Failed DNE2 update request shouldn't corrupt updatelog"
 
+test_427a() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( MDS1_VERSION >= $(version_code 2.17.62.63) )) ||
+		skip "Need MDS version at least 2.17.62.63"
+
+	local src=$DIR/$tdir/src
+	local dst=$DIR/$tdir/dst
+	local mdts=$(mdts_nodes)
+	local dklog=$TMP/$tfile.dk
+	local path
+	local fid
+	local pid
+	local i
+
+	test_mkdir -i 0 -c 1 $DIR/$tdir
+	test_mkdir -i 0 -c 1 $src
+	test_mkdir -i 1 -c 1 $dst
+	# a setxattr on it goes from MDT0001 to MDT0000, as the rename does
+	$LFS mkdir -i 1,0 $DIR/$tdir/striped || error "mkdir striped failed"
+	# the first setxattr creates the update log
+	setfattr -n user.attr0 -v "some text" $DIR/$tdir/striped ||
+		error "setfattr user.attr0 failed"
+	stack_trap "do_nodes $mdts $LCTL set_param fail_loc=0 fail_val=0"
+	stack_trap "rm -f $dklog"
+
+	# The second setxattr fails on MDT0000, and its failed update log
+	# write makes that log stale.  The rename is in top_trans_stop() then,
+	# and its update log write to MDT0000 fails.  The rename must still be
+	# done on both MDTs, not only on MDT0001 (LU-20421).  The log write
+	# does not always fail (e.g. a new update log), so try again then.
+	for ((i = 1; i <= 5; i++)); do
+		# on MDT0001, so the rename sends no setxattr to MDT0000,
+		# where fail_loc stays set if MDT0000 is on another node
+		test_mkdir -i 1 -c 1 $src/$tfile.$i
+		fid=$($LFS path2fid $src/$tfile.$i)
+
+		do_facet mds2 $LCTL clear
+#define OBD_FAIL_OUT_OBJECT_MISS        0x1708
+		do_nodes $mdts $LCTL set_param fail_loc=0x80001708 fail_val=0
+		setfattr -n user.attr$i -v "some text" $DIR/$tdir/striped &
+		pid=$!
+		sleep 1
+		mv $src/$tfile.$i $dst/$tfile.$i ||
+			error "mv $src/$tfile.$i $dst/$tfile.$i failed"
+		wait $pid && error "setfattr user.attr$i should fail"
+		do_nodes $mdts $LCTL set_param fail_loc=0 fail_val=0
+
+		ls -l $src $dst
+		[[ ! -e $src/$tfile.$i ]] || error "$src/$tfile.$i still exists"
+		[[ "$($LFS path2fid $dst/$tfile.$i)" == "$fid" ]] ||
+			error "$dst/$tfile.$i is not $fid"
+		path=$($LFS fid2path $MOUNT "$fid")
+		[[ "$path" == "$dst/$tfile.$i" ]] ||
+			error "$fid has the wrong link: $path"
+
+		# console messages are rate limited, the debug log has them all
+		do_facet mds2 $LCTL dk > $dklog
+		grep "MDT0000-osp-MDT0001: write updates failed" $dklog && break
+		echo "attempt $i: update log write to MDT0000 did not fail"
+	done
+	(( i <= 5 )) || error "update log write to MDT0000 never failed"
+}
+run_test 427a "a failed DNE update log write leaves no half rename"
+
 test_428() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 	local max_cached_mb=$($LCTL get_param llite.*.max_cached_mb |

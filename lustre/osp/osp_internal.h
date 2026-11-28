@@ -115,6 +115,7 @@ struct osp_update_request {
 
 	__u64				our_version;
 	__u64				our_generation;
+	__u64				our_evict_generation;
 	/* protect our_list and flag */
 	spinlock_t			our_list_lock;
 	/* linked to the list(ou_list) in osp_updates */
@@ -144,6 +145,12 @@ struct osp_updates {
 	 * those stale RPC(with older generation) will not be sent, otherwise it
 	 * will cause update lllog corruption */
 	__u64			ou_generation;
+
+	/* Increased only when the import is invalidated (eviction or
+	 * deactivation).  A request with no version (no llog write) is stale
+	 * only after that, see osp_send_update_req().
+	 */
+	__u64			ou_evict_generation;
 
 	/* dedicate update thread */
 	struct task_struct	*ou_update_task;
@@ -768,7 +775,7 @@ struct thandle *osp_get_storage_thandle(const struct lu_env *env,
 					struct osp_device *osp);
 void osp_trans_callback(const struct lu_env *env,
 			struct osp_thandle *oth, int rc);
-void osp_invalidate_request(struct osp_device *osp);
+void osp_invalidate_request(struct osp_device *osp, bool evicted);
 /* osp_object.c */
 int osp_attr_get(const struct lu_env *env, struct dt_object *dt,
 		 struct lu_attr *attr);

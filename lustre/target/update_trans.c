@@ -964,7 +964,14 @@ int top_trans_stop(const struct lu_env *env, struct dt_device *master_dev,
 		if (rc < 0) {
 			CERROR("%s: cannot prepare updates: rc = %d\n",
 			       master_dev->dd_lu_dev.ld_obd->obd_name, rc);
-			th->th_result = rc;
+			/* The updates already ran on the master and cannot be
+			 * undone, so the other MDTs must still get theirs
+			 * (LU-20421).  No update log has them, so commit the
+			 * master at once: a crash then leaves half the
+			 * operation only if it hits before the other MDTs
+			 * commit their updates.
+			 */
+			master_st->st_sub_th->th_sync = 1;
 			write_updates = false;
 			GOTO(stop_master_trans, rc);
 		}
@@ -983,7 +990,8 @@ int top_trans_stop(const struct lu_env *env, struct dt_device *master_dev,
 		if (rc < 0) {
 			CERROR("%s: write updates failed: rc = %d\n",
 			       master_dev->dd_lu_dev.ld_obd->obd_name, rc);
-			th->th_result = rc;
+			/* as above */
+			master_st->st_sub_th->th_sync = 1;
 			write_updates = false;
 			GOTO(stop_master_trans, rc);
 		}
@@ -1026,6 +1034,7 @@ stop_master_trans:
 	/* Step 3: write updates to other MDTs */
 	if (write_updates) {
 		struct llog_update_record *lur;
+		bool log_failed = false;
 
 		if (CFS_FAIL_PRECHECK(OBD_FAIL_OUT_OBJECT_MISS)) {
 			if (cfs_fail_val == 1) {
@@ -1046,8 +1055,8 @@ stop_master_trans:
 		if (rc < 0) {
 			CERROR("%s: prepare updates failed: rc = %d\n",
 			       master_dev->dd_lu_dev.ld_obd->obd_name, rc);
-			th->th_result = rc;
-			GOTO(stop_other_trans, rc);
+			log_failed = true;
+			GOTO(sync_master, rc);
 		}
 		lur = tur->tur_update_records;
 		list_for_each_entry(st, &tmt->tmt_sub_thandle_list,
@@ -1061,8 +1070,24 @@ stop_master_trans:
 				CERROR("%s: write updates failed: rc = %d\n",
 				       st->st_dt->dd_lu_dev.ld_obd->obd_name,
 				       rc);
-				th->th_result = rc;
-				break;
+				log_failed = true;
+			}
+		}
+sync_master:
+		/* The master is stopped and its updates cannot be undone, so
+		 * an MDT whose update log failed still gets its updates: only
+		 * the master's update log has them then (LU-20421).  Commit
+		 * the master first, so a crash of the master cannot lose only
+		 * its half.
+		 */
+		if (log_failed) {
+			rc = dt_sync(env, tmt->tmt_master_sub_dt);
+			if (rc < 0) {
+				CERROR("%s: cannot commit updates: rc = %d\n",
+				       master_dev->dd_lu_dev.ld_obd->obd_name,
+				       rc);
+				if (th->th_result == 0)
+					th->th_result = rc;
 			}
 		}
 	}

@@ -535,6 +535,7 @@ static int osp_update_init(struct osp_device *osp)
 	osp->opd_update->ou_rpc_version = 1;
 	osp->opd_update->ou_version = 1;
 	osp->opd_update->ou_generation = 0;
+	osp->opd_update->ou_evict_generation = 0;
 
 	rc = lu_env_init(&osp->opd_update->ou_env,
 			 osp->opd_dt_dev.dd_lu_dev.ld_type->ldt_ctx_tags);
@@ -1745,7 +1746,7 @@ static int osp_import_event(struct obd_device *obd, struct obd_import *imp,
 		break;
 	case IMP_EVENT_INVALIDATE:
 		if (d->opd_connect_mdt)
-			osp_invalidate_request(d);
+			osp_invalidate_request(d, true);
 
 		if (obd->obd_namespace == NULL)
 			break;

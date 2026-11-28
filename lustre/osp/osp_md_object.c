@@ -1217,12 +1217,15 @@ static ssize_t osp_md_write(const struct lu_env *env, struct dt_object *dt,
 	CDEBUG(D_INFO, "write "DFID" offset = %llu length = %zu\n",
 	       PFID(lu_object_fid(&dt->do_lu)), *pos, buf->lb_len);
 
-	rc = OSP_UPDATE_RPC_PACK(env, out_write_pack, update,
-				 lu_object_fid(&dt->do_lu), buf, *pos);
+	/* Before packing, so a write to a stale object leaves no update in
+	 * a request with no version, see osp_send_update_req().
+	 */
+	rc = osp_check_and_set_rpc_version(oth, obj);
 	if (rc < 0)
 		RETURN(rc);
 
-	rc = osp_check_and_set_rpc_version(oth, obj);
+	rc = OSP_UPDATE_RPC_PACK(env, out_write_pack, update,
+				 lu_object_fid(&dt->do_lu), buf, *pos);
 	if (rc < 0)
 		RETURN(rc);
 
