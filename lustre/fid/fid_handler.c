@@ -176,12 +176,22 @@ static int __seq_set_init(const struct lu_env *env,
 			  struct lu_server_seq *seq)
 {
 	struct lu_seq_range *space = &seq->lss_space;
+	struct lu_seq_range old_space = *space;
 	int rc;
 
 	range_alloc(&seq->lss_lowater_set, space, seq->lss_set_width);
 	range_alloc(&seq->lss_hiwater_set, space, seq->lss_set_width);
 
 	rc = seq_store_update(env, seq, NULL, 1);
+	if (rc) {
+		/*
+		 * The new sets are not on disk.  Drop them so they are not
+		 * used, and the next request tries again (LU-21301).
+		 */
+		*space = old_space;
+		lu_seq_range_init(&seq->lss_lowater_set);
+		lu_seq_range_init(&seq->lss_hiwater_set);
+	}
 
 	return rc;
 }
@@ -200,6 +210,10 @@ static int __seq_set_init(const struct lu_env *env,
  * a write operation is initiated to allocate new hiwater range.
  * if last seq write opearion is still not committed, current operation is
  * flaged as sync write op.
+ *
+ * If that write fails, the old sets are restored, so no sequence is handed
+ * out from a set whose allocation is not on disk.  The next request tries
+ * the switch again (LU-21301).
  */
 static int range_alloc_set(const struct lu_env *env,
 			   struct lu_seq_range *out,
@@ -210,16 +224,24 @@ static int range_alloc_set(const struct lu_env *env,
 	struct lu_seq_range *hiset = &seq->lss_hiwater_set;
 	int rc = 0;
 
-	if (lu_seq_range_is_zero(loset))
-		__seq_set_init(env, seq);
+	if (lu_seq_range_is_zero(loset)) {
+		rc = __seq_set_init(env, seq);
+		if (rc)
+			RETURN(rc);
+	}
 
-	if (CFS_FAIL_CHECK(OBD_FAIL_SEQ_ALLOC)) /* exhaust set */
+	/* exhaust set; with OBD_FAIL_SEQ_STORE its update then fails */
+	if (CFS_FAIL_CHECK(OBD_FAIL_SEQ_ALLOC) ||
+	    CFS_FAIL_PRECHECK(OBD_FAIL_SEQ_STORE))
 		loset->lsr_start = loset->lsr_end;
 
 	if (lu_seq_range_is_exhausted(loset)) {
 		/* reached high water mark. */
 		struct lu_device *dev = seq->lss_site->ss_lu->ls_top_dev;
 		int obd_num_clients = dev->ld_obd->obd_num_exports;
+		struct lu_seq_range old_space = *space;
+		struct lu_seq_range old_loset = *loset;
+		struct lu_seq_range old_hiset = *hiset;
 		__u64 set_sz;
 
 		/* calculate new seq width based on number of clients */
@@ -234,6 +256,11 @@ static int range_alloc_set(const struct lu_env *env,
 
 		/* update ondisk seq with new *space */
 		rc = seq_store_update(env, seq, NULL, seq->lss_need_sync);
+		if (rc) {
+			*space = old_space;
+			*loset = old_loset;
+			*hiset = old_hiset;
+		}
 	}
 
 	LASSERTF(!lu_seq_range_is_exhausted(loset) ||
@@ -246,21 +273,9 @@ static int range_alloc_set(const struct lu_env *env,
 	RETURN(rc);
 }
 
-/**
- * seq_server_check_and_alloc_super() - Check if the sequence server has
- * sequence available
- * @env: execution environment
- * @seq: server sequence
- *
- * Check if the sequence server has sequence available, if not, then
- * allocating super sequence from sequence manager (MDT0).
- *
- * Return:
- * * %0: if there is enough sequence or allocating new sequence succeeds
- * * %-ERRNO: if allocating new sequence fails
- */
-int seq_server_check_and_alloc_super(const struct lu_env *env,
-				     struct lu_server_seq *seq)
+/* see seq_server_check_and_alloc_super(), called with lss_mutex held */
+static int __seq_server_check_and_alloc_super(const struct lu_env *env,
+					      struct lu_server_seq *seq)
 {
 	struct lu_seq_range *space = &seq->lss_space;
 	int rc = 0;
@@ -297,10 +312,37 @@ int seq_server_check_and_alloc_super(const struct lu_env *env,
 		}
 	}
 
-	if (lu_seq_range_is_zero(&seq->lss_lowater_set) && seq->lss_set_width)
-		__seq_set_init(env, seq);
+	if (!rc && lu_seq_range_is_zero(&seq->lss_lowater_set) &&
+	    seq->lss_set_width)
+		rc = __seq_set_init(env, seq);
 
 	RETURN(rc);
+}
+
+/**
+ * seq_server_check_and_alloc_super() - Check if the sequence server has
+ * sequence available
+ * @env: execution environment
+ * @seq: server sequence
+ *
+ * Check if the sequence server has sequence available, if not, then
+ * allocating super sequence from sequence manager (MDT0).
+ *
+ * Return:
+ * * %0: if there is enough sequence or allocating new sequence succeeds
+ * * %-ERRNO: if allocating new sequence fails
+ */
+int seq_server_check_and_alloc_super(const struct lu_env *env,
+				     struct lu_server_seq *seq)
+{
+	int rc;
+
+	/* serialize with seq_server_alloc_meta() (LU-21301) */
+	mutex_lock(&seq->lss_mutex);
+	rc = __seq_server_check_and_alloc_super(env, seq);
+	mutex_unlock(&seq->lss_mutex);
+
+	return rc;
 }
 EXPORT_SYMBOL(seq_server_check_and_alloc_super);
 
@@ -316,7 +358,7 @@ static int __seq_server_alloc_meta(struct lu_server_seq *seq,
 	LASSERT(lu_seq_range_is_sane(space));
 
 restart:
-	rc = seq_server_check_and_alloc_super(env, seq);
+	rc = __seq_server_check_and_alloc_super(env, seq);
 	if (rc < 0) {
 		if (rc == -EINPROGRESS || rc == -EAGAIN) {
 			static int printed;

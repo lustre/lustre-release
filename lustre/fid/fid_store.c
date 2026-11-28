@@ -47,7 +47,13 @@ static void seq_update_cb(struct lu_env *env, struct thandle *th,
 
 	LASSERT(ccb->suc_seq != NULL);
 
-	ccb->suc_seq->lss_need_sync = 0;
+	/*
+	 * If the update did not commit, the hiwater set it covers is not
+	 * durable.  Keep lss_need_sync so the next set switch is a sync
+	 * update, and fails if the device can no longer commit (LU-21301).
+	 */
+	if (!err)
+		ccb->suc_seq->lss_need_sync = 0;
 	OBD_FREE_PTR(ccb);
 }
 
@@ -75,7 +81,21 @@ static int seq_update_cb_add(struct thandle *th, struct lu_server_seq *seq)
 	return rc;
 }
 
-/* This function implies that caller takes care about locking. */
+/**
+ * seq_store_update() - write the sequence space of @seq to its store
+ * @env: execution environment
+ * @seq: server sequence manager, serialized by the caller
+ * @out: if not NULL, the super-sequence to add to the FLDB
+ * @sync: if non-zero, wait for the update to commit
+ *
+ * Callers must not hand out sequences that depend on this update unless
+ * it returns 0.  A sync update returns 0 only once it is committed.
+ *
+ * Return:
+ * * %0: the update is written (and committed, if @sync), or the device
+ *   is read-only
+ * * %negative: the update failed or did not commit
+ */
 int seq_store_update(const struct lu_env *env, struct lu_server_seq *seq,
 		     struct lu_seq_range *out, int sync)
 {
@@ -83,49 +103,69 @@ int seq_store_update(const struct lu_env *env, struct lu_server_seq *seq,
 	struct seq_thread_info *info;
 	struct thandle *th;
 	loff_t pos = 0;
+	int rc2;
 	int rc;
+
+	ENTRY;
 
 	if (dt_dev->dd_rdonly)
 		RETURN(0);
+
+	/* simulate a failed store, e.g. an aborted journal (LU-21301) */
+	if (CFS_FAIL_CHECK(OBD_FAIL_SEQ_STORE))
+		RETURN(-EIO);
 
 	info = lu_context_key_get(&env->le_ctx, &seq_thread_key);
 	LASSERT(info != NULL);
 
 	th = dt_trans_create(env, dt_dev);
-	if (IS_ERR(th))
-		RETURN(PTR_ERR(th));
+	if (IS_ERR(th)) {
+		rc = PTR_ERR(th);
+		CERROR("%s: cannot create sequence update: rc = %d\n",
+		       seq->lss_name, rc);
+		RETURN(rc);
+	}
 
 	/* Store ranges in le format. */
 	range_cpu_to_le(&info->sti_space, &seq->lss_space);
 
 	rc = dt_declare_record_write(env, seq->lss_obj,
 				     seq_store_buf(info), 0, th);
-	if (rc)
+	if (rc) {
+		CERROR("%s: cannot declare sequence update: rc = %d\n",
+		       seq->lss_name, rc);
 		GOTO(exit, rc);
+	}
 
 	if (out) {
 		rc = fld_declare_server_create(env,
 					       seq->lss_site->ss_server_fld,
 					       out, th);
-		if (rc)
+		if (rc) {
+			CERROR("%s: cannot declare FLDB insert "DRANGE": rc = %d\n",
+			       seq->lss_name, PRANGE(out), rc);
 			GOTO(exit, rc);
+		}
 	}
 
 	rc = dt_trans_start_local(env, dt_dev, th);
-	if (rc)
+	if (rc) {
+		CERROR("%s: cannot start sequence update: rc = %d\n",
+		       seq->lss_name, rc);
 		GOTO(exit, rc);
+	}
 
 	rc = dt_record_write(env, seq->lss_obj, seq_store_buf(info), &pos, th);
 	if (rc) {
-		CERROR("%s: Can't write space data, rc %d\n",
+		CERROR("%s: cannot write sequence space: rc = %d\n",
 		       seq->lss_name, rc);
 		GOTO(exit, rc);
 	} else if (out) {
 		rc = fld_server_create(env, seq->lss_site->ss_server_fld, out,
 				       th);
 		if (rc) {
-			CERROR("%s: Can't Update fld database, rc %d\n",
-				seq->lss_name, rc);
+			CERROR("%s: cannot insert FLDB "DRANGE": rc = %d\n",
+			       seq->lss_name, PRANGE(out), rc);
 			GOTO(exit, rc);
 		}
 	}
@@ -139,8 +179,14 @@ int seq_store_update(const struct lu_env *env, struct lu_server_seq *seq,
 
 	th->th_sync |= sync;
 exit:
-	dt_trans_stop(env, dt_dev, th);
-	return rc;
+	/* for a sync update this also reports a failed commit */
+	rc2 = dt_trans_stop(env, dt_dev, th);
+	if (rc2 && !rc) {
+		CERROR("%s: cannot %s sequence update: rc = %d\n",
+		       seq->lss_name, sync ? "commit" : "stop", rc2);
+		rc = rc2;
+	}
+	RETURN(rc);
 }
 
 /*

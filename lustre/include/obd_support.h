@@ -590,6 +590,7 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_SEQ                     0x1000
 #define OBD_FAIL_SEQ_QUERY_NET           0x1001
 #define OBD_FAIL_SEQ_EXHAUST		 0x1002
+#define OBD_FAIL_SEQ_STORE		 0x1004
 
 #define OBD_FAIL_FLD                     0x1100
 #define OBD_FAIL_FLD_QUERY_NET           0x1101
