@@ -3876,77 +3876,6 @@ static inline bool lod_lum_is_foreign(const struct lov_user_md *lum)
 }
 
 /**
- * lod_qos_unbind_ec_links() - Turn mirror id EC pairs into link id pairs
- * @lo: LOD object with the components parsed from @comp_v1
- * @comp_v1: composite layout from the user, in CPU byte order
- *
- * A layout copied from an existing file through the lustre.lov xattr (as
- * "tar --xattrs" or "rsync -X" restore it) pairs each EC data component
- * with its parity component by mirror id: the link id of each one is the
- * mirror id of the other.  The new file gets new component ids in
- * lod_striped_create(), so these mirror ids do not name anything here,
- * and lod_layout_scrub() would clear the EC fields of the data component.
- * Give each such pair a link id that is unique in the layout and set
- * LCME_FL_IS_LINK_ID on both, as llapi does for a new EC layout, so that
- * lod_bind_data_parity() binds them to the new mirror ids (LU-21143).
- */
-static void lod_qos_unbind_ec_links(struct lod_object *lo,
-				    const struct lov_comp_md_v1 *comp_v1)
-{
-	const struct lov_comp_md_entry_v1 *ents = comp_v1->lcm_entries;
-	__u16 link_id = 0;
-	int i;
-	int j;
-
-	for (i = 0; i < lo->ldo_comp_cnt; i++) {
-		struct lod_layout_component *comp = &lo->ldo_comp_entries[i];
-
-		if ((comp->llc_flags & LCME_FL_IS_LINK_ID) &&
-		    comp->llc_mirror_link_id > link_id)
-			link_id = comp->llc_mirror_link_id;
-	}
-
-	for (i = 0; i < lo->ldo_comp_cnt; i++) {
-		struct lod_layout_component *data = &lo->ldo_comp_entries[i];
-		__u16 data_mid;
-
-		if ((data->llc_flags & (LCME_FL_PARITY | LCME_FL_IS_LINK_ID)) ||
-		    !data->llc_mirror_link_id)
-			continue;
-
-		data_mid = mirror_id_of(ents[i].lcme_id);
-		if (!data_mid)
-			continue;
-
-		for (j = 0; j < lo->ldo_comp_cnt; j++) {
-			struct lod_layout_component *parity =
-				&lo->ldo_comp_entries[j];
-			__u16 parity_mid;
-
-			if (!(parity->llc_flags & LCME_FL_PARITY) ||
-			    (parity->llc_flags & LCME_FL_IS_LINK_ID))
-				continue;
-
-			parity_mid = mirror_id_of(ents[j].lcme_id);
-			if (parity_mid != data->llc_mirror_link_id ||
-			    parity->llc_mirror_link_id != data_mid ||
-			    !lu_extent_is_equal(&parity->llc_extent,
-						&data->llc_extent))
-				continue;
-
-			if (link_id == U16_MAX)
-				return;
-			link_id++;
-			data->llc_mirror_link_id = link_id;
-			parity->llc_mirror_link_id = link_id;
-			data->llc_flags |= LCME_FL_IS_LINK_ID;
-			parity->llc_flags |= LCME_FL_IS_LINK_ID;
-			break;
-		}
-	}
-}
-
-/**
  * lod_qos_parse_config() - Parse suggested striping configuration.
  * @env: execution environment for this thread
  * @lo: LOD object
@@ -4194,7 +4123,9 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 	}
 
 	if (lo->ldo_is_composite) {
-		lod_qos_unbind_ec_links(lo, comp_v1);
+		lod_layout_unbind_ec_links(lo->ldo_comp_entries,
+					   lo->ldo_comp_cnt,
+					   comp_v1->lcm_entries);
 		lod_layout_scrub(lo->ldo_comp_entries, lo->ldo_comp_cnt);
 	}
 

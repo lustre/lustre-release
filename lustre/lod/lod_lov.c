@@ -1425,6 +1425,74 @@ void lod_layout_scrub(struct lod_layout_component *comps, int cnt)
 }
 
 /**
+ * lod_layout_unbind_ec_links() - Turn mirror id EC pairs into link id pairs
+ * @comps: components parsed from @ents
+ * @cnt: number of components
+ * @ents: layout entries from the user or a directory default, in CPU order
+ *
+ * A layout copied from an existing file through the lustre.lov xattr (as
+ * "tar --xattrs", "rsync -X" or "lfs setstripe --copy" send it) pairs each
+ * EC data component with its parity component by mirror id: the link id of
+ * each one is the mirror id of the other.  A file created from it gets new
+ * component ids in lod_striped_create(), so these mirror ids do not name
+ * anything there, and lod_layout_scrub() would clear the EC fields of the
+ * data component.  Give each such pair a link id that is unique in the
+ * layout and set LCME_FL_IS_LINK_ID on both, as llapi does for a new EC
+ * layout, so that lod_bind_data_parity() binds them to the new mirror ids.
+ */
+void lod_layout_unbind_ec_links(struct lod_layout_component *comps, int cnt,
+				const struct lov_comp_md_entry_v1 *ents)
+{
+	__u16 link_id = 0;
+	int i;
+	int j;
+
+	for (i = 0; i < cnt; i++) {
+		if ((comps[i].llc_flags & LCME_FL_IS_LINK_ID) &&
+		    comps[i].llc_mirror_link_id > link_id)
+			link_id = comps[i].llc_mirror_link_id;
+	}
+
+	for (i = 0; i < cnt; i++) {
+		struct lod_layout_component *data = &comps[i];
+		__u16 data_mid = mirror_id_of(ents[i].lcme_id);
+		__u16 data_link;
+
+		if (ents[i].lcme_flags & (LCME_FL_PARITY | LCME_FL_IS_LINK_ID))
+			continue;
+
+		data_link = lcme_timestamp_id_unpack(ents[i].lcme_time_and_id);
+		if (!data_mid || !data_link)
+			continue;
+
+		for (j = 0; j < cnt; j++) {
+			const struct lov_comp_md_entry_v1 *pent = &ents[j];
+			struct lod_layout_component *parity = &comps[j];
+
+			if (!(pent->lcme_flags & LCME_FL_PARITY) ||
+			    (parity->llc_flags & LCME_FL_IS_LINK_ID))
+				continue;
+
+			if (mirror_id_of(pent->lcme_id) != data_link ||
+			    lcme_timestamp_id_unpack(pent->lcme_time_and_id) !=
+			    data_mid ||
+			    !lu_extent_is_equal(&parity->llc_extent,
+						&data->llc_extent))
+				continue;
+
+			if (link_id == U16_MAX)
+				return;
+			link_id++;
+			data->llc_mirror_link_id = link_id;
+			parity->llc_mirror_link_id = link_id;
+			data->llc_flags |= LCME_FL_IS_LINK_ID;
+			parity->llc_flags |= LCME_FL_IS_LINK_ID;
+			break;
+		}
+	}
+}
+
+/**
  * lod_lovea_scrub() - lod_layout_scrub() for a packed layout
  * @lcm: composite layout in on-disk byte order
  * @size: number of valid bytes at @lcm

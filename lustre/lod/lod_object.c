@@ -6056,6 +6056,12 @@ static int lod_get_default_lov_striping(const struct lu_env *env,
 		}
 	}
 
+	/* a default copied from an EC file pairs data/parity by mirror id */
+	if (want_composite)
+		lod_layout_unbind_ec_links(lds->lds_def_comp_entries,
+					   lds->lds_def_comp_cnt,
+					   lcm->lcm_entries);
+
 	/* unconditional: the O_APPEND path copies the EC stripe counts but
 	 * clears lds_def_striping_is_composite
 	 */

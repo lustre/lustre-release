@@ -10,6 +10,8 @@
 #   differ from the ids the copy gets, so a link id that is only kept and
 #   not bound to the new mirrors is also caught.  "lfs setstripe --copy"
 #   and "lfs migrate" without a new layout send the layout the same way.
+#   A directory default copied from the file left new files in it with a
+#   parity component that linked to nothing, so creating them failed.
 # keywords: [lod, ec, flr, layout, migrate]
 # duration: 10
 # requires:
@@ -81,7 +83,10 @@ test_43b() {
 	local copy=$tf.copy
 	local copy2=$tf.copy2
 
-	stack_trap "rm -f $tf $copy $copy2"
+	local dir=$DIR/$tdir
+	local dir2=$DIR/$tdir.2
+
+	stack_trap "rm -rf $tf $copy $copy2 $dir $dir2"
 
 	# mirror 1 is plain, mirror 2 the EC data and mirror 3 its parity;
 	# without mirror 1 the copy names them 1 and 2
@@ -129,7 +134,26 @@ test_43b() {
 	sub_test_43b_check_pairs $copy2
 	$LFS mirror verify $copy2 || error "verify $copy2 failed"
 
-	# so does "lfs migrate" without a new layout, which leaves the
+	# a directory default copied from the file, by "lfs setstripe --copy"
+	# or the lustre.lov xattr, gives new files in it bound EC pairs
+	test_mkdir $dir
+	test_mkdir $dir2
+	$LFS setstripe --copy $tf $dir ||
+		error "setstripe --copy $tf $dir failed"
+	setfattr -n lustre.lov -v $value $dir2 ||
+		error "setfattr lustre.lov on $dir2 failed"
+	# a subdirectory stores the default it inherited with bound link ids
+	test_mkdir $dir/sub
+
+	local f
+	for f in $dir/$tfile $dir2/$tfile $dir/sub/$tfile; do
+		cp $tf $f || error "cp $tf $f failed"
+		$LFS mirror resync $f || error "resync $f failed"
+		sub_test_43b_check_pairs $f
+		$LFS mirror verify $f || error "verify $f failed"
+	done
+
+	# "lfs migrate" without a new layout sends it too, and leaves the
 	# parity stale (LU-21130)
 	$LFS migrate $tf || error "migrate $tf failed"
 	$LFS mirror resync $tf || error "resync $tf after migrate failed"

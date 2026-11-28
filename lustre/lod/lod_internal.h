@@ -826,6 +826,8 @@ int lod_generate_lovea_template(const struct lu_env *env, struct lod_object *lo,
 				struct lov_mds_md *lmm, int *lmm_size);
 int lod_ea_store_resize(struct lod_thread_info *info, size_t size);
 void lod_layout_scrub(struct lod_layout_component *comps, int cnt);
+void lod_layout_unbind_ec_links(struct lod_layout_component *comps, int cnt,
+				const struct lov_comp_md_entry_v1 *ents);
 void lod_lovea_scrub(struct lov_comp_md_v1 *lcm, size_t size);
 int lod_def_striping_comp_resize(struct lod_default_striping *lds, __u16 count);
 void lod_free_def_comp_entries(struct lod_default_striping *lds);
