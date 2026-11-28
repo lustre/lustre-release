@@ -2686,6 +2686,13 @@ static int osd_fallocate_preallocate(const struct lu_env *env,
 		if (!blen && CFS_FAIL_CHECK(OBD_FAIL_OSD_FALLOCATE_RESTART))
 			GOTO(out, rc = -EAGAIN);
 
+		/*
+		 * The whole range is mapped: do not ask for the credits of
+		 * another iteration, which may never fit (LU-20629).
+		 */
+		if (!blen)
+			GOTO(out, rc = 0);
+
 		/* do not attempt to extend an old transaction */
 		if (handle->h_transaction->t_state != T_RUNNING)
 			GOTO(out, rc = -EAGAIN);
@@ -2697,11 +2704,13 @@ static int osd_fallocate_preallocate(const struct lu_env *env,
 			GOTO(out, rc = -EAGAIN);
 
 		rc = osd_extend_trans(handle, oh->ot_credits_iter, inode);
+		if (CFS_FAIL_CHECK(OBD_FAIL_OSD_FALLOCATE_EXTEND) && !rc)
+			rc = 1;
 		if (rc > 0)
 			GOTO(out, rc = -EAGAIN);
 		if (rc)
 			GOTO(out, rc);
-}
+	}
 
 out:
 	inode_unlock(inode);
