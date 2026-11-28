@@ -2018,7 +2018,8 @@ static int mdt_swap_layouts(struct tgt_session_info *tsi)
 	/* SWAP_LAYOUTS_MDS_RELEASE is server-only (HSM release). Never honor
 	 * it from the client ioctl path or uid/gid checks are skipped.
 	 */
-	msl->msl_flags &= ~SWAP_LAYOUTS_MDS_RELEASE;
+	msl->msl_flags &= ~(SWAP_LAYOUTS_MDS_RELEASE | SWAP_LAYOUTS_MDS_PARITY);
+	msl->msl_flags |= mdt_swap_parity_flag(info->mti_exp);
 
 	/*
 	 * Extended mdc_swap_layouts carries msl_fid1/msl_fid2. Evaluate once:

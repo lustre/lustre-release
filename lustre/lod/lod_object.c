@@ -10840,6 +10840,243 @@ static int lod_layout_instantiate(const struct lu_env *env,
 	RETURN(rc);
 }
 
+/**
+ * lod_lcm_find_ec_kp() - Find the EC geometry of a data component
+ * @lcm: composite layout, as stored on disk
+ * @size: size of @lcm
+ * @lod_comp: data component to look for
+ * @ext: extent of @lod_comp
+ * @kp: set to the k and p protecting the data component
+ *
+ * Return: true if @lcm has a data component with the same extent, stripe
+ * count and stripe size as @lod_comp, linked to a parity component
+ */
+static bool lod_lcm_find_ec_kp(const struct lov_comp_md_v1 *lcm, size_t size,
+			       const struct lod_layout_component *lod_comp,
+			       const struct lu_extent *ext,
+			       struct lod_ec_kp *kp)
+{
+	const struct lov_comp_md_entry_v1 *ent, *par;
+	const struct lov_mds_md *lmm;
+	__u16 count = le16_to_cpu(lcm->lcm_entry_count);
+	__u32 offset;
+	__u16 link;
+	int i, j;
+
+	if (size < sizeof(*lcm) + count * sizeof(*ent))
+		return false;
+
+	for (i = 0; i < count; i++) {
+		ent = &lcm->lcm_entries[i];
+		offset = le32_to_cpu(ent->lcme_offset);
+		if (le32_to_cpu(ent->lcme_flags) & LCME_FL_PARITY ||
+		    !ent->lcme_dstripe_count || !ent->lcme_cstripe_count ||
+		    le64_to_cpu(ent->lcme_extent.e_start) != ext->e_start ||
+		    le64_to_cpu(ent->lcme_extent.e_end) != ext->e_end ||
+		    offset > size - sizeof(*lmm))
+			continue;
+
+		lmm = (const void *)lcm + offset;
+		if (le16_to_cpu(lmm->lmm_stripe_count) !=
+		    lod_comp->llc_stripe_count ||
+		    le32_to_cpu(lmm->lmm_stripe_size) !=
+		    lod_comp->llc_stripe_size)
+			continue;
+
+		link = lcme_timestamp_id_unpack(
+				le64_to_cpu(ent->lcme_time_and_id));
+		for (j = 0; j < count; j++) {
+			par = &lcm->lcm_entries[j];
+			if (le32_to_cpu(par->lcme_flags) & LCME_FL_PARITY &&
+			    mirror_id_of(le32_to_cpu(par->lcme_id)) == link &&
+			    par->lcme_extent.e_start ==
+			    ent->lcme_extent.e_start &&
+			    par->lcme_extent.e_end == ent->lcme_extent.e_end) {
+				kp->lek_k = ent->lcme_dstripe_count;
+				kp->lek_p = ent->lcme_cstripe_count;
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/**
+ * lod_add_saved_parity() - Add the parity of a previous layout in memory
+ * @lo: object whose layout was swapped, loaded, with ldo_layout_mutex held
+ * @mlc: layout change, with the previous layout of @lo in @mlc_buf
+ *
+ * A layout swapped in by a client that cannot see the parity, such as one
+ * copied by "lfs migrate" or an HSM restore, has none.  Protect a data mirror
+ * of it again with the parity of the previous layout, if its components have
+ * the same extents, stripe counts and stripe sizes as data components
+ * protected there.  The new parity is stale, for a resync to rebuild it.
+ *
+ * Return:
+ * * %0 on success
+ * * %-EALREADY if no parity is added, and @lo is unchanged
+ * * %negative on other errors, then @lo must be freed
+ */
+static int lod_add_saved_parity(struct lod_object *lo,
+				struct md_layout_change *mlc)
+{
+	const struct lov_comp_md_v1 *lcm = mlc->mlc_buf.lb_buf;
+	struct lod_layout_component *lod_comp;
+	struct lod_ec_kp *kp;
+	struct lu_extent ext;
+	int start, end, count, kp_cnt;
+	int i, m, rc;
+
+	if (lo->ldo_is_foreign || !lo->ldo_comp_cnt)
+		return -EALREADY;
+
+	for (i = 0; i < lo->ldo_comp_cnt; i++)
+		if (lo->ldo_comp_entries[i].llc_flags & LCME_FL_PARITY)
+			return -EALREADY;
+
+	kp_cnt = lo->ldo_comp_cnt;
+	OBD_ALLOC_PTR_ARRAY(kp, kp_cnt);
+	if (!kp)
+		return -ENOMEM;
+
+	/* the first data mirror in sync whose components all match */
+	for (m = 0; m < max_t(int, lo->ldo_mirror_count, 1); m++) {
+		start = lo->ldo_mirror_count > 1 ?
+			lo->ldo_mirrors[m].lme_start : 0;
+		end = lo->ldo_mirror_count > 1 ?
+		      lo->ldo_mirrors[m].lme_end : lo->ldo_comp_cnt - 1;
+		count = end - start + 1;
+		if (lo->ldo_mirror_count > 1 &&
+		    (lo->ldo_mirrors[m].lme_hsm ||
+		     lo->ldo_mirrors[m].lme_stale))
+			continue;
+
+		for (i = 0; i < count; i++) {
+			lod_comp = &lo->ldo_comp_entries[start + i];
+			ext = lo->ldo_is_composite ? lod_comp->llc_extent :
+			      (struct lu_extent){ 0, LUSTRE_EOF };
+			if (!lod_comp_can_add_parity(lod_comp) ||
+			    !lod_lcm_find_ec_kp(lcm, mlc->mlc_buf.lb_len,
+						lod_comp, &ext, &kp[i]))
+				break;
+		}
+		if (i == count)
+			break;
+	}
+	if (m == max_t(int, lo->ldo_mirror_count, 1))
+		GOTO(free, rc = -EALREADY);
+
+	rc = lod_layout_add_parity(lo, start, end, kp, true);
+	if (rc)
+		GOTO(free, rc);
+
+	lo->ldo_flr_state = (lo->ldo_flr_state & LCM_FL_PCC_RDONLY) |
+			    LCM_FL_WRITE_PENDING;
+	lod_obj_inc_layout_gen(lo);
+free:
+	OBD_FREE_PTR_ARRAY(kp, kp_cnt);
+
+	return rc;
+}
+
+/**
+ * lod_declare_add_parity() - Declare adding the parity of a previous layout
+ * @env: execution environment
+ * @lo: object whose layout was swapped
+ * @mlc: layout change, with the previous layout of @lo in @mlc_buf
+ * @th: transaction handle
+ *
+ * Build the layout with the parity only to declare its size, then drop it:
+ * lod_layout_add_parity_exec() builds it again under the object lock, so the
+ * cache never holds a layout that the transaction might not write.
+ *
+ * Return:
+ * * %0 on success
+ * * %-EALREADY if no parity is added
+ * * %negative on other errors
+ */
+static int lod_declare_add_parity(const struct lu_env *env,
+				  struct lod_object *lo,
+				  struct md_layout_change *mlc,
+				  struct thandle *th)
+{
+	struct lod_thread_info *info = lod_env_info(env);
+	const struct lov_comp_md_v1 *lcm = mlc->mlc_buf.lb_buf;
+	int rc;
+
+	ENTRY;
+
+	if (!lcm || mlc->mlc_buf.lb_len < sizeof(*lcm) ||
+	    le32_to_cpu(lcm->lcm_magic) != LOV_MAGIC_COMP_V1)
+		RETURN(-EALREADY);
+
+	rc = lod_striping_load(env, lo);
+	if (rc)
+		RETURN(rc);
+
+	/* the object is cached, and lod_obj_for_each_stripe() may walk it */
+	mutex_lock(&lo->ldo_layout_mutex);
+	/* the generation that lod_layout_add_parity_exec() must still find */
+	rc = lod_save_layout_gen_intrans(info, lo);
+	if (!rc)
+		rc = lod_add_saved_parity(lo, mlc);
+	if (!rc)
+		info->lti_buf.lb_len = lod_comp_md_size(lo, false);
+	if (rc != -EALREADY)
+		lod_striping_free_nolock(env, lo);
+	mutex_unlock(&lo->ldo_layout_mutex);
+	if (rc)
+		RETURN(rc);
+
+	rc = lod_sub_declare_xattr_set(env, lod_object_child(lo),
+				       &info->lti_buf, XATTR_NAME_LOV, 0, th);
+	RETURN(rc);
+}
+
+/**
+ * lod_layout_add_parity_exec() - Add the parity of a previous layout
+ * @env: execution environment
+ * @lo: object whose layout was swapped
+ * @mlc: layout change, with the previous layout of @lo in @mlc_buf
+ * @th: transaction handle
+ *
+ * Return: %0 on success, %-EAGAIN if the layout changed since
+ * lod_declare_add_parity(), or %negative on other errors
+ */
+static int lod_layout_add_parity_exec(const struct lu_env *env,
+				      struct lod_object *lo,
+				      struct md_layout_change *mlc,
+				      struct thandle *th)
+{
+	struct lod_thread_info *info = lod_env_info(env);
+	int rc;
+
+	ENTRY;
+
+	rc = lod_striping_load(env, lo);
+	if (rc)
+		RETURN(rc);
+
+	mutex_lock(&lo->ldo_layout_mutex);
+	rc = lod_check_layout_gen_intrans(info, lo);
+	if (rc > 0)
+		rc = -EAGAIN;
+	else if (!rc)
+		rc = lod_add_saved_parity(lo, mlc);
+	if (rc && rc != -EALREADY)
+		lod_striping_free_nolock(env, lo);
+	mutex_unlock(&lo->ldo_layout_mutex);
+	if (rc)
+		RETURN(rc);
+
+	rc = lod_striped_create(env, &lo->ldo_obj, &info->lti_attr, NULL, th);
+	if (rc)
+		lod_striping_free(env, lo);
+
+	RETURN(rc);
+}
+
 static int lod_declare_layout_change(const struct lu_env *env,
 		struct dt_object *dt, struct md_layout_change *mlc,
 		struct thandle *th)
@@ -10849,6 +11086,16 @@ static int lod_declare_layout_change(const struct lu_env *env,
 	int rc;
 
 	ENTRY;
+
+	if (mlc->mlc_opc == MD_LAYOUT_ADD_PARITY) {
+		if (!S_ISREG(dt->do_lu.lo_header->loh_attr) ||
+		    !dt_object_exists(dt) ||
+		    dt_object_remote(dt_object_child(dt)))
+			RETURN(-EALREADY);
+
+		rc = lod_declare_add_parity(env, lo, mlc, th);
+		RETURN(rc);
+	}
 
 	if (S_ISDIR(dt->do_lu.lo_header->loh_attr)) {
 		LASSERT(dir_mlc_declare_ops[mlc->mlc_opc]);
@@ -10945,6 +11192,11 @@ static int lod_layout_change(const struct lu_env *env, struct dt_object *dt,
 
 	if (mlc->mlc_opc == MD_LAYOUT_INSTANTIATE) {
 		rc = lod_layout_instantiate(env, dt, mlc, th);
+		RETURN(rc);
+	}
+
+	if (mlc->mlc_opc == MD_LAYOUT_ADD_PARITY) {
+		rc = lod_layout_add_parity_exec(env, lo, mlc, th);
 		RETURN(rc);
 	}
 

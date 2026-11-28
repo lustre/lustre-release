@@ -1003,6 +1003,16 @@ int mdt_add_dirty_flag(struct mdt_thread_info *info, struct mdt_object *mo,
 #define MDT_LMM_FILTER_GROWTH	(sizeof(struct lov_comp_md_entry_v1) + \
 				 sizeof(struct lov_hsm_md))
 __u32 mdt_exp_layout_patterns(struct obd_export *exp);
+
+/* ask MDD to add back to a swapped layout the parity that @exp cannot see */
+static inline enum lustre_swap_layouts_flags
+mdt_swap_parity_flag(struct obd_export *exp)
+{
+	if (!exp || mdt_exp_layout_patterns(exp) & LOV_PATTERN_PARITY)
+		return 0;
+
+	return SWAP_LAYOUTS_MDS_PARITY;
+}
 bool mdt_lmm_is_filtered(struct obd_export *exp, const struct lov_mds_md *lmm,
 			 int size);
 int mdt_lmm_filter_buf(struct obd_export *exp, void *buf, int size,

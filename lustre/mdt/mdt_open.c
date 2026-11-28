@@ -2403,7 +2403,9 @@ static int mdt_close_handle_layouts(struct mdt_thread_info *info,
 		const struct lu_fid *ofid2 = NULL;
 		__u64 dv1 = data->cd_data_version;
 		__u64 dv2 = 0;
-		enum lustre_swap_layouts_flags flags = 0;
+		enum lustre_swap_layouts_flags flags;
+
+		flags = mdt_swap_parity_flag(info->mti_exp);
 
 		if (ma->ma_attr_flags & MDS_CLOSE_LAYOUT_SWAP_HSM) {
 			/* Compat: new clients send new dataversion in

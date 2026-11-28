@@ -3343,6 +3343,108 @@ static int mdd_swap_single_stripe(struct lov_mds_md *fst_lmm,
 	RETURN(0);
 }
 
+/* does the composite layout in @buf have a parity component with @flags */
+static bool mdd_lmm_has_parity(const struct lu_buf *buf, __u32 flags)
+{
+	const struct lov_comp_md_v1 *lcm = buf->lb_buf;
+	int count, i;
+
+	if (!lcm || buf->lb_len < sizeof(*lcm) ||
+	    (le32_to_cpu(lcm->lcm_magic) & ~LOV_MAGIC_DEFINED) !=
+	    LOV_MAGIC_COMP_V1)
+		return false;
+
+	count = le16_to_cpu(lcm->lcm_entry_count);
+	if (buf->lb_len < sizeof(*lcm) + count * sizeof(lcm->lcm_entries[0]))
+		return false;
+
+	flags |= LCME_FL_PARITY;
+	for (i = 0; i < count; i++)
+		if ((le32_to_cpu(lcm->lcm_entries[i].lcme_flags) & flags) ==
+		    flags)
+			return true;
+
+	return false;
+}
+
+/**
+ * mdd_swap_add_parity() - Add back the parity that a layout swap dropped
+ * @env: execution environment
+ * @obj: object whose layout was swapped
+ * @old: layout that @obj had before the swap
+ * @new: layout that @obj has now
+ *
+ * A client that cannot see the parity swaps in a layout without it, e.g.
+ * copied by "lfs migrate" or an HSM restore.  Have LOD protect the new layout
+ * with the parity of @old again, stale, where its data components match, and
+ * log CL_FLRW so that a resync can rebuild it.  Also log CL_FLRW if the new
+ * layout already has stale parity, e.g. of an HSM restore volatile that got
+ * the parity from the saved layout, as none was logged for the volatile.
+ * The swap itself is done, so a failure here only leaves the file without
+ * parity, or without the record.
+ */
+static void mdd_swap_add_parity(const struct lu_env *env,
+				struct mdd_object *obj,
+				const struct lu_buf *old,
+				const struct lu_buf *new)
+{
+	struct mdd_device *mdd = mdd_obj2mdd_dev(obj);
+	struct md_layout_change mlc = {
+		.mlc_opc = MD_LAYOUT_ADD_PARITY,
+		.mlc_buf = *old,
+	};
+	struct thandle *handle;
+	const char *missing;
+	bool stale;
+	int rc;
+
+	/* an orphan or volatile partner is destroyed after the swap */
+	if (!S_ISREG(mdd_object_type(obj)) ||
+	    obj->mod_flags & (ORPHAN_OBJ | VOLATILE_OBJ))
+		return;
+
+	stale = mdd_lmm_has_parity(new, LCME_FL_STALE);
+	if (!stale && !mdd_lmm_has_parity(old, 0))
+		return;
+	missing = stale ? "resync record" : "parity";
+
+	handle = mdd_trans_create(env, mdd);
+	if (IS_ERR(handle))
+		GOTO(out, rc = PTR_ERR(handle));
+
+	if (!stale) {
+		rc = mdo_declare_layout_change(env, obj, &mlc, handle);
+		if (rc)
+			GOTO(stop, rc);
+	}
+
+	rc = mdd_declare_changelog_store(env, mdd, CL_FLRW, NULL, NULL, handle);
+	if (rc)
+		GOTO(stop, rc);
+
+	rc = mdd_trans_start(env, mdd, handle);
+	if (rc)
+		GOTO(stop, rc);
+
+	if (!stale) {
+		mdd_write_lock(env, obj, DT_TGT_CHILD);
+		rc = mdo_layout_change(env, obj, &mlc, handle);
+		mdd_write_unlock(env, obj);
+		if (rc)
+			GOTO(stop, rc);
+	}
+
+	missing = "resync record";
+	rc = mdd_changelog_data_store(env, mdd, CL_FLRW, 0, obj, handle, NULL);
+stop:
+	rc = mdd_trans_stop(env, mdd, rc, handle);
+out:
+	if (rc && rc != -EALREADY)
+		CWARN("%s: "DFID" has no %s after a layout swap: rc = %d\n",
+		      mdd_obj_dev_name(obj), PFID(mdd_object_fid(obj)),
+		      missing, rc);
+}
+
 /* swap layouts between 2 lustre objects */
 static int mdd_swap_layouts(const struct lu_env *env,
 			    struct md_object *obj1, struct md_object *obj2,
@@ -3904,6 +4006,13 @@ stop:
 	 */
 	if (!rc && dom_o)
 		mdd_dom_fixup(env, mdd, dom_o, vlt_o);
+
+	/* each object now has the layout of the other */
+	if (!rc && flags & SWAP_LAYOUTS_MDS_PARITY &&
+	    !(flags & SWAP_LAYOUTS_SINGLE_STRIPE)) {
+		mdd_swap_add_parity(env, fst_o, fst_buf, snd_buf);
+		mdd_swap_add_parity(env, snd_o, snd_buf, fst_buf);
+	}
 
 	lu_buf_free(fst_buf);
 	lu_buf_free(snd_buf);

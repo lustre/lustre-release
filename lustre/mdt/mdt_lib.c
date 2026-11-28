@@ -1084,7 +1084,9 @@ static bool mdt_lcme_is_hidden(const struct lov_comp_md_v1 *lcm,
  * is RDONLY with all hidden components in sync, so that no write needs an
  * intent for it.  The MDT refuses a resync from such a client
  * (mdt_reint_resync()), which would write to that mirror as to the file,
- * and LOD drops the mirror from a layout that a client sets.
+ * and LOD drops the mirror from a layout that a client sets.  The mirror
+ * lists the k+p of the data components (LOV_HSM_EC_PREFIX), so that LOD can
+ * add the parity to a copy of the layout (lod_qos_parse_config()).
  *
  * Such a client sends no write intent for the parity of what it writes to
  * a WRITE_PENDING file, so a write intent from it stales all parity
@@ -1115,6 +1117,8 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 	bool hidden_stale = false;
 	bool hidden_sync = false;
 	bool som_mirror;
+	char geom[UUID_MAX];
+	int geom_len = 0;
 	int i, j;
 
 	if (mask == ~0U || src_size < sizeof(*lcm))
@@ -1201,6 +1205,24 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 		lcme->lcme_flags &= ~cpu_to_le32(LCME_FL_IS_LINK_ID);
 		lcme->lcme_time_and_id =
 			cpu_to_le64(lcme_timestamp_and_id_pack(time, 0));
+
+		/* list the k+p of each data component, see LOV_HSM_EC_PREFIX,
+		 * unless one has none or they do not fit
+		 */
+		if (som_mirror && geom_len >= 0) {
+			int len = snprintf(geom + geom_len,
+					   sizeof(geom) - geom_len, "%s%u+%u",
+					   geom_len ? "," : LOV_HSM_EC_PREFIX,
+					   ent->lcme_dstripe_count,
+					   ent->lcme_cstripe_count);
+
+			if (!ent->lcme_dstripe_count ||
+			    !ent->lcme_cstripe_count ||
+			    len >= sizeof(geom) - geom_len)
+				geom_len = -1;
+			else
+				geom_len += len;
+		}
 		lcme->lcme_dstripe_count = 0;
 		lcme->lcme_cstripe_count = 0;
 		lcme->lcme_ec_version = LCME_EC_NONE;
@@ -1227,6 +1249,8 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 		lhm->lhm_length = cpu_to_le32(sizeof(lhm->lhm_hsm));
 		lhm->lhm_type = cpu_to_le32(LU_FOREIGN_TYPE_POSIX);
 		lhm->lhm_flags = cpu_to_le32(HS_SOM);
+		if (geom_len > 0)
+			memcpy(lhm->lhm_archive_uuid, geom, geom_len);
 		offset += sizeof(*lhm);
 	}
 	copy->lcm_size = cpu_to_le32(offset);

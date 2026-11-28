@@ -846,6 +846,14 @@ void lod_layout_scrub(struct lod_layout_component *comps, int cnt);
 void lod_layout_unbind_ec_links(struct lod_layout_component *comps, int cnt,
 				const struct lov_comp_md_entry_v1 *ents);
 void lod_lovea_scrub(struct lov_comp_md_v1 *lcm, size_t size);
+/* EC k and p of a data component */
+struct lod_ec_kp {
+	__u8	lek_k;
+	__u8	lek_p;
+};
+bool lod_comp_can_add_parity(const struct lod_layout_component *lod_comp);
+int lod_layout_add_parity(struct lod_object *lo, int start, int end,
+			  const struct lod_ec_kp *kp, bool stale);
 int lod_def_striping_comp_resize(struct lod_default_striping *lds, __u16 count);
 void lod_free_def_comp_entries(struct lod_default_striping *lds);
 void lod_free_comp_entries(struct lod_object *lo);

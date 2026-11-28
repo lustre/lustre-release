@@ -150,6 +150,13 @@ struct md_op_spec {
 	char sp_cr_job_xattr[XATTR_JOB_MAX_LEN];
 };
 
+/*
+ * The HS_SOM mirror that mdt_lmm_filter() adds for a client that cannot see
+ * the parity lists the EC k+p of each data component in lhm_archive_uuid,
+ * e.g. "ec:4+2,4+2", so that LOD can add the parity to a copy of the layout
+ */
+#define LOV_HSM_EC_PREFIX	"ec:"
+
 enum md_layout_opc {
 	MD_LAYOUT_NOP	= 0,
 	MD_LAYOUT_WRITE,	/* FLR: write the file */
@@ -162,6 +169,7 @@ enum md_layout_opc {
 	MD_LAYOUT_VERSION,	/* check layout version */
 	MD_LAYOUT_UNAVAILABLE,	/* check for stripes on inactive OSTs */
 	MD_LAYOUT_INSTANTIATE,	/* instantiate layout from @mlc_source */
+	MD_LAYOUT_ADD_PARITY,	/* EC: add the parity of layout @mlc_buf */
 	MD_LAYOUT_MAX,
 };
 

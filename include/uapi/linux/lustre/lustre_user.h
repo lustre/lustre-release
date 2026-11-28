@@ -1976,6 +1976,8 @@ enum lustre_swap_layouts_flags {
 	 */
 	SWAP_LAYOUTS_SINGLE_STRIPE	= 0x00000040,
 
+	/* Add back the parity that the client could not see (server only) */
+	SWAP_LAYOUTS_MDS_PARITY		= 0x40000000,
 	/* Skip the UID/GID check before a swap layout for a release
 	 * (server only)
 	 */

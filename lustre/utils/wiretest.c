@@ -5789,6 +5789,8 @@ void lustre_assert_wire_constants(void)
 		 (long long)SWAP_LAYOUTS_KEEP_ATIME);
 	LASSERTF(SWAP_LAYOUTS_CLOSE == 16, "found %lld\n",
 		 (long long)SWAP_LAYOUTS_CLOSE);
+	LASSERTF(SWAP_LAYOUTS_MDS_PARITY == 1073741824, "found %lld\n",
+		 (long long)SWAP_LAYOUTS_MDS_PARITY);
 	LASSERTF(SWAP_LAYOUTS_MDS_RELEASE == 2147483648, "found %lld\n",
 		 (long long)SWAP_LAYOUTS_MDS_RELEASE);
 	LASSERTF(SWAP_LAYOUTS_WITH_DV12 == 32, "found %lld\n",

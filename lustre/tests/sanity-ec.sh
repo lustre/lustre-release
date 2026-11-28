@@ -4668,6 +4668,122 @@ test_14() {
 }
 run_test 14 "hide EC parity from clients that cannot parse it"
 
+test_15() {
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need MDS >= 2.17.62 to add back the parity to copies"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local mnt=$MOUNT3
+	local tf3=$mnt/$tfile
+	local ids sum lov bad fid id rc
+
+	# a mount that, like a client before 2.18, cannot see the parity
+	! is_mounted $mnt || skip "$mnt is already mounted"
+	mkdir -p $mnt
+	#define OBD_FAIL_LLITE_NO_FLR_EC	0x140d
+	$LCTL set_param fail_loc=0x140d
+	mount_client $mnt
+	rc=$?
+	$LCTL set_param fail_loc=0
+	(( rc == 0 )) || error "mount $mnt failed"
+	stack_trap "umount_client $mnt"
+
+	# the first component has a single stripe, fewer than k
+	stack_trap "rm -f $tf $tf.raw $tf.bad $tf.plain $tf.c1"
+	$LFS setstripe -E 1M -S 1M -E eof -S 1M --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=4 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	sum=$(md5sum $tf | awk '{ print $1 }')
+
+	# the SOM mirror lists the k+p of each data component
+	$LFS getstripe -v $tf3 | grep -q "lhm_archive_uuid:.*ec:2+1,2+1" ||
+		error "$tf3 SOM mirror does not list the EC geometry"
+
+	# a raw copy of the layout, as "rsync -X" or "tar --xattrs" make, gets
+	# the parity back, which a write from that mount then stales
+	lov=$(getfattr -e hex -n lustre.lov --absolute-names $tf3 |
+	      awk -F= '/^lustre.lov=/ { print $2 }')
+	$MCREATE $tf.raw || error "mcreate $tf.raw failed"
+	setfattr -n lustre.lov -v $lov $mnt/$tfile.raw ||
+		error "setfattr lustre.lov $tf.raw failed"
+	$LFS getstripe -v $tf.raw
+	ids=($($LFS getstripe --component-flags=parity -I $tf.raw))
+	(( ${#ids[@]} == 2 )) ||
+		error "$tf.raw has ${#ids[@]} parity components, not 2"
+	for id in ${ids[@]}; do
+		verify_ec_stripe_count $tf.raw $id 2 1
+	done
+	cat $tf > $mnt/$tfile.raw || error "copy to $tf.raw failed"
+	for id in ${ids[@]}; do
+		$LFS getstripe -I$id $tf.raw | grep -q "lcme_flags:.*stale" ||
+			error "parity component $id of $tf.raw is not stale"
+	done
+	$LFS mirror resync $tf.raw || error "mirror resync $tf.raw failed"
+	[[ "$(md5sum $tf.raw | awk '{ print $1 }')" == "$sum" ]] ||
+		error "$tf.raw data differs"
+	$LFS mirror verify $tf.raw || error "mirror verify $tf.raw failed"
+
+	# a layout swapped in from that mount, as by "lfs migrate", gets the
+	# parity of the file back, stale until a resync, with a changelog
+	# record for the resync
+	$LFS setstripe -E 1M -S 1M -E eof -S 1M -c 2 $mnt/$tfile.plain ||
+		error "setstripe $tf.plain failed"
+	cat $tf > $mnt/$tfile.plain || error "copy to $tf.plain failed"
+	changelog_register || error "changelog_register failed"
+	$LFS swap_layouts $tf3 $mnt/$tfile.plain ||
+		error "swap_layouts $tf3 $tf.plain failed"
+	$LFS getstripe -v $tf
+	verify_flr_state $tf "wp"
+	ids=($($LFS getstripe --component-flags=parity -I $tf))
+	(( ${#ids[@]} == 2 )) ||
+		error "$tf has ${#ids[@]} parity components after swap, not 2"
+	for id in ${ids[@]}; do
+		$LFS getstripe -I$id $tf | grep -q "lcme_flags:.*stale" ||
+			error "parity component $id of $tf is not stale"
+	done
+	fid=$($LFS path2fid $tf)
+	changelog_dump | grep FLRW | grep -qF "t=$fid" ||
+		error "no FLRW changelog record for $tf $fid"
+	$LFS mirror resync $tf || error "mirror resync $tf after swap failed"
+	[[ "$(md5sum $tf | awk '{ print $1 }')" == "$sum" ]] ||
+		error "$tf data differs after swap"
+	$LFS mirror verify $tf || error "mirror verify $tf after swap failed"
+
+	# the same for "lfs migrate", which swaps at close
+	$LFS migrate -E 1M -S 1M -E eof -S 1M -c 2 $tf3 ||
+		error "migrate $tf3 failed"
+	verify_flr_state $tf "wp"
+	ids=($($LFS getstripe --component-flags=parity,stale -I $tf))
+	(( ${#ids[@]} == 2 )) ||
+		error "$tf has ${#ids[@]} stale parity components after migrate"
+	$LFS mirror resync $tf || error "mirror resync $tf after migrate failed"
+	[[ "$(md5sum $tf | awk '{ print $1 }')" == "$sum" ]] ||
+		error "$tf data differs after migrate"
+	$LFS mirror verify $tf || error "mirror verify $tf after migrate failed"
+
+	# a layout that no longer matches the parity gets none
+	$LFS setstripe -E 1M -S 1M -c 1 -E eof -S 1M -c 1 $mnt/$tfile.c1 ||
+		error "setstripe $tf.c1 failed"
+	cat $tf > $mnt/$tfile.c1 || error "copy to $tf.c1 failed"
+	$LFS swap_layouts $tf3 $mnt/$tfile.c1 ||
+		error "swap_layouts $tf3 $tf.c1 failed"
+	$LFS getstripe --component-flags=parity -I $tf | grep -q . &&
+		error "$tf has parity after swap to other stripe counts"
+	[[ "$(md5sum $tf | awk '{ print $1 }')" == "$sum" ]] ||
+		error "$tf data differs after swap to other stripe counts"
+
+	# nor does a copy whose geometry is not valid, without an error
+	bad=${lov/322b312c322b31/392b302c392b30}
+	[[ "$bad" != "$lov" ]] || error "$tf3 lustre.lov lists no geometry"
+	$MCREATE $tf.bad || error "mcreate $tf.bad failed"
+	setfattr -n lustre.lov -v $bad $mnt/$tfile.bad ||
+		error "setfattr lustre.lov $tf.bad failed"
+	verify_mirror_count $tf.bad 1
+}
+run_test 15 "add back the parity to copies made by clients that cannot see it"
+
 test_20() {
 	enable_ec
 

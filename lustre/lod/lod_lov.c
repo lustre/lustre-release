@@ -1604,6 +1604,141 @@ pack:
 }
 
 /**
+ * lod_comp_can_add_parity() - Can a parity component protect this component
+ * @lod_comp: data component of a layout without parity
+ *
+ * Only a plain RAID0 component that is in sync can have its parity rebuilt
+ * from its data: not a SEL extension, whose llc_stripe_size holds the
+ * extension size, nor a released or stale component, nor one already linked.
+ *
+ * Return: true if a parity component can be added for @lod_comp
+ */
+bool lod_comp_can_add_parity(const struct lod_layout_component *lod_comp)
+{
+	return !(lod_comp->llc_flags &
+		 (LCME_FL_PARITY | LCME_FL_IS_LINK_ID | LCME_FL_EXTENSION |
+		  LCME_FL_STALE | LCME_FL_NOSYNC)) &&
+	       !(lod_comp->llc_pattern & LOV_PATTERN_F_RELEASED) &&
+	       (lov_pattern(lod_comp->llc_pattern) &
+		~LOV_PATTERN_OVERSTRIPING) == LOV_PATTERN_RAID0 &&
+	       !lod_comp->llc_dstripe_count && lod_comp->llc_stripe_count;
+}
+
+/**
+ * lod_layout_add_parity() - Add a parity mirror to protect a data mirror
+ * @lo: object whose layout is changed
+ * @start: index of the first component of the data mirror
+ * @end: index of the last component of the data mirror
+ * @kp: EC k and p of each component from @start to @end
+ * @stale: whether the parity components are stale
+ *
+ * Append one parity component for each component of the data mirror, as
+ * llapi_layout_comp_add_ec() does, not instantiated and paired with it by
+ * LCME_FL_IS_LINK_ID for lod_bind_data_parity() in lod_striped_create().
+ * The data components of a file that was not mirrored move to mirror 1,
+ * as a parity cannot link to mirror 0.
+ *
+ * Return: 0 on success, or negative errno
+ */
+int lod_layout_add_parity(struct lod_object *lo, int start, int end,
+			  const struct lod_ec_kp *kp, bool stale)
+{
+	struct lod_layout_component *comp_array, *data, *parity;
+	struct lod_mirror_entry *mirror_array;
+	int count = end - start + 1;
+	int comp_cnt = lo->ldo_comp_cnt + count;
+	int mirror_cnt = max_t(int, lo->ldo_mirror_count, 1) + 1;
+	__u16 link_id = 0;
+	int i, rc;
+
+	if (start < 0 || start > end || end >= lo->ldo_comp_cnt)
+		return -EINVAL;
+
+	OBD_ALLOC_PTR_ARRAY(mirror_array, mirror_cnt);
+	if (!mirror_array)
+		return -ENOMEM;
+
+	OBD_ALLOC_PTR_ARRAY_LARGE(comp_array, comp_cnt);
+	if (!comp_array) {
+		OBD_FREE_PTR_ARRAY(mirror_array, mirror_cnt);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < count; i++) {
+		data = &lo->ldo_comp_entries[start + i];
+		parity = &comp_array[lo->ldo_comp_cnt + i];
+
+		rc = lod_set_pool(&parity->llc_pool, data->llc_pool);
+		if (rc)
+			goto free;
+	}
+
+	memcpy(comp_array, lo->ldo_comp_entries,
+	       sizeof(*comp_array) * lo->ldo_comp_cnt);
+
+	for (i = 0; i < lo->ldo_comp_cnt; i++) {
+		data = &comp_array[i];
+		if (!lo->ldo_is_composite) {
+			data->llc_extent.e_start = 0;
+			data->llc_extent.e_end = LUSTRE_EOF;
+			lod_comp_set_init(data);
+		}
+		if (lo->ldo_mirror_count <= 1 &&
+		    data->llc_id != LCME_ID_INVAL &&
+		    mirror_id_of(data->llc_id) == 0)
+			data->llc_id = pflr_id(1, data->llc_id & SEQ_ID_MASK);
+		if (data->llc_flags & LCME_FL_IS_LINK_ID)
+			link_id = max(link_id, data->llc_mirror_link_id);
+	}
+
+	for (i = 0; i < count; i++) {
+		data = &comp_array[start + i];
+		parity = &comp_array[lo->ldo_comp_cnt + i];
+
+		data->llc_dstripe_count = kp[i].lek_k;
+		data->llc_cstripe_count = kp[i].lek_p;
+		data->llc_mirror_link_id = ++link_id;
+		data->llc_flags |= LCME_FL_IS_LINK_ID;
+
+		parity->llc_id = LCME_ID_INVAL;
+		parity->llc_extent = data->llc_extent;
+		parity->llc_flags = LCME_FL_PARITY | LCME_FL_IS_LINK_ID;
+		if (stale)
+			parity->llc_flags |= LCME_FL_STALE;
+		parity->llc_magic = data->llc_magic;
+		parity->llc_pattern = data->llc_pattern;
+		lod_comp_set_ec_pattern(&parity->llc_pattern);
+		parity->llc_stripe_size = data->llc_stripe_size;
+		parity->llc_stripe_count = kp[i].lek_p;
+		parity->llc_stripe_offset = LOV_OFFSET_DEFAULT;
+		parity->llc_dstripe_count = kp[i].lek_k;
+		parity->llc_cstripe_count = kp[i].lek_p;
+		parity->llc_mirror_link_id = link_id;
+	}
+
+	OBD_FREE_PTR_ARRAY_LARGE(lo->ldo_comp_entries, lo->ldo_comp_cnt);
+	if (lo->ldo_mirrors)
+		OBD_FREE_PTR_ARRAY(lo->ldo_mirrors, lo->ldo_mirror_count);
+
+	/* lod_fill_mirrors() refills the mirrors in lod_striped_create() */
+	lo->ldo_comp_entries = comp_array;
+	lo->ldo_comp_cnt = comp_cnt;
+	lo->ldo_mirrors = mirror_array;
+	lo->ldo_mirror_count = mirror_cnt;
+	lo->ldo_is_composite = 1;
+
+	return 0;
+
+free:
+	for (i = lo->ldo_comp_cnt; i < comp_cnt; i++)
+		OBD_FREE_STR(comp_array[i].llc_pool);
+	OBD_FREE_PTR_ARRAY_LARGE(comp_array, comp_cnt);
+	OBD_FREE_PTR_ARRAY(mirror_array, mirror_cnt);
+
+	return rc;
+}
+
+/**
  * lod_parse_striping() - Instantiate objects for striping.
  * @env: execution environment for this thread
  * @lo: LOD object

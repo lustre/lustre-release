@@ -22,6 +22,7 @@
 #include <lustre_swab.h>
 #include <obd_class.h>
 #include <lu_tgt_alloc.h>
+#include <md_object.h>
 
 #include "lod_internal.h"
 
@@ -3876,6 +3877,117 @@ static inline bool lod_lum_is_foreign(const struct lov_user_md *lum)
 }
 
 /**
+ * lod_qos_ec_geom() - Get the EC geometry listed in a layout set by a client
+ * @buf: layout that a client sets
+ * @kp: array for the k and p of each data component
+ * @max: size of @kp
+ *
+ * A copy of the layout that mdt_lmm_filter() sent to a client that cannot
+ * see the parity has an HS_SOM mirror listing the k+p of each data component,
+ * see LOV_HSM_EC_PREFIX.  It must be read before lod_verify_striping() drops
+ * that mirror.
+ *
+ * Return: number of data components listed, or 0 if none or not valid
+ */
+static int lod_qos_ec_geom(const struct lu_buf *buf, struct lod_ec_kp *kp,
+			   int max)
+{
+	const struct lov_comp_md_v1 *lcm = buf->lb_buf;
+	const struct lov_comp_md_entry_v1 *ent;
+	const struct lov_hsm_md *lhm = NULL;
+	char geom[UUID_MAX + 1];
+	unsigned int k, p;
+	char *s, *tok, c;
+	__u32 offset;
+	int count, i, n = 0;
+
+	if (buf->lb_len < sizeof(*lcm) ||
+	    le32_to_cpu(lcm->lcm_magic) != LOV_USER_MAGIC_COMP_V1)
+		return 0;
+
+	count = le16_to_cpu(lcm->lcm_entry_count);
+	if (buf->lb_len < sizeof(*lcm) + count * sizeof(*ent))
+		return 0;
+
+	for (i = 0; i < count && !lhm; i++) {
+		ent = &lcm->lcm_entries[i];
+		offset = le32_to_cpu(ent->lcme_offset);
+		if (le32_to_cpu(ent->lcme_size) < sizeof(*lhm) ||
+		    offset > buf->lb_len - sizeof(*lhm))
+			continue;
+
+		lhm = buf->lb_buf + offset;
+		if (le32_to_cpu(lhm->lhm_magic) != LOV_MAGIC_FOREIGN ||
+		    le32_to_cpu(lhm->lhm_type) != LU_FOREIGN_TYPE_POSIX ||
+		    !(le32_to_cpu(lhm->lhm_flags) & HS_SOM))
+			lhm = NULL;
+	}
+	if (!lhm)
+		return 0;
+
+	memcpy(geom, lhm->lhm_archive_uuid, UUID_MAX);
+	geom[UUID_MAX] = '\0';
+	if (strncmp(geom, LOV_HSM_EC_PREFIX, strlen(LOV_HSM_EC_PREFIX)) != 0)
+		return 0;
+
+	s = geom + strlen(LOV_HSM_EC_PREFIX);
+	while ((tok = strsep(&s, ",")) != NULL) {
+		if (n == max || sscanf(tok, "%u+%u%c", &k, &p, &c) != 2 ||
+		    k == 0 || k > LOV_EC_MAX_DATA_STRIPES ||
+		    p == 0 || p > LOV_EC_MAX_CODING_STRIPES ||
+		    k + p > LOV_EC_MAX_TOTAL_STRIPES)
+			return 0;
+
+		kp[n].lek_k = k;
+		kp[n].lek_p = p;
+		n++;
+	}
+
+	return n;
+}
+
+/**
+ * lod_qos_add_parity() - Add the parity listed in a copied layout
+ * @lo: LOD object, with the components parsed from the layout
+ * @kp: k and p of each data component, from lod_qos_ec_geom()
+ * @count: number of entries in @kp
+ *
+ * Protect the data mirror again with parity components, as a client that
+ * could see the parity would have created them, unless the layout no longer
+ * matches the listed geometry, then the file is not erasure coded.
+ *
+ * Return: 0 on success, or negative errno
+ */
+static int lod_qos_add_parity(struct lod_object *lo, const struct lod_ec_kp *kp,
+			      int count)
+{
+	struct lod_device *d = lu2lod_dev(lo->ldo_obj.do_lu.lo_dev);
+	int i, rc;
+
+	if (!lo->ldo_is_composite || lo->ldo_mirror_count != 1 ||
+	    lo->ldo_comp_cnt != count)
+		goto plain;
+
+	for (i = 0; i < count; i++)
+		if (!lod_comp_can_add_parity(&lo->ldo_comp_entries[i]))
+			goto plain;
+
+	rc = lod_layout_add_parity(lo, 0, count - 1, kp, false);
+	if (rc)
+		return rc;
+
+	lo->ldo_flr_state = LCM_FL_RDONLY;
+
+	return 0;
+
+plain:
+	CDEBUG(D_LAYOUT, "%s: "DFID": layout does not match its EC geometry\n",
+	       lod2obd(d)->obd_name, PFID(lod_object_fid(lo)));
+
+	return 0;
+}
+
+/**
  * lod_qos_parse_config() - Parse suggested striping configuration.
  * @env: execution environment for this thread
  * @lo: LOD object
@@ -3903,6 +4015,8 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 	struct lov_comp_md_v1 *comp_v1 = NULL;
 	struct lov_foreign_md *lfm = NULL;
 	char def_pool[LOV_MAXPOOLNAME + 1];
+	struct lod_ec_kp kp[UUID_MAX / 4];
+	int kp_cnt;
 	__u32 magic;
 	__u16 comp_cnt;
 	__u16 mirror_cnt;
@@ -3923,6 +4037,7 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 	else
 		lod_free_comp_entries(lo);
 
+	kp_cnt = lod_qos_ec_geom(buf, kp, ARRAY_SIZE(kp));
 	rc = lod_verify_striping(env, d, lo, buf, false);
 	if (rc)
 		RETURN(-EINVAL);
@@ -4127,6 +4242,12 @@ int lod_qos_parse_config(const struct lu_env *env, struct lod_object *lo,
 					   lo->ldo_comp_cnt,
 					   comp_v1->lcm_entries);
 		lod_layout_scrub(lo->ldo_comp_entries, lo->ldo_comp_cnt);
+	}
+
+	if (kp_cnt) {
+		rc = lod_qos_add_parity(lo, kp, kp_cnt);
+		if (rc)
+			GOTO(free_comp, rc);
 	}
 
 	RETURN(0);
