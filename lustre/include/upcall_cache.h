@@ -37,6 +37,8 @@ enum upcall_cache_state {
 	UC_CACHE_ACQUIRING	= 0x02,
 	UC_CACHE_INVALID	= 0x04,
 	UC_CACHE_EXPIRED	= 0x08,
+	/* a downcall fills the entry, see upcall_cache_downcall() */
+	UC_CACHE_PARSING	= 0x10,
 };
 
 #define UC_CACHE_IS_NEW(i)          ((i)->ue_flags & UC_CACHE_NEW)
@@ -102,6 +104,8 @@ struct upcall_cache_entry {
 	wait_queue_head_t	ue_waitq;
 	time64_t		ue_acquire_expire;
 	time64_t		ue_expire;
+	/* lookup error cached until ue_expire, see uc_neg_expire */
+	int			ue_rc;
 	union {
 		struct md_identity	identity;
 		struct gss_rsi		rsi;
@@ -145,11 +149,22 @@ struct upcall_cache {
 	bool			uc_acquire_replay;
 	time64_t		uc_acquire_expire;	/* seconds */
 	time64_t		uc_entry_expire;	/* seconds */
+	/* seconds a failed lookup is cached, 0 to not cache it */
+	time64_t		uc_neg_expire;
 	struct upcall_cache_ops	*uc_ops;
+
+	/* helper processes started by upcall_cache_run_helper() */
+	spinlock_t		uc_helper_lock;
+	struct list_head	uc_helper_list;
+	unsigned int		uc_helper_count;
+	/* most helpers running at once, 0 for no limit */
+	unsigned int		uc_helper_max;
 };
 
 int upcall_cache_set_upcall(struct upcall_cache *cache, const char *buffer,
 			    size_t count, bool path_only);
+int upcall_cache_run_helper(struct upcall_cache *cache, char **argv,
+			    char **envp);
 struct upcall_cache_entry *upcall_cache_get_entry(struct upcall_cache *cache,
 						  __u64 key, void *args);
 void upcall_cache_get_entry_raw(struct upcall_cache_entry *entry);

@@ -1,0 +1,86 @@
+.TH MDT.IDENTITY_NEGATIVE_EXPIRE 4 2026-11-28 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+mdt.identity_negative_expire \- seconds a failed identity lookup is cached
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param mdt." MDT ".identity_negative_expire"
+.SY
+.BI "lctl set_param mdt." MDT ".identity_negative_expire=" SECONDS
+.YS
+.SS PROPERTIES
+.TP
+.B Perms
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per-MDT
+.TP
+.B Config
+.br
+Always present on MDS nodes
+.TP
+.B Default
+.br
+.RB mdt.*.identity_negative_expire= 10
+.TP
+.B Valid Range
+.br
+.RB mdt.*.identity_negative_expire= 0
+(do not cache) or more
+.SH DESCRIPTION
+.B identity_negative_expire
+is the time, in seconds, that the MDT keeps a failed identity lookup of a
+user ID in its identity cache.
+A lookup fails when the
+.B identity_upcall
+helper, normally
+.BR l_getidentity (8),
+reports an error, for example for an unknown user, when it does not answer
+within
+.B identity_acquire_expire
+seconds, or when it cannot be started.
+.PP
+While the failure is cached, requests from that user ID get no identity at
+once, and no new helper is started for it.
+Such a request is denied unless it has the
+.B CAP_DAC_READ_SEARCH
+capability, as root usually has.
+If the helper answers after the lookup has given up, but while the failure
+is still cached, its answer replaces the cached failure.
+Without this cache, a name service that fails would start one helper for
+each request.
+.PP
+A successful lookup is cached for
+.B identity_expire
+seconds instead.
+Write the user ID to
+.B identity_flush
+to drop its cached entry, or -1 to drop all of them, for example after the
+name service is fixed.
+.PP
+.I SECONDS
+of 0 disables the cache of failed lookups.
+.SH EXAMPLES
+Cache failed lookups for 30 seconds on each MDT of the
+.B testfs
+filesystem:
+.EX
+.RB "mds# " "lctl set_param mdt.testfs-*.identity_negative_expire=30"
+.EE
+Drop all cached identities after the name service is fixed:
+.EX
+.RB "mds# " "lctl set_param mdt.testfs-*.identity_flush=-1"
+.EE
+.SH AVAILABILITY
+.B identity_negative_expire
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit v2_17_62-62-g834440df45
+.SH SEE ALSO
+.BR mdt.identity_max_upcalls (4),
+.BR l_getidentity (8),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

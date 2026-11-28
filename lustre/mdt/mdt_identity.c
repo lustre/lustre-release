@@ -71,7 +71,7 @@ static int mdt_identity_do_upcall(struct upcall_cache *cache,
 {
 	char keystr[16];
 	char *argv[] = {
-		[0] = cache->uc_upcall,
+		[0] = NULL,
 		[1] = cache->uc_name,
 		[2] = keystr,
 		[3] = NULL
@@ -95,23 +95,35 @@ static int mdt_identity_do_upcall(struct upcall_cache *cache,
 		rc = -EREMCHG;
 		CERROR("%s: extended identity requested for user '%llu' called with 'NONE' upcall: rc = %d\n",
 		       cache->uc_name, entry->ue_key, rc);
-		GOTO(out, rc);
+		GOTO(out_unlock, rc);
 	}
 
 	if (unlikely(cache->uc_upcall[0] == '\0')) {
 		rc = -EREMCHG;
 		CERROR("%s: extended identity requested for user '%llu' called with empty upcall: rc = %d\n",
 		       cache->uc_name, entry->ue_key, rc);
-		GOTO(out, rc);
+		GOTO(out_unlock, rc);
 	}
 
-	argv[0] = cache->uc_upcall;
+	/* the upcall can wait for a helper slot, so do not block changes
+	 * of identity_upcall meanwhile
+	 */
+	OBD_STRDUP(argv[0], cache->uc_upcall);
+	up_read(&cache->uc_upcall_rwsem);
+	if (!argv[0])
+		RETURN(-ENOMEM);
+
 	snprintf(keystr, sizeof(keystr), "%llu", entry->ue_key);
 
 	start = ktime_get();
-	rc = call_usermodehelper(argv[0], argv, envp, UMH_WAIT_EXEC);
+	rc = upcall_cache_run_helper(cache, argv, envp);
 	end = ktime_get();
-	if (rc < 0) {
+	if (rc == -ETIMEDOUT) {
+		CWARN("%s: no identity upcall for user '%llu' after waiting %llds for one of %u running to exit, check the name service or mdt.%s.identity_max_upcalls: rc = %d\n",
+		      cache->uc_name, entry->ue_key,
+		      cache->uc_acquire_expire,
+		      READ_ONCE(cache->uc_helper_max), cache->uc_name, rc);
+	} else if (rc < 0) {
 		CERROR("%s: error invoking upcall %s %s %s: rc %d; check /proc/fs/lustre/mdt/%s/identity_upcall, time %ldus: rc = %d\n",
 		       cache->uc_name, argv[0], argv[1], argv[2], rc,
 		       cache->uc_name, (long)ktime_us_delta(end, start), rc);
@@ -119,12 +131,13 @@ static int mdt_identity_do_upcall(struct upcall_cache *cache,
 		CDEBUG(D_HA, "%s: invoked upcall %s %s %s, time %ldus\n",
 		       cache->uc_name, argv[0], argv[1], argv[2],
 		       (long)ktime_us_delta(end, start));
-		rc = 0;
 	}
-	EXIT;
-out:
+	OBD_FREE_STR(argv[0]);
+	RETURN(rc);
+
+out_unlock:
 	up_read(&cache->uc_upcall_rwsem);
-	return rc;
+	RETURN(rc);
 }
 
 static int mdt_identity_parse_downcall(struct upcall_cache *cache,

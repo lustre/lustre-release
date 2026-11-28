@@ -1005,7 +1005,10 @@ downcall:
 	close(fd);
 	if (rc != size) {
 		errlog("partial write ret %d: %s\n", rc, strerror(errno));
-		if (!alreadyfailed) {
+		/* the kernel returns the error that was sent.  An unknown
+		 * user stays unknown, but a name service error may pass.
+		 */
+		if (!alreadyfailed && data->idd_err != -EIDRM) {
 			alreadyfailed = true;
 			cfs_free_param_data(&path);
 			if (data)

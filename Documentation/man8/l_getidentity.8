@@ -1,4 +1,4 @@
-.TH L_GETIDENTITY 8 2024-08-29 Lustre "Lustre Configuration Utilities"
+.TH L_GETIDENTITY 8 2026-11-28 Lustre "Lustre Configuration Utilities"
 .SH NAME
 l_getidentity \- Handle Lustre user/group cache upcall
 .SH SYNOPSIS
@@ -18,7 +18,7 @@ This command is normally run directly by the Lustre MDS service
 and specifies the
 .B mdtname
 argument for the MDT that should be updated.
-.SS "The permissions file"
+.SS The permissions file
 .B /etc/lustre/perm.conf
 supports a flat file database of permissions in the format:
 .EX
@@ -121,6 +121,8 @@ is part of the
 filesystem package since release 1.7.0
 .\" Added in commit 1.6.0.1-152-gd2d56f38da
 .SH SEE ALSO
+.BR mdt.identity_max_upcalls (4),
+.BR mdt.identity_negative_expire (4),
 .BR group (5),
 .BR nss (5),
 .BR passwd (5)

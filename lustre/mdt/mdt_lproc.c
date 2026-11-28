@@ -274,6 +274,68 @@ static ssize_t identity_acquire_expire_store(struct kobject *kobj,
 }
 LUSTRE_RW_ATTR(identity_acquire_expire);
 
+static ssize_t identity_negative_expire_show(struct kobject *kobj,
+					     struct attribute *attr, char *buf)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	struct mdt_device *mdt = mdt_dev(obd->obd_lu_dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%lld\n",
+			 READ_ONCE(mdt->mdt_identity_cache->uc_neg_expire));
+}
+
+static ssize_t identity_negative_expire_store(struct kobject *kobj,
+					      struct attribute *attr,
+					      const char *buffer, size_t count)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	struct mdt_device *mdt = mdt_dev(obd->obd_lu_dev);
+	unsigned int val;
+	int rc;
+
+	rc = kstrtouint(buffer, 0, &val);
+	if (rc)
+		return rc;
+
+	WRITE_ONCE(mdt->mdt_identity_cache->uc_neg_expire, val);
+
+	return count;
+}
+LUSTRE_RW_ATTR(identity_negative_expire);
+
+static ssize_t identity_max_upcalls_show(struct kobject *kobj,
+					 struct attribute *attr, char *buf)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	struct mdt_device *mdt = mdt_dev(obd->obd_lu_dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(mdt->mdt_identity_cache->uc_helper_max));
+}
+
+static ssize_t identity_max_upcalls_store(struct kobject *kobj,
+					  struct attribute *attr,
+					  const char *buffer, size_t count)
+{
+	struct obd_device *obd = container_of(kobj, struct obd_device,
+					      obd_kset.kobj);
+	struct mdt_device *mdt = mdt_dev(obd->obd_lu_dev);
+	unsigned int val;
+	int rc;
+
+	rc = kstrtouint(buffer, 0, &val);
+	if (rc)
+		return rc;
+
+	WRITE_ONCE(mdt->mdt_identity_cache->uc_helper_max, val);
+
+	return count;
+}
+LUSTRE_RW_ATTR(identity_max_upcalls);
+
 static ssize_t identity_upcall_show(struct kobject *kobj,
 				    struct attribute *attr, char *buf)
 {
@@ -1542,6 +1604,8 @@ static struct attribute *mdt_attrs[] = {
 	&lustre_attr_enable_striped_dir.attr,
 	&lustre_attr_identity_expire.attr,
 	&lustre_attr_identity_acquire_expire.attr,
+	&lustre_attr_identity_negative_expire.attr,
+	&lustre_attr_identity_max_upcalls.attr,
 	&lustre_attr_identity_upcall.attr,
 	&lustre_attr_identity_flush.attr,
 	&lustre_attr_identity_info.attr,

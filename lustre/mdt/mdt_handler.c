@@ -7234,6 +7234,8 @@ static int mdt_init0(const struct lu_env *env, struct mdt_device *m,
 		m->mdt_identity_cache = NULL;
 		GOTO(err_free_hsm, rc);
 	}
+	m->mdt_identity_cache->uc_neg_expire = MDT_IDENTITY_NEG_EXPIRE;
+	m->mdt_identity_cache->uc_helper_max = MDT_IDENTITY_MAX_UPCALLS;
 
 	snprintf(cache_internal, sizeof(cache_internal), "%s_int",
 		 mdt_obd_name(m));

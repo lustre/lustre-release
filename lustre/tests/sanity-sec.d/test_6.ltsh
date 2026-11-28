@@ -1,0 +1,247 @@
+# ---
+# jira: LU-21264
+# description: >
+#   When the name service fails or does not answer, the MDT must not
+#   start a new identity upcall helper for each request.  A failed lookup
+#   is cached for identity_negative_expire seconds, at most
+#   identity_max_upcalls helpers run at once, and at that limit helpers
+#   older than twice identity_acquire_expire are killed.  A late answer
+#   still replaces the cached failure.
+# keywords: [mdt, identity, upcall]
+# requires:
+#   mds1_version: 2.17.62
+#   reason: identity upcall limit and negative cache
+# modifies: [tunables]
+# observes: []
+# subtests:
+#   6a:
+#     summary: failed identity lookup is cached
+#     duration: 5
+#   6b:
+#     summary: hung identity upcalls are limited and killed
+#     duration: 30
+#   6c:
+#     summary: late identity answer replaces cached failure
+#     duration: 10
+# ...
+
+# Make SCRIPT, read from stdin, the identity upcall of MDT0 until the end
+# of the subtest.  Then all cached identities are flushed.  Cached ones,
+# e.g. for root, are still used until then.
+# usage: sec_identity_upcall SCRIPT <<EOF ... EOF
+sec_identity_upcall() {
+	local script=$1
+	local param=mdt.$MDT.identity_upcall
+	local data
+	local old
+
+	# read stdin before ssh can, base64 keeps quotes and '$' intact
+	data=$(base64 -w0) || error "base64 of $script failed"
+	old=$(do_facet mds1 $LCTL get_param -n $param) ||
+		error "get $param failed"
+	do_facet mds1 "base64 -d <<< $data > $script && chmod 755 $script" ||
+		error "create $script on mds1 failed"
+	stack_trap "do_facet mds1 rm -f $script"
+	stack_trap "do_facet mds1 $LCTL set_param -n $param=$old \
+		    $IDENTITY_FLUSH=-1"
+	do_facet mds1 $LCTL set_param -n $param=$script ||
+		error "set $param=$script failed"
+}
+
+# Print the number of upcalls for UID $1 logged in $2 on mds1
+sec_identity_upcalls() {
+	do_facet mds1 "grep -cx $1 $2 || true"
+}
+
+# Set identity_acquire_expire of MDT0 to $1 until the end of the subtest
+sec_identity_acquire_expire() {
+	local param=mdt.$MDT.identity_acquire_expire
+	local old
+
+	old=$(do_facet mds1 $LCTL get_param -n $param) ||
+		error "get $param failed"
+	stack_trap "do_facet mds1 $LCTL set_param -n $param=$old"
+	do_facet mds1 $LCTL set_param -n $param=$1 ||
+		error "set $param=$1 failed"
+}
+
+test_6a() {
+	local param=mdt.$MDT.identity_upcall
+	local upcall=$TMP/$tfile.upcall
+	local log=$TMP/$tfile.log
+	local count
+	local orig
+	local uid
+
+	orig=$(do_facet mds1 $LCTL get_param -n $param) ||
+		error "get $param failed"
+	[[ "$orig" == /* ]] || skip "$param=$orig runs no helper"
+
+	local i
+
+	for ((i = 0; i < 100; i++)); do
+		uid=$((RANDOM * RANDOM))
+		do_facet mds1 "getent passwd $uid" || break
+	done
+	((i < 100)) || skip_env "cannot find a nonexistent user on mds1"
+
+	# root has a cached identity from here on
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	chmod 0777 $DIR/$tdir || error "chmod $tdir failed"
+
+	# log each upcall, then do the real lookup, which fails
+	sec_identity_upcall $upcall <<-EOF
+	#!/usr/bin/bash
+	echo \$2 >> $log
+	exec $orig "\$@"
+	EOF
+	stack_trap "do_facet mds1 rm -f $log"
+	do_facet mds1 $LCTL set_param -n $IDENTITY_FLUSH=$uid ||
+		error "flush UID $uid failed"
+
+	# identity_negative_expire is 10s by default, far longer than these
+	# few creates take.  Each create used to start new upcalls.
+	for ((i = 0; i < 3; i++)); do
+		$RUNAS_CMD -u $uid touch $DIR/$tdir/$tfile.$i &&
+			error "touch $i should fail for unknown UID $uid"
+	done
+	count=$(sec_identity_upcalls $uid $log)
+	((count == 1)) || error "$count upcalls for 3 failed lookups, not 1"
+
+	# a flush drops the cached failure
+	do_facet mds1 $LCTL set_param -n $IDENTITY_FLUSH=$uid ||
+		error "flush UID $uid failed"
+	$RUNAS_CMD -u $uid touch $DIR/$tdir/$tfile.$i &&
+		error "touch $i should fail for unknown UID $uid"
+	count=$(sec_identity_upcalls $uid $log)
+	((count == 2)) || error "$count upcalls after flush, not 2"
+}
+
+# Print the number of identity helpers of the subtest on mds1 whose UID
+# matches the extended regex $1
+sec_identity_helpers() {
+	do_facet mds1 "pgrep -fc '^$tfile\.($1) '" || true
+}
+
+test_6b() {
+	local maxparam=mdt.$MDT.identity_max_upcalls
+	local upcall=$TMP/$tfile.upcall
+	local uid=$((IDBASE + 600))
+	local expire=4
+	local count
+	local max
+	local old
+	local pid
+	local i
+
+	# one directory for each UID, as creates in one directory are
+	# serialized on the client.  Root has a cached identity from here on.
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	for ((i = uid; i < uid + 5; i++)); do
+		mkdir_on_mdt0 $DIR/$tdir/$i || error "mkdir $tdir/$i failed"
+	done
+	chmod -R 0777 $DIR/$tdir || error "chmod $tdir failed"
+	# cache the directories again after chmod, so that the creates
+	# below need no lookup RPC and run in parallel
+	ls -lR $DIR/$tdir > /dev/null || error "ls $tdir failed"
+
+	# a helper that does not answer, named after its UID
+	sec_identity_upcall $upcall <<-EOF
+	#!/usr/bin/bash
+	PATH=/usr/bin:/bin:\$PATH
+	exec -a $tfile.\$2 sleep 300
+	EOF
+	stack_trap "do_facet mds1 pkill -f '^$tfile\.' || true"
+	sec_identity_acquire_expire $expire
+
+	old=$(do_facet mds1 $LCTL get_param -n $maxparam) ||
+		error "get $maxparam failed"
+	stack_trap "do_facet mds1 $LCTL set_param -n $maxparam=$old"
+	do_facet mds1 $LCTL set_param -n $maxparam=2 ||
+		error "set $maxparam=2 failed"
+
+	# start more lookups than allowed helpers, and sample the number of
+	# helpers until all lookups have failed
+	local pids=()
+
+	for ((i = uid; i < uid + 4; i++)); do
+		$RUNAS_CMD -u $i touch $DIR/$tdir/$i/$tfile &
+		pids+=($!)
+	done
+	max=0
+	while kill -0 "${pids[@]}" 2> /dev/null; do
+		count=$(sec_identity_helpers "[0-9]+")
+		((count <= max)) || max=$count
+		sleep 0.5
+	done
+	for pid in "${pids[@]}"; do
+		! wait $pid || error "touch should fail without identity"
+	done
+	echo "at most $max helpers ran at once"
+	((max == 2)) || error "$max helpers ran at once, limit is 2"
+
+	# at the limit, a new lookup kills the helpers that are older than
+	# twice identity_acquire_expire, and starts its own
+	do_facet mds1 "pgrep -fa '^$tfile\.'"
+	sleep $expire
+	((i = uid + 4))
+	$RUNAS_CMD -u $i touch $DIR/$tdir/$i/$tfile &
+	pid=$!
+	local re="^$tfile\\.($uid|$((uid + 1))|$((uid + 2))|$((uid + 3))) "
+
+	wait_update_facet mds1 "pgrep -fc '$re' || true" 0 10 ||
+		error "old helpers not killed"
+	# after identity_acquire_expire, the retry of the lookup starts a
+	# second helper
+	re="^$tfile\\.$i "
+	wait_update_facet_cond mds1 "pgrep -fc '$re' || true" "-ge" 1 10 ||
+		error "no helper started for UID $i"
+	! wait $pid || error "touch should fail for UID $i"
+}
+
+test_6c() {
+	local param=mdt.$MDT.identity_upcall
+	local upcall=$TMP/$tfile.upcall
+	local log=$TMP/$tfile.log
+	local go=$TMP/$tfile.go
+	local count
+	local orig
+	local i
+
+	orig=$(do_facet mds1 $LCTL get_param -n $param) ||
+		error "get $param failed"
+	[[ "$orig" == /* ]] || skip "$param=$orig runs no helper"
+
+	# root has a cached identity from here on
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	chmod 0777 $DIR/$tdir || error "chmod $tdir failed"
+
+	# log each upcall, then do the real lookup once $go exists
+	sec_identity_upcall $upcall <<-EOF
+	#!/usr/bin/bash
+	PATH=/usr/bin:/bin:\$PATH
+	echo \$2 >> $log
+	while [[ ! -e $go ]]; do sleep 0.1; done
+	exec $orig "\$@"
+	EOF
+	stack_trap "do_facet mds1 rm -f $log $go"
+	sec_identity_acquire_expire 2
+	do_facet mds1 $LCTL set_param -n $IDENTITY_FLUSH=$ID0 ||
+		error "flush UID $ID0 failed"
+
+	# the lookup and its retry give up before the helpers answer
+	$RUNAS_CMD -u $ID0 touch $DIR/$tdir/$tfile.0 &&
+		error "touch should fail before the helper answers"
+	count=$(sec_identity_upcalls $ID0 $log)
+	((count == 2)) || error "$count upcalls for UID $ID0, not 2"
+
+	# a late answer replaces the cached failure, without a new upcall
+	do_facet mds1 touch $go || error "touch $go failed"
+	for ((i = 0; i < 10; i++)); do
+		$RUNAS_CMD -u $ID0 touch $DIR/$tdir/$tfile.1 && break
+		sleep 0.5
+	done
+	((i < 10)) || error "touch as UID $ID0 failed after the answer"
+	count=$(sec_identity_upcalls $ID0 $log)
+	((count == 2)) || error "$count upcalls after the answer, not 2"
+}
