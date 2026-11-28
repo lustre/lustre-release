@@ -12,6 +12,10 @@ T32_ILIMIT=4
 T32_PRJID=1000
 T32_PROLIMIT=$((T32_BLIMIT/10))
 T32_POOLLIMIT=$((T32_BLIMIT/2))
+# FLR-EC layout of ec_dir-v1 in the images.  It has to fit on two OSTs, so
+# its four data stripes are all on OST0001: the parity is then computed
+# from four stripes, not copied from the data as for 1+1.
+T32_EC_V1="-S 1M -C 4 -o 1,1,1,1 --ec 4+1"
 
 #
 # t32_newtarball() - make a disk image tarball of this version for test_32
@@ -38,13 +42,13 @@ t32_newtarball() {
 	local target_dir
 
 	[[ "$FSNAME" == "t32fs" && ( -n "$MDSDEV" || -n "$MDSDEV1" ) &&
-	   -n "$OSTDEV1" ]] && (( $OSTCOUNT == 2 )) ||
+	   -n "$OSTDEV1" ]] && (( $OSTCOUNT >= 2 )) ||
 		error   "Needs FSNAME=t32fs MDSCOUNT=2 "		\
 			"MDSDEV1=<nonexistent_file> "			\
 			"MDSDEV2=<nonexistent_file> "			\
 			"(or MDSDEV, in the case of b1_8) "		\
 			"OSTCOUNT=2 OSTDEV1=<nonexistent_file> "	\
-			"OSTDEV2=<nonexistent_file>"
+			"OSTDEV2=<nonexistent_file> (or more of each)"
 
 	mkdir $tmp || error "Found stale $tmp"
 
@@ -159,7 +163,8 @@ t32_newtarball() {
 		local pool_file=$pool_dir/pool_file
 
 		$LCTL pool_new $pool_name || error "pool_new $pool_name failed"
-		$LCTL pool_add $pool_name $FSNAME-OST[0-1/1] ||
+		$LCTL pool_add $pool_name \
+			$FSNAME-OST[0-$(printf %x $((OSTCOUNT - 1)))] ||
 			error "pool_add $pool_name failed"
 
 		mkdir_on_mdt0 $pool_dir || error "mkdir $pool_dir failed"
@@ -293,6 +298,44 @@ t32_newtarball() {
 		rm -f $xattr_file
 
 	tar cf - -C $tmp/src . | tar xf - -C /mnt/$FSNAME
+
+	############
+	# FLR-EC file, checked by t32_verify_ec() #
+	# After the tar above, which would write it again with stale parity.
+	# Add other EC layouts in new ec_dir-vN directories.
+	if (( MDS1_VERSION >=
+	      $(version_code v2_17_61-126-g843178515c) )); then
+		local ec_dir=$target_dir/ec_dir-v1
+		local ec_file=$ec_dir/ec_file
+		local ec_data=$tmp/ec_data
+		local i
+
+		$LCTL set_param llite.$FSNAME-*.enable_erasure_coding=1 ||
+			error "enable erasure coding failed"
+		mkdir -p $ec_dir || error "mkdir $ec_dir failed"
+		# a default layout does not keep the OST list
+		LFS_EC_OK=yes $LFS setstripe $T32_EC_V1 $ec_dir ||
+			error "setstripe $T32_EC_V1 $ec_dir failed"
+		LFS_EC_OK=yes $LFS setstripe $T32_EC_V1 $ec_file ||
+			error "setstripe $T32_EC_V1 $ec_file failed"
+		# bytes 1-251 repeated, so that each stripe has other data at
+		# the same offset, and the image stays small
+		printf "$(printf '\\x%02x' {1..251})" > $ec_data
+		for ((i = 0; i < 16; i++)); do
+			cat $ec_data $ec_data > $ec_data.2 &&
+				mv $ec_data.2 $ec_data
+		done
+		# two raid sets, and 1.5 stripes of a third
+		head -c $((19 * 512 * 1024)) $ec_data > $ec_file ||
+			error "write $ec_file failed"
+		rm -f $ec_data
+		$LFS mirror resync $ec_file || error "resync $ec_file failed"
+		$LFS mirror verify $ec_file || error "verify $ec_file failed"
+
+		mkdir -p $tmp/src/ec_dir-v1
+		cp $ec_file $tmp/src/ec_dir-v1
+	fi
+	############
 
 	stopall
 
@@ -496,35 +539,27 @@ t32_test_cleanup() {
 	local tmp=$TMP/t32
 	local facet=$SINGLEMDS
 	local rc=$?
+	local mnt
 
 	echo "== cleanup with rc=$rc =="
 	if $shall_cleanup_lustre; then
 		umount $tmp/mnt/lustre || rc=$?
 	fi
-	if $shall_cleanup_mdt; then
-		$r $UMOUNT $tmp/mnt/mdt || rc=$?
-	fi
-	if $shall_cleanup_mdt1; then
-		$r $UMOUNT $tmp/mnt/mdt1 || rc=$?
-	fi
-	if $shall_cleanup_ost; then
-		$r $UMOUNT $tmp/mnt/ost || rc=$?
-	fi
-	if $shall_cleanup_ost1; then
-		$r $UMOUNT $tmp/mnt/ost1 || rc=$?
-	fi
+	for mnt in $tgt_mounts; do
+		$r $UMOUNT $mnt || rc=$?
+	done
 
 	$r rm -rf $tmp
 	rm -rf $tmp
 	if [[ "$mds1_FSTYPE" == zfs ]]; then
-		local poolname
-		local poolname_list="t32fs-mdt1 t32fs-ost1"
+		local i
 
-		! $mdt2_is_available || poolname_list+=" t32fs-mdt2"
-		! $ost2_is_available || poolname_list+=" t32fs-ost2"
-
-		for poolname in $poolname_list; do
-			destroy_zpool $facet $poolname
+		# pools t32fs-mdtN and t32fs-ostN, N counted from 1
+		for ((i = 1; i <= ${#mdt_devs[@]}; i++)); do
+			destroy_zpool $facet t32fs-mdt$i
+		done
+		for ((i = 1; i <= ${#ost_devs[@]}; i++)); do
+			destroy_zpool $facet t32fs-ost$i
 		done
 	fi
 	combined_mgs_mds || start_mgs || rc=$?
@@ -753,6 +788,308 @@ get_project_quota() {
 		| tr -d "*"
 }
 
+#
+# t32_ec_data_stripes() - list the data stripes of a file
+# @file: file to look at
+#
+# Print "OST:stripe" for each data stripe, with the OST index and the
+# index of the stripe in its component, leaving out the pairs that another
+# stripe of the file also has, such as a parity stripe.
+#
+t32_ec_data_stripes() {
+	local file=$1
+
+	$LFS getstripe -v $file | awk '
+		/lcme_flags:/ { parity = ($2 ~ /parity/) }
+		/l_ost_idx:/ {
+			sub(":", "", $2); sub(",", "", $5)
+			n[$5 ":" $2]++
+			if (!parity)
+				data[$5 ":" $2] = 1
+		}
+		END { for (s in data) if (n[s] == 1) print s }' | sort -n
+}
+
+#
+# t32_check_ec_file() - check an EC file on the upgraded filesystem
+# @file: file with an EC parity mirror
+# @sum: expected sha1sum of its data
+#
+# Check that the file has a parity mirror that is in sync and matches its
+# data, and that it reads back the same data while BRW reads of each of
+# its data stripes fail in turn, so that the read has to rebuild the data
+# from parity.  All targets of the upgraded filesystem are on the node
+# of $r.
+#
+# Return: 0 if the file passes, 1 after error_noexit()
+#
+t32_check_ec_file() {
+	local file=$1
+	local sum=$2
+	local flags=$($LFS getstripe -v $file |
+		      awk '/lcme_flags:/ { print $2 }')
+	local resend
+	local read
+	local fired
+	local ost
+	local stripe
+	local s
+	local rc=0
+
+	[[ $flags =~ parity && ! $flags =~ stale ]] || {
+		$LFS getstripe -v $file
+		error_noexit "$file: no parity, or stale: $flags"
+		return 1
+	}
+	$LFS mirror verify $file || {
+		error_noexit "$file: mirror verify failed"
+		return 1
+	}
+
+	cancel_lru_locks osc
+	read=$(sha1sum < $file)
+	[[ ${read%% *} == $sum ]] || {
+		error_noexit "$file: read ${read%% *}, expected $sum"
+		return 1
+	}
+
+	(( OST1_VERSION >= $(version_code 2.17.62.63) )) || {
+		echo "$file: need OST >= 2.17.62.63 for stripe read faults"
+		return 0
+	}
+
+	# only resend once, so that the -EIO reaches the EC read code
+	resend=$($LCTL get_param -n osc.$fsname-OST*.resend_count | head -n1)
+	$LCTL set_param -n osc.$fsname-OST*.resend_count=1
+	for s in $(t32_ec_data_stripes $file); do
+		ost=${s%:*}
+		stripe=${s#*:}
+		#define OBD_FAIL_OST_BRW_READ_STRIPE 0x22a
+		$r $LCTL set_param -n fail_loc=0x22a \
+			fail_val=$((ost << 16 | stripe))
+		cancel_lru_locks osc
+		read=$(sha1sum < $file)
+		fired=$($r $LCTL get_param -n fail_loc)
+		$r $LCTL set_param -n fail_loc=0 fail_val=0
+		[[ ${read%% *} == $sum ]] || {
+			error_noexit "$file: no OST$ost stripe $stripe:" \
+				     "read ${read%% *}, expected $sum"
+			rc=1
+			break
+		}
+		# CFS_FAILED is set once the fault has failed a read
+		(( fired & 0x40000000 )) || {
+			error_noexit "$file: OST$ost stripe $stripe not read"
+			rc=1
+			break
+		}
+	done
+	$LCTL set_param -n osc.$fsname-OST*.resend_count=$resend
+
+	return $rc
+}
+
+#
+# t32_lfsck_layout() - run LFSCK layout on the upgraded filesystem
+# @mnt: client mount point of the upgraded filesystem
+#
+# Run it with orphan handling on all MDTs and wait for it to finish.
+#
+# Return: 0 and print the number of files in lost+found if it completed
+# on all MDTs, 1 otherwise
+#
+t32_lfsck_layout() {
+	local mnt=$1
+	local query
+	local completed
+
+	$r $LCTL lfsck_start -M $fsname-MDT0000 -t layout -A -r -o >&2 ||
+		return 1
+	query=$($r $LCTL lfsck_query -M $fsname-MDT0000 -t layout -w)
+	grep -v ': 0$' <<< "$query" >&2
+	completed=$(awk '/^layout_mdts_completed:/ { print $2 }' <<< "$query")
+	(( completed == mdt_count )) || return 1
+	find $mnt/.lustre/lost+found -mindepth 2 | wc -l
+}
+
+#
+# t32_enable_flr_ec() - let the client negotiate FLR-EC with the image MDTs
+#
+# Turn on FLR-EC on the MDS and in the client module, as the test framework
+# does when it loads the modules.  The client module parameter is
+# enable_flr_ec, or llite_enable_flr_ec in older versions.
+t32_enable_flr_ec() {
+	local param
+
+	set_mdt_flr_ec $SINGLEMDS
+	for param in enable_flr_ec llite_enable_flr_ec; do
+		param=/sys/module/lustre/parameters/$param
+		[[ ! -w $param ]] || echo 1 > $param
+	done
+}
+
+# t32_verify_ec() - check FLR-EC on the upgraded filesystem (LU-19490)
+# @mnt: client mount point of the upgraded filesystem
+# @dir: directory in it that holds the files from the image
+#
+# Check the EC files in the image, which images made by 2.18 or later
+# have in $dir/ec_dir-vN, one directory for each EC layout.  With
+# ec_upgrade=yes, also add parity to files the old version wrote and create
+# new EC files, check those, write to one and resync it, run LFSCK and
+# check all of them again.  LFSCK must not put any of their objects in
+# lost+found.
+#
+# Return: 0 on success, 1 after error_noexit()
+#
+t32_verify_ec() {
+	local mnt=$1
+	local dir=$2
+	# remove with the LFS_EC_OK check in lfs
+	local -x LFS_EC_OK=yes
+	local ec_new=$mnt/t32_ec_new
+	local files=()
+	local sums=()
+	local ec_dir
+	local nimg
+	local lost
+	local before
+	local file
+	local sum
+	local i
+
+	$LCTL set_param llite.$fsname-*.enable_erasure_coding=1 || {
+		error_noexit "enable erasure coding failed"
+		return 1
+	}
+
+	# EC files that the old version wrote, before any written here
+	for ec_dir in $dir/ec_dir-v*; do
+		[[ -d $ec_dir ]] || continue
+		echo "== check EC files from the image in ${ec_dir##*/} =="
+		for file in $ec_dir/*; do
+			sum=$($r cat $tmp/sha1sums |
+			      awk -v f=./${ec_dir##*/}/${file##*/} \
+				  '$2 == f { print $1 }')
+			[[ -n $sum ]] || {
+				error_noexit "$file: no sha1sum in the image"
+				return 1
+			}
+			t32_check_ec_file $file $sum || return 1
+			files+=($file)
+			sums+=($sum)
+		done
+
+		# new files take the default EC layout of the directory
+		file=$ec_dir/t32_ec_new
+		dd if=/dev/urandom of=$file bs=1M count=6 conv=fsync || {
+			error_noexit "write $file failed"
+			return 1
+		}
+		$LFS mirror resync $file || {
+			error_noexit "resync $file failed"
+			return 1
+		}
+		sum=$(sha1sum < $file)
+		t32_check_ec_file $file ${sum%% *} || return 1
+		rm -f $file
+	done
+	nimg=${#files[@]}
+
+	if [[ $ec_upgrade != no ]]; then
+		echo "== LFSCK layout before adding EC =="
+		before=$(t32_lfsck_layout $mnt) || {
+			error_noexit "LFSCK layout before EC failed"
+			return 1
+		}
+
+		echo "== add EC parity to files from the image =="
+		# files with one stripe have room for 1+1 parity on the
+		# other OST
+		for file in $dir/rc.local $dir/init.d/*; do
+			[[ -f $file && -s $file &&
+			   $($LFS getstripe -c $file) == 1 ]] || continue
+			sum=$(sha1sum < $file)
+			$LFS mirror extend --ec 1+1 $file || {
+				$LFS getstripe -v $file
+				error_noexit "$file: mirror extend --ec failed"
+				return 1
+			}
+			files+=($file)
+			sums+=(${sum%% *})
+		done
+		(( ${#files[@]} > 0 )) || {
+			error_noexit "no files in $dir to add EC to"
+			return 1
+		}
+
+		echo "== create EC files on the old targets =="
+		mkdir $ec_new || {
+			error_noexit "mkdir $ec_new failed"
+			return 1
+		}
+		file=$ec_new/file
+		$LFS setstripe $T32_EC_V1 $file || {
+			error_noexit "setstripe $T32_EC_V1 $file failed"
+			return 1
+		}
+		dd if=/dev/urandom of=$file bs=1M count=6 conv=fsync || {
+			error_noexit "write $file failed"
+			return 1
+		}
+		$LFS mirror resync $file || {
+			error_noexit "resync $file failed"
+			return 1
+		}
+		sum=$(sha1sum < $file)
+		t32_check_ec_file $file ${sum%% *} || return 1
+
+		# a write makes the parity stale until it is resynced
+		dd if=/dev/urandom of=$file bs=1M seek=1 count=1 \
+			conv=notrunc,fsync || {
+			error_noexit "overwrite $file failed"
+			return 1
+		}
+		$LFS getstripe -v $file | grep -q stale || {
+			$LFS getstripe -v $file
+			error_noexit "$file: parity not stale after a write"
+			return 1
+		}
+		$LFS mirror resync $file || {
+			error_noexit "resync $file after a write failed"
+			return 1
+		}
+		sum=$(sha1sum < $file)
+		files+=($file)
+		sums+=(${sum%% *})
+	fi
+
+	# the files of the image were checked above
+	for ((i = nimg; i < ${#files[@]}; i++)); do
+		t32_check_ec_file ${files[i]} ${sums[i]} || return 1
+	done
+
+	[[ $ec_upgrade != no ]] || return 0
+
+	# layout LFSCK skips EC layouts and counts their objects as repaired
+	# orphans, so only check that it left them alone
+	echo "== LFSCK layout with EC files =="
+	lost=$(t32_lfsck_layout $mnt) || {
+		error_noexit "LFSCK layout with EC failed"
+		return 1
+	}
+	(( lost == before )) || {
+		find $mnt/.lustre/lost+found -mindepth 2 -ls
+		error_noexit "LFSCK put $((lost - before)) files in lost+found"
+		return 1
+	}
+
+	for ((i = 0; i < ${#files[@]}; i++)); do
+		t32_check_ec_file ${files[i]} ${sums[i]} || return 1
+	done
+
+	rm -rf $ec_new
+}
+
 t32_test() {
 	local tarball=$1
 	local writeconf=$2
@@ -767,13 +1104,11 @@ t32_test() {
 	local pool_quota_upgrade=${pool_quota_upgrade:-"no"}
 	local fscrypt_data_upgrade=${fscrypt_data_upgrade:-"no"}
 	local fscrypt_name_upgrade=${fscrypt_name_upgrade:-"no"}
-	local shall_cleanup_mdt=false
-	local shall_cleanup_mdt1=false
-	local shall_cleanup_ost=false
-	local shall_cleanup_ost1=false
+	local ec_upgrade=${ec_upgrade:-"no"}
 	local shall_cleanup_lustre=false
+	# mount points of the targets to unmount at cleanup, in mount order
+	local tgt_mounts=" "
 	local mdt2_is_available=false
-	local ost2_is_available=false
 	local node=$(facet_active_host $SINGLEMDS)
 	local r="do_node $node"
 	local tmp=$TMP/t32
@@ -793,10 +1128,16 @@ t32_test() {
 	local nrpcs_orig
 	local nrpcs
 	local list
-	local mdt_dev=$tmp/mdt
-	local mdt2_dev=$tmp/mdt2
-	local ost_dev=$tmp/ost
-	local ost2_dev=$tmp/ost2
+	# devices of the image targets, by index: files mdt, mdt2, mdt3, ...
+	# and ost, ost2, ... on ldiskfs, datasets of t32fs-mdt1, ... on ZFS
+	local mdt_devs=($tmp/mdt)
+	local ost_devs=($tmp/ost)
+	# MDTs, with the one that dne_upgrade adds to an image of one MDT
+	local mdt_count
+	local mnts
+	local dev
+	local tgt
+	local i
 	local stripe_index
 	local stripe_count
 	local dir
@@ -817,7 +1158,7 @@ t32_test() {
 	nid=$($r $LCTL list_nids | head -1)
 
 	mkdir -p $tmp/mnt/lustre || error "mkdir $tmp/mnt/lustre failed"
-	$r mkdir -p $tmp/mnt/{mdt,mdt1,ost,ost1}
+	$r mkdir -p $tmp || error "mkdir $tmp on $node failed"
 	$r tar xjvf $tarball -S -C $tmp || {
 		error_noexit "Unpacking the disk image tarball"
 		return 1
@@ -856,32 +1197,53 @@ t32_test() {
 		"$OST1_VERSION" -lt $(version_code 2.5.0) ] &&
 			ff_convert="no"
 
-	! $r test -f $mdt2_dev || mdt2_is_available=true
-	! $r test -f $ost2_dev || ost2_is_available=true
+	for ((i = 2; ; i++)); do
+		$r test -f $tmp/mdt$i || break
+		mdt_devs+=($tmp/mdt$i)
+	done
+	for ((i = 2; ; i++)); do
+		$r test -f $tmp/ost$i || break
+		ost_devs+=($tmp/ost$i)
+	done
+	mdt_count=${#mdt_devs[@]}
+	(( mdt_count == 1 )) || mdt2_is_available=true
+	echo "Image has $mdt_count MDTs and ${#ost_devs[@]} OSTs"
+	if [[ $ec_upgrade != no ]] && (( ${#ost_devs[@]} < 2 )); then
+		echo "skip $(basename $tarball): EC needs two OSTs"
+		return 0
+	fi
+	[[ $ec_upgrade == no ]] || T32_EC_TESTED=true
+
+	# mdt1 also for the MDT that dne_upgrade adds
+	mnts=$tmp/mnt/mdt1
+	for ((i = 0; i < mdt_count; i++)); do
+		mnts+=" $tmp/mnt/mdt$i"
+	done
+	for ((i = 0; i < ${#ost_devs[@]}; i++)); do
+		mnts+=" $tmp/mnt/ost$i"
+	done
+	$r mkdir -p $mnts
 
 	if [[ "$mds1_FSTYPE" == zfs ]]; then
 		echo "== fstype is zfs =="
+		for ((i = 0; i < mdt_count; i++)); do
+			mdt_devs[i]=t32fs-mdt$((i + 1))/mdt$((i + 1))
+		done
+		for ((i = 0; i < ${#ost_devs[@]}; i++)); do
+			ost_devs[i]=t32fs-ost$((i + 1))/ost$((i + 1))
+		done
+
 		# import pool first
-		local poolname
-		local poolname_list="t32fs-mdt1 t32fs-ost1"
-
-		! $mdt2_is_available || poolname_list+=" t32fs-mdt2"
-		! $ost2_is_available || poolname_list+=" t32fs-ost2"
-
-		for poolname in $poolname_list; do
+		for dev in ${mdt_devs[@]} ${ost_devs[@]}; do
 			$r "modprobe zfs;
-				$ZPOOL list -H $poolname >/dev/null 2>&1 ||
-				$ZPOOL import -f -d $tmp $poolname"
+				$ZPOOL list -H ${dev%/*} >/dev/null 2>&1 ||
+				$ZPOOL import -f -d $tmp ${dev%/*}"
 		done
 
 		# upgrade zpool to latest supported features, including
 		# dnode quota accounting in 0.7.0
 		$r "$ZPOOL upgrade -a"
 
-		mdt_dev=t32fs-mdt1/mdt1
-		ost_dev=t32fs-ost1/ost1
-		! $mdt2_is_available || mdt2_dev=t32fs-mdt2/mdt2
-		! $ost2_is_available || ost2_dev=t32fs-ost2/ost2
 		wait_update_facet $SINGLEMDS "$ZPOOL list |
 			awk '/^t32fs-mdt1/ { print \\\$1 }'" "t32fs-mdt1" || {
 				error_noexit "import zfs pool failed"
@@ -889,72 +1251,44 @@ t32_test() {
 			}
 	elif [ "$project_upgrade" != "no" ]; then
 		echo "== project upgrade =="
-		! $r tune2fs -O project $mdt_dev &&
-			error_noexit "enable project on mdt0 failed" &&
+		for dev in ${mdt_devs[@]} ${ost_devs[@]}; do
+			$r tune2fs -O project $dev || {
+				error_noexit "enable project on $dev failed"
 				return 1
-		$mdt2_is_available && ! $r tune2fs "-O project" $mdt2_dev &&
-			error_noexit "enable project on mdt failed" &&
-				return 1
-		! $r tune2fs -O project $ost_dev &&
-			error_noexit "enable project on ost failed" &&
-				return 1
-		$ost2_is_available && ! $r tune2fs -O project $ost2_dev &&
-			error_noexit "enable project on ost2 failed" &&
-				return 1
+			}
+		done
 	fi
 
 	$r $LCTL set_param debug="$PTLDEBUG"
 
-	$r $TUNEFS --dryrun $mdt_dev || {
-		$r losetup -a
-		error_noexit "tunefs.lustre before mounting the MDT"
-		return 1
-	}
-
-	if $mdt2_is_available; then
-		$r $TUNEFS --dryrun $mdt2_dev || {
+	for dev in ${mdt_devs[@]}; do
+		$r $TUNEFS --dryrun $dev || {
 			$r losetup -a
-			error_noexit "tunefs.lustre before mounting the MDT"
+			error_noexit "tunefs.lustre before mounting $dev"
 			return 1
 		}
-	fi
+	done
 
 	if [ "$writeconf" ]; then
 		echo "== writeconf mdt tunefs and quota =="
 		mopts=writeconf
 		if [ "$mds1_FSTYPE" == ldiskfs ]; then
 			mopts="loop,$mopts"
-			$r $TUNEFS --quota $mdt_dev || {
-				$r losetup -a
-				error_noexit "Enable mdt quota feature"
-				return 1
-			}
-
-			if [ "$project_quota_upgrade" != "no" ]; then
-				echo "== enable mdt2 project quota =="
-				$r $TUNE2FS -O project $mdt_dev || {
+			for dev in ${mdt_devs[@]}; do
+				$r $TUNEFS --quota $dev || {
 					$r losetup -a
-					error_noexit "tune2fs $mdt_dev failed"
+					error_noexit "Enable $dev quota feature"
 					return 1
 				}
-			fi
+				[[ $project_quota_upgrade != no ]] || continue
 
-			if $mdt2_is_available; then
-				$r $TUNEFS --quota $mdt2_dev || {
+				echo "== enable $dev project quota =="
+				$r $TUNE2FS -O project $dev || {
 					$r losetup -a
-					error_noexit "Enable mdt2 quota feature"
+					error_noexit "tune2fs $dev failed"
 					return 1
 				}
-				if [ "$project_quota_upgrade" != "no" ]; then
-					echo "== enable mdt2 project quota =="
-					$r $TUNE2FS -O project $mdt2_dev || {
-						$r losetup -a
-						error_noexit \
-						    "tune2fs $mdt2_dev failed"
-						return 1
-					}
-				fi
-			fi
+			done
 		fi
 	else
 		echo "== replace nids =="
@@ -971,32 +1305,24 @@ t32_test() {
 		if [ "$mds1_FSTYPE" == ldiskfs ]; then
 			mopts="loop,$mopts"
 		fi
-		$r $MOUNT_TGT -o $mopts $mdt_dev $tmp/mnt/mdt
-		$r $LCTL replace_nids $fsname-OST0000 $ostnid || {
-			$r $LCTL dl
-			error_noexit "replace_nids $fsname-OST0000 $ostnid failed"
-			return 1
-		}
-		if $ost2_is_available; then
-			$r $LCTL replace_nids $fsname-OST0001 $ostnid || {
+		$r $MOUNT_TGT -o $mopts ${mdt_devs[0]} $tmp/mnt/mdt0
+		for ((i = 0; i < ${#ost_devs[@]}; i++)); do
+			tgt=$fsname-OST$(printf %04x $i)
+			$r $LCTL replace_nids $tgt $ostnid || {
 				$r $LCTL dl
-				error_noexit "replace_nids $fsname-OST0001 $ostnid failed"
+				error_noexit "replace_nids $tgt $ostnid failed"
 				return 1
 			}
-		fi
-		$r $LCTL replace_nids $fsname-MDT0000 $nid || {
-			$r $LCTL dl
-			error_noexit "replace_nids $fsname-MDT0000 $nid failed"
-			return 1
-		}
-		if $mdt2_is_available; then
-			$r $LCTL replace_nids $fsname-MDT0001 $nid || {
+		done
+		for ((i = 0; i < mdt_count; i++)); do
+			tgt=$fsname-MDT$(printf %04x $i)
+			$r $LCTL replace_nids $tgt $nid || {
 				$r $LCTL dl
-				error_noexit "replace_nids $fsname-MDT0001 $nid failed"
+				error_noexit "replace_nids $tgt $nid failed"
 				return 1
 			}
-		fi
-		$r $UMOUNT $tmp/mnt/mdt
+		done
+		$r $UMOUNT $tmp/mnt/mdt0
 
 		mopts=exclude=$fsname-OST0000
 		if [ "$mds1_FSTYPE" == ldiskfs ]; then
@@ -1012,23 +1338,25 @@ t32_test() {
 		$r $LCTL set_param allow_register=unlimited &>/dev/null || true
 	fi
 
-	$r $MOUNT_TGT -o $mopts $mdt_dev $tmp/mnt/mdt || {
+	$r $MOUNT_TGT -o $mopts ${mdt_devs[0]} $tmp/mnt/mdt0 || {
 		$r losetup -a
 		error_noexit "Mounting the MDT"
 		return 1
 	}
-	shall_cleanup_mdt=true
+	tgt_mounts+="$tmp/mnt/mdt0 "
 
 	if $mdt2_is_available; then
-		echo "== mdt2 available =="
+		echo "== mount the other $((mdt_count - 1)) MDTs =="
 		mopts=mgsnode=$nid,$mopts
-		$r $MOUNT_TGT -o $mopts $mdt2_dev $tmp/mnt/mdt1 || {
-			$r losetup -a
-			error_noexit "Mounting the MDT"
-			return 1
-		}
-		shall_cleanup_mdt1=true
-		echo "== mount new MDT $mdt2_dev =="
+		for ((i = 1; i < mdt_count; i++)); do
+			dev=${mdt_devs[i]}
+			$r $MOUNT_TGT -o $mopts $dev $tmp/mnt/mdt$i || {
+				$r losetup -a
+				error_noexit "Mounting $dev"
+				return 1
+			}
+			tgt_mounts+="$tmp/mnt/mdt$i "
+		done
 
 		$r $LCTL set_param -n mdt.${fsname}*.enable_remote_dir=1 || {
 			error_noexit "enable remote dir create failed"
@@ -1065,11 +1393,11 @@ t32_test() {
 			error_noexit "mount mdt1 failed"
 			return 1
 		}
+		tgt_mounts+="$tmp/mnt/mdt1 "
+		mdt_count=2
 
 		$r $LCTL set_param -n mdt.${fsname}*.enable_remote_dir=1 ||
 			error_noexit "enable remote dir create failed"
-
-		shall_cleanup_mdt1=true
 	fi
 
 	uuid=$($r $LCTL get_param -n mdt.$fsname-MDT0000.uuid) || {
@@ -1081,54 +1409,33 @@ t32_test() {
 		return 1
 	fi
 
-	$r $TUNEFS --dryrun $ost_dev || {
-		error_noexit "tunefs.lustre before mounting the OST"
-		return 1
-	}
-
-	if $ost2_is_available; then
-		$r $TUNEFS --dryrun $ost2_dev || {
-			error_noexit "tunefs.lustre before mounting the OST"
+	for dev in ${ost_devs[@]}; do
+		$r $TUNEFS --dryrun $dev || {
+			error_noexit "tunefs.lustre before mounting $dev"
 			return 1
 		}
-	fi
+	done
 
 	if [ "$writeconf" ]; then
 		echo "== writeconf and ost quota tunefs =="
 		mopts=mgsnode=$nid,$writeconf
 		if [ "$ost1_FSTYPE" == ldiskfs ]; then
 			mopts="loop,$mopts"
-			$r $TUNEFS --quota $ost_dev || {
-				$r losetup -a
-				error_noexit "Enable ost quota feature"
-				return 1
-			}
-
-			if [ "$project_quota_upgrade" != "no" ]; then
-				echo "== enable ost project quota =="
-				$r $TUNE2FS -O project $ost_dev || {
+			for dev in ${ost_devs[@]}; do
+				$r $TUNEFS --quota $dev || {
 					$r losetup -a
-					error_noexit "tune2fs $ost_dev failed"
+					error_noexit "Enable $dev quota feature"
 					return 1
 				}
-			fi
+				[[ $project_quota_upgrade != no ]] || continue
 
-			if $ost2_is_available; then
-				$r $TUNEFS --quota $ost2_dev || {
+				echo "== enable $dev project quota =="
+				$r $TUNE2FS -O project $dev || {
 					$r losetup -a
-					error_noexit "Enable ost2 quota feature"
+					error_noexit "tune2fs $dev failed"
 					return 1
 				}
-				if [ "$project_quota_upgrade" != "no" ]; then
-					echo "== enable ost2 project quota =="
-					$r $TUNE2FS -O project $ost2_dev || {
-						$r losetup -a
-						error_noexit \
-						"tune2fs $ost2_dev failed"
-						return 1
-					}
-				fi
-			fi
+			done
 		fi
 	else
 		mopts=mgsnode=$nid
@@ -1137,40 +1444,24 @@ t32_test() {
 		fi
 	fi
 
-	$r $MOUNT_TGT -onomgs -o$mopts $ost_dev $tmp/mnt/ost || {
-		error_noexit "Mounting the OST"
-		return 1
-	}
-
-	if $ost2_is_available; then
-		$r $MOUNT_TGT -onomgs -o$mopts $ost2_dev $tmp/mnt/ost1 || {
-			error_noexit "Mounting the OST2"
+	for ((i = 0; i < ${#ost_devs[@]}; i++)); do
+		dev=${ost_devs[i]}
+		$r $MOUNT_TGT -onomgs -o$mopts $dev $tmp/mnt/ost$i || {
+			error_noexit "Mounting $dev"
 			return 1
 		}
-		shall_cleanup_ost1=true
-	fi
+		tgt_mounts+="$tmp/mnt/ost$i "
 
-	shall_cleanup_ost=true
-
-	uuid=$($r $LCTL get_param -n obdfilter.$fsname-OST0000.uuid) || {
-		error_noexit "Getting OST UUID"
-		return 1
-	}
-	if [ "$uuid" != $fsname-OST0000_UUID ]; then
-		error_noexit "Unexpected OST UUID: \"$uuid\""
-		return 1
-	fi
-
-	if $ost2_is_available; then
-		uuid=$($r $LCTL get_param -n obdfilter.$fsname-OST0001.uuid) ||{
-			error_noexit "Getting OST1 UUID"
+		tgt=$fsname-OST$(printf %04x $i)
+		uuid=$($r $LCTL get_param -n obdfilter.$tgt.uuid) || {
+			error_noexit "Getting $tgt UUID"
 			return 1
 		}
-		if [ "$uuid" != $fsname-OST0001_UUID ]; then
-			error_noexit "Unexpected OST1 UUID: \"$uuid\""
+		if [[ $uuid != ${tgt}_UUID ]]; then
+			error_noexit "Unexpected $tgt UUID: \"$uuid\""
 			return 1
 		fi
-	fi
+	done
 
 	if [[ $PERM_CMD =~ "set_param" ]]; then
 		echo "== perm cmd = '$PERM_CMD' =="
@@ -1233,6 +1524,10 @@ t32_test() {
 		return 1
 	}
 
+	# the MDTs were not mounted by mount_facet(), and the client modules
+	# may not have been loaded by the test framework (LU-19490)
+	t32_enable_flr_ec
+
 	if [ "$ff_convert" != "no" -a "$ost1_FSTYPE" == ldiskfs ]; then
 		echo "== ff convert ($ff_convert) =="
 		$r $LCTL lfsck_start -M $fsname-OST0000 || {
@@ -1258,37 +1553,38 @@ t32_test() {
 		}
 	fi
 
-	if [[ "$dne_upgrade" != "no" ]] || $mdt2_is_available; then
-		echo "== dne upgrate ($dne_upgrade) or mdt2 available =="
+	for ((i = 1; i < mdt_count; i++)); do
+		tgt=$fsname-MDT$(printf %04x $i)
+		echo "== dne upgrade ($dne_upgrade) or $tgt available =="
 		if [[ $PERM_CMD =~ "set_param" ]]; then
-			$r $PERM_CMD mdc.$fsname-MDT0001*.import=connection=$nid || {
-				error_noexit "Setting MDT1 \"failover.node\""
+			$r $PERM_CMD mdc.$tgt*.import=connection=$nid || {
+				error_noexit "Setting $tgt \"failover.node\""
 				return 1
 			}
 
-			$r $PERM_CMD mdc.$fsname-MDT0001-*.max_rpcs_in_flight=9 || {
-				error_noexit "Setting MDT1 \"max_rpcs_in_flight\""
+			$r $PERM_CMD mdc.$tgt-*.max_rpcs_in_flight=9 || {
+				error_noexit "Setting $tgt max_rpcs_in_flight"
 				return 1
 			}
-			$r $PERM_CMD lov.$fsname-MDT0001-*.stripesize=4M || {
-				error_noexit "Setting MDT1 \"lov.stripesize\""
+			$r $PERM_CMD lov.$tgt-*.stripesize=4M || {
+				error_noexit "Setting $tgt \"lov.stripesize\""
 				return 1
 			}
 		else
-			$r $PERM_CMD $fsname-MDT0001.failover.node=$nid || {
-				error_noexit "Setting MDT1 \"failover.node\""
+			$r $PERM_CMD $tgt.failover.node=$nid || {
+				error_noexit "Setting $tgt \"failover.node\""
 				return 1
 			}
-			$r $PERM_CMD $fsname-MDT0001.mdc.max_rpcs_in_flight=9 || {
-				error_noexit "Setting MDT1 \"max_rpcs_in_flight\""
+			$r $PERM_CMD $tgt.mdc.max_rpcs_in_flight=9 || {
+				error_noexit "Setting $tgt max_rpcs_in_flight"
 				return 1
 			}
-			$r $PERM_CMD $fsname-MDT0001.lov.stripesize=4M || {
-				error_noexit "Setting MDT1 \"lov.stripesize\""
+			$r $PERM_CMD $tgt.lov.stripesize=4M || {
+				error_noexit "Setting $tgt \"lov.stripesize\""
 				return 1
 			}
 		fi
-	fi
+	done
 
 	if [ "$writeconf" ]; then
 		echo "== writeconf and client mount =="
@@ -1316,7 +1612,7 @@ t32_test() {
 			}
 
 			FSNAME=$fsname pool_add_targets ${pool_name##$fsname.} \
-				0 1 1 1 || {
+				0 $((${#ost_devs[@]} - 1)) 1 1 || {
 				error_noexit "add $pool_name failed"
 				return 1
 			}
@@ -1651,6 +1947,15 @@ t32_test() {
 			}
 		fi
 
+		# FLR-EC #
+		if (( MDS1_VERSION >=
+		      $(version_code v2_17_61-126-g843178515c) )); then
+			local img_dir=$tmp/mnt/lustre
+
+			! $mdt2_is_available || img_dir+=/remote_dir
+			t32_verify_ec $tmp/mnt/lustre $img_dir || return 1
+		fi
+
 		# If it is upgrade from DNE (2.5), then rename the remote dir,
 		# which is created in 2.5 to striped dir.
 		if $mdt2_is_available && [[ "$dne_upgrade" != "no" ]]; then
@@ -1885,45 +2190,28 @@ t32_test() {
 			return 1
 		}
 
-		if [[ "$dne_upgrade" != "no" ]] || $mdt2_is_available; then
-			$r $UMOUNT $tmp/mnt/mdt1 || {
-				error_noexit "Unmounting the MDT2"
+		# MDT0000 last, then the OSTs
+		for ((i = mdt_count - 1; i >= 0; i--)); do
+			$r $UMOUNT $tmp/mnt/mdt$i || {
+				error_noexit "Unmounting MDT$i"
 				return 1
 			}
-			if [[ "$mds1_FSTYPE" == zfs ]]; then
-			    $r "$ZPOOL export t32fs-mdt2"
-			fi
-			shall_cleanup_mdt1=false
-		fi
+			tgt_mounts=${tgt_mounts/" $tmp/mnt/mdt$i "/" "}
+			# not the pool of an MDT that dne_upgrade added
+			[[ $mds1_FSTYPE != zfs ]] ||
+				(( i >= ${#mdt_devs[@]} )) ||
+				$r "$ZPOOL export ${mdt_devs[i]%/*}"
+		done
 
-		$r $UMOUNT $tmp/mnt/mdt || {
-			error_noexit "Unmounting the MDT"
-			return 1
-		}
-		if [[ "$mds1_FSTYPE" == zfs ]]; then
-		    $r "$ZPOOL export t32fs-mdt1"
-		fi
-		shall_cleanup_mdt=false
-
-		$r $UMOUNT $tmp/mnt/ost || {
-			error_noexit "Unmounting the OST"
-			return 1
-		}
-		if $ost2_is_available; then
-			$r $UMOUNT $tmp/mnt/ost1 || {
-				error_noexit "Unmounting the OST1"
+		for ((i = 0; i < ${#ost_devs[@]}; i++)); do
+			$r $UMOUNT $tmp/mnt/ost$i || {
+				error_noexit "Unmounting OST$i"
 				return 1
 			}
-			shall_cleanup_ost1=false
-		fi
-
-		if [[ $ost1_FSTYPE == zfs ]]; then
-			$r "$ZPOOL export t32fs-ost1"
-			if $ost2_is_available; then
-				$r "$ZPOOL export t32fs-ost2"
-			fi
-		fi
-		shall_cleanup_ost=false
+			tgt_mounts=${tgt_mounts/" $tmp/mnt/ost$i "/" "}
+			[[ $ost1_FSTYPE != zfs ]] ||
+				$r "$ZPOOL export ${ost_devs[i]%/*}"
+		done
 
 		t32_reload_modules $node || {
 			error_noexit "Reloading modules"
@@ -1942,7 +2230,7 @@ t32_test() {
 		fi
 
 		# mount a second time to make sure we didnt leave upgrade flag on
-		$r $TUNEFS --dryrun $mdt_dev || {
+		$r $TUNEFS --dryrun ${mdt_devs[0]} || {
 			$r losetup -a
 			error_noexit "tunefs.lustre before remounting the MDT"
 			return 1
@@ -1952,10 +2240,10 @@ t32_test() {
 		if [ "$mds1_FSTYPE" == ldiskfs ]; then
 			mopts="loop,$mopts"
 		fi
-		$r $MOUNT_TGT -o $mopts $mdt_dev $tmp/mnt/mdt || {
+		$r $MOUNT_TGT -o $mopts ${mdt_devs[0]} $tmp/mnt/mdt0 || {
 			error_noexit "Remounting the MDT"
 			return 1
 		}
-		shall_cleanup_mdt=true
+		tgt_mounts+="$tmp/mnt/mdt0 "
 	fi
 }

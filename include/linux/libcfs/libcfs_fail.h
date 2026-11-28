@@ -178,6 +178,18 @@ static inline bool cfs_fail_index(u64 fail_val, unsigned int index)
 	return index == (fail_val - 1); /* single index mode */
 }
 
+/* Build the fail_val for CFS_FAIL_CHECK_VALUE() that selects item @sub of
+ * index @index, for example one of the stripes that an overstriped file has
+ * on one OST.  Unlike cfs_fail_index(), it returns a fail_val rather than
+ * testing one: fail_val is (index << 16 | sub) with no +1 offset, so 0 is
+ * index 0 item 0, and fail_val -1 matches every item.
+ */
+static inline unsigned int cfs_fail_val_index_sub(unsigned int index,
+						  unsigned int sub)
+{
+	return (index & 0xffff) << 16 | (sub & 0xffff);
+}
+
 /*
  * If id hit cfs_fail_loc, return 1, otherwise return 0
  */

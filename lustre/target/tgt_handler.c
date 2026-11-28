@@ -2457,6 +2457,8 @@ int tgt_brw_read(struct tgt_session_info *tsi)
 				 npages_read;
 	struct tgt_thread_big_cache *tbc = req->rq_svc_thread->t_data;
 	const char *obd_name = exp->exp_obd->obd_name;
+	/* the OST index, for a read on the OST_IO_PORTAL */
+	__u32 ost_idx = tsi->tsi_tgt->lut_lsd.lsd_osd_index;
 	ktime_t kstart;
 
 	ENTRY;
@@ -2472,13 +2474,20 @@ int tgt_brw_read(struct tgt_session_info *tsi)
 
 	req->rq_bulk_read = 1;
 
+	/* fail_val selects one of the stripes of an overstriped file on an OST
+	 * by its o_stripe_idx, the index of the stripe in its component, see
+	 * cfs_fail_val_index_sub()
+	 */
+	if (ptlrpc_req2svc(req)->srv_req_portal == OST_IO_PORTAL &&
+	    CFS_FAIL_CHECK_VALUE(OBD_FAIL_OST_BRW_READ_STRIPE,
+				 cfs_fail_val_index_sub(ost_idx,
+					tsi->tsi_ost_body->oa.o_stripe_idx)))
+		RETURN(err_serious(-EIO));
+
 	if (CFS_FAIL_CHECK(OBD_FAIL_OST_BRW_READ_BULK)) {
 		/* fail_val selects which OSTs to fail, see cfs_fail_index() */
-		char *ost_str = strstr(obd_name, "OST");
-		unsigned int ost_idx;
-
 		if (cfs_fail_val == 0 ||
-		    (ost_str && sscanf(ost_str, "OST%04x", &ost_idx) == 1 &&
+		    (ptlrpc_req2svc(req)->srv_req_portal == OST_IO_PORTAL &&
 		     cfs_fail_index(cfs_fail_val, ost_idx)))
 			RETURN(err_serious(-EIO));
 	}

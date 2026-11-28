@@ -1,0 +1,40 @@
+# ---
+# summary: FLR-EC upgrade test
+# jira: LU-19490
+# description: >
+#   Mount the newest upgrade image that has two or more OSTs, or all of
+#   them with SLOW=yes.  Add 1+1 parity to files the old version wrote and
+#   create new 4+1 EC files.  Check that they read back the same while the
+#   reads of each data stripe fail in turn, that a write and resync keep
+#   the parity in sync with the data, and that LFSCK does not change them.
+#   EC files in the image itself are checked by every test_32 writeconf
+#   upgrade.
+# keywords: [flr, ec, lfsck, upgrade]
+# start: stopped
+# requires:
+#   mds1_version: v2_17_61-126-g843178515c35
+#   client_version: v2_17_61-126-g843178515c35
+#   reason: EC parity layout
+# modifies: [debug, fail_loc, mount, tunables]
+# observes: []
+# ...
+
+test_32k() {
+	local tarballs
+	local tarball
+	local tested=0
+	local rc=0
+
+	t32_check
+	# the newest image that has two OSTs, or all of them with SLOW=yes
+	for tarball in $(tr ' ' '\n' <<< "$tarballs" | sort -rV); do
+		banner "testing $tarball upgrade with FLR-EC"
+		T32_EC_TESTED=false
+		ec_upgrade=yes t32_test $tarball writeconf || rc=$?
+		$T32_EC_TESTED || continue
+		tested=$((tested + 1))
+		[[ $SLOW == yes ]] || break
+	done
+	(( tested > 0 )) || skip "no image with two OSTs"
+	return $rc
+}
