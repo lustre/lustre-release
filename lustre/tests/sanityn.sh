@@ -4007,6 +4007,57 @@ test_51e() {
 }
 run_test 51e "lfs getstripe does not break leases, part 2"
 
+test_52() {
+	local dir=$DIR/$tdir
+	local rpid
+	local pid
+	local d
+	local i
+
+	(( CLIENT_VERSION >= $(version_code 2.17.58.4) )) ||
+		skip "need client >= 2.17.58.4 for one dentry per directory"
+
+	mkdir_on_mdt0 $dir || error "(0) mkdir $dir failed"
+	for d in x y q1 q2; do
+		mkdir_on_mdt0 $dir/$d || error "(1) mkdir $d failed"
+	done
+	touch $dir/x/a $dir/q1/f || error "(2) touch x/a q1/f failed"
+
+	# the cwd keeps the old x dentry of $DIR after x moves into y
+	cd $dir/x || error "(3) cd x failed"
+	mrename $DIR2/$tdir/x $DIR2/$tdir/y/x ||
+		error "(4) rename x to y/x failed"
+
+	# a rename between directories holds the rename mutex of $DIR
+	#define OBD_FAIL_MDS_RENAME	0x153
+	do_facet mds1 $LCTL set_param fail_loc=0x80000153
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0"
+	mrename $dir/q1/f $dir/q2/f &
+	rpid=$!
+	sleep 1
+
+	# The lookup of y/x cannot move the old x dentry while the rename
+	# mutex is held.  With a second dentry for x, lock_rename() takes
+	# it and "." for two directories and waits for the lock it holds.
+	mrename ./a $dir/y/x/b &
+	pid=$!
+	cd - > /dev/null
+	for ((i = 0; i < 30; i++)); do
+		kill -0 $pid 2> /dev/null || break
+		sleep 1
+	done
+	kill -0 $pid 2> /dev/null &&
+		error "(5) rename hung, x has two dentries in $DIR"
+	wait $pid
+	echo "rename x/a to y/x/b: rc = $?"
+	wait $rpid || error "(6) rename q1/f to q2/f failed"
+
+	[[ -e $dir/y/x/b ]] || mrename $dir/y/x/a $dir/y/x/b ||
+		error "(7) rename y/x/a to y/x/b failed"
+	[[ -f $dir/y/x/b ]] || error "(8) no y/x/b in $DIR"
+}
+run_test 52 "rename does not give a directory a second dentry"
+
 test_54_part1()
 {
 	echo "==> rename vs getattr vs setxattr should not deadlock"

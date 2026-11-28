@@ -650,28 +650,24 @@ struct dentry *ll_splice_alias(struct inode *inode, struct dentry *de)
 	struct dentry *new;
 
 	if (!inode || (S_ISDIR(inode->i_mode) && !ll_dentry_in_obf(de))) {
-		if (inode)
-			ihold(inode);
-		new = d_splice_alias(inode, de);
 		/*
-		 * -ESTALE is a failed trylock in __d_unalias(), not a stale
-		 * inode: fall back to a second dentry rather than fail a
-		 * lookup that succeeded on the MDT.
+		 * Do not add a second dentry for the directory on error:
+		 * lock_rename() and vfs_rename() lock the inode once for
+		 * each dentry, and deadlock on themselves (LU-18104).
+		 * -ESTALE is a failed trylock in __d_unalias() while a
+		 * rename, or a change in the old parent, holds the locks
+		 * needed to move the old dentry.  The VFS repeats the walk
+		 * with LOOKUP_REVAL, as it does for other filesystems.
 		 */
-		if (PTR_ERR_OR_ZERO(new) != -ESTALE) {
-			iput(inode);
-			if (IS_ERR(new)) {
-				CDEBUG(D_DENTRY,
-				       "cannot splice "DNAME": rc = %ld\n",
-				       encode_fn_dentry(de), PTR_ERR(new));
-				return new;
-			}
-			if (new)
-				de = new;
-			goto out;
+		new = d_splice_alias(inode, de);
+		if (IS_ERR(new)) {
+			CDEBUG(D_DENTRY, "cannot splice "DNAME": rc = %ld\n",
+			       encode_fn_dentry(de), PTR_ERR(new));
+			return new;
 		}
-		CDEBUG(D_DENTRY, "splice of "DNAME" raced, second dentry\n",
-		       encode_fn_dentry(de));
+		if (new)
+			de = new;
+		goto out;
 	}
 
 	new = ll_find_alias(inode, de);
