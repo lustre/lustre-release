@@ -1428,6 +1428,21 @@ struct ll_cl_context *ll_cl_find(struct inode *inode);
 
 extern const struct address_space_operations ll_aops;
 
+/**
+ * ll_mapping_has_pcc_aops() - does the file mapping use the PCC copy a_ops?
+ * @inode: Lustre regular file inode
+ *
+ * pcc_mmap_mapping_set() gives the mapping of a Lustre file the a_ops of
+ * its PCC copy for mmap(), until the file is detached from PCC.  These
+ * may have no ->direct_IO method.
+ *
+ * Return: true if @inode->i_mapping uses the a_ops of the PCC copy
+ */
+static inline bool ll_mapping_has_pcc_aops(struct inode *inode)
+{
+	return READ_ONCE(inode->i_mapping->a_ops) != &ll_aops;
+}
+
 /* llite/file.c */
 extern const struct inode_operations ll_file_inode_operations;
 const struct file_operations *ll_select_file_operations(struct ll_sb_info *sbi,

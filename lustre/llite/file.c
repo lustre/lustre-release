@@ -2326,6 +2326,10 @@ ll_hybrid_bio_dio_switch_check(struct file *file, struct kiocb *iocb,
 	if (ll_i2info(inode)->lli_pcc_state & PCC_STATE_FL_ATTACHING)
 		RETURN(false);
 
+	/* The PCC copy a_ops set for mmap() may have no ->direct_IO */
+	if (ll_mapping_has_pcc_aops(inode))
+		RETURN(false);
+
 	/* we only log hybrid IO stats if we hit the actual switching logic -
 	 * not if hybrid IO is disabled or the IO was never a candidate to
 	 * switch
@@ -3007,6 +3011,7 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 	__u16 refcheck;
 	ktime_t kstart = ktime_get();
 	bool cached;
+	bool dio_cleared = false;
 
 	ENTRY;
 	CDEBUG(D_VFSTRACE|D_IOTRACE,
@@ -3039,6 +3044,17 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 	if (cached)
 		GOTO(out, result);
 
+	/* The PCC copy a_ops set for mmap() may have no ->direct_IO.  Read
+	 * through the page cache shared with the PCC copy instead.
+	 */
+	if (iocb_ki_flags_check(iocb, IOCB_DIRECT) &&
+	    ll_mapping_has_pcc_aops(file_inode(file))) {
+		CDEBUG(D_VFSTRACE, DFID": PCC mmap a_ops, read without DIO\n",
+		       PFID(ll_inode2fid(file_inode(file))));
+		iocb->ki_flags &= ~IOCB_DIRECT;
+		dio_cleared = true;
+	}
+
 	ll_ras_enter(file, iocb->ki_pos, iov_iter_count(to));
 
 	/* read from local cache first then any reamining from remote */
@@ -3047,8 +3063,11 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 		GOTO(out, result);
 
 	env = cl_env_get(&refcheck);
-	if (IS_ERR(env))
-		RETURN(PTR_ERR(env));
+	if (IS_ERR(env)) {
+		if (result == 0)
+			result = PTR_ERR(env);
+		GOTO(out, result);
+	}
 
 	args = ll_env_args(env);
 	args->via_hybrid_switched = 0;
@@ -3073,6 +3092,8 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 
 	cl_env_put(env, &refcheck);
 out:
+	if (dio_cleared)
+		iocb->ki_flags |= IOCB_DIRECT;
 	if (result > 0) {
 		ll_rw_stats_tally(ll_i2sbi(file_inode(file)), current->pid,
 				  file->private_data, iocb->ki_pos, result,

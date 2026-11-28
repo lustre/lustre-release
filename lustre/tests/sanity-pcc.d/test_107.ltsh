@@ -1,0 +1,73 @@
+# ---
+# summary: PCC-RO read fallback after mmap does not use direct IO
+# jira: LU-20997
+# description: >
+#   mmap() of a PCC-RO file gives the Lustre file mapping the a_ops of the
+#   PCC copy until the file is detached.  A PCC read that then failed fell
+#   back to the Lustre read path, and an O_DIRECT read, or a large buffered
+#   read that hybrid IO switched to direct IO, called the ->direct_IO
+#   method of the PCC copy a_ops.  ext4 has none since Linux 6.10 and
+#   RHEL 9.7, so the client crashed.  From Linux 5.5, and in RHEL 9
+#   before 9.7, noop_direct_IO() failed the read with -EINVAL.
+# keywords: [llite, pcc, mmap, dio]
+# requires:
+#   client_version: 2.17.62
+#   reason: PCC read fallback without direct IO after mmap
+# modifies: [fail_loc, tunables, hsm]
+# observes: []
+# ...
+
+test_107() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"	# PCC backend for setup_pcc_mapping
+	local file=$DIR/$tdir/$tfile
+	local ref=$TMP/$tfile.ref
+	local param
+	local val
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping
+
+	mkdir -p $DIR/$tdir || error "mkdir $DIR/$tdir failed"
+	stack_trap "do_facet $SINGLEAGT rm -f $ref"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$ref bs=1M count=4 ||
+		error "write $ref failed"
+	do_facet $SINGLEAGT cp $ref $file || error "copy to $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "failed to attach RO-PCC file $file"
+	check_lpcc_state $file "readonly"
+
+	# The PCC copy a_ops stay on the file mapping after munmap()
+	do_facet $SINGLEAGT $MMAP_CAT $file > /dev/null ||
+		error "mmap read of $file failed"
+	check_lpcc_state $file "readonly"
+
+	for param in fast_read hybrid_io hybrid_io_read_threshold_bytes; do
+		val=$(do_facet $SINGLEAGT $LCTL get_param -n llite.*.$param |
+		      head -n 1)
+		stack_trap "do_facet $SINGLEAGT \
+			$LCTL set_param llite.*.$param=$val"
+	done
+
+	# define OBD_FAIL_LLITE_PCC_FAKE_ERROR	0x1411
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param fail_loc=0"
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=0x1411
+
+	echo "O_DIRECT read falls back to the Lustre read path"
+	do_facet $SINGLEAGT \
+		"dd if=$file bs=1M iflag=direct status=none | cmp - $ref" ||
+		error "O_DIRECT read of $file after fallback failed"
+	check_lpcc_state $file "readonly"
+
+	echo "Hybrid IO read falls back to the Lustre read path"
+	do_facet $SINGLEAGT $LCTL set_param llite.*.fast_read=0 \
+		llite.*.hybrid_io=1 llite.*.hybrid_io_read_threshold_bytes=1M
+	do_facet $SINGLEAGT "dd if=$file bs=4M status=none | cmp - $ref" ||
+		error "hybrid IO read of $file after fallback failed"
+	check_lpcc_state $file "readonly"
+}
