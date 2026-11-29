@@ -1,0 +1,69 @@
+# ---
+# summary: extent restart of a cached extent keeps grant and data
+# jira: LU-19709
+# description: >
+#   A write in a new IO that joins an extent left cached by an earlier
+#   write holds that extent again.  If the extent is sent to writeback
+#   before the page joins it, the writer waits for the extent and
+#   searches again.  The retry reused a grant reservation that it had
+#   already returned, so the client counted more grant than the OST had
+#   given it.  Force that restart and check that the OST and client
+#   grant still match, and that the data reads back.
+# keywords: [osc, grant]
+# duration: 5
+# requires:
+#   ost1_version: v2_13_56-114-g53ee416097a9
+#   reason: grant fields in the OST export file
+# modifies: [fail_loc, tunables]
+# observes: [grant]
+# ...
+
+test_64m() {
+	remote_ost_nodsh && skip "remote OST with nodsh"
+
+	local pgsz=$(get_page_size client)
+	local instance=$($LFS getname -i $DIR)
+	local osc=osc.$FSNAME-OST0000-osc-$instance
+	local uuid=$($LCTL get_param -n $osc.uuid)
+	local shrink=$($LCTL get_param -n $osc.grant_shrink)
+	local before
+	local after
+	local fl
+
+	$LCTL set_param $osc.grant_shrink=0
+	stack_trap "$LCTL set_param $osc.grant_shrink=$shrink"
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
+	# not zeroes, so a lost page does not read back as a hole
+	dd if=/dev/urandom of=$TMP/$tfile bs=$pgsz count=2 ||
+		error "dd to $TMP/$tfile failed"
+	stack_trap "rm -f $TMP/$tfile"
+
+	# the first write leaves page 0 in a cached extent, and connects
+	# the OSC if it was idle
+	dd if=$TMP/$tfile of=$DIR/$tfile bs=$pgsz count=1 conv=notrunc ||
+		error "write of page 0 failed"
+	# the gap counts the dirty grant of page 0
+	before=$(grant_gap_64k $osc $uuid) || error "cannot read grant"
+
+	# The second write, in a new IO, finds that extent and holds it
+	# again; force the extent to be restarted.
+	#define OBD_FAIL_OSC_EXTENT_RESTART 0x41d
+	$LCTL set_param fail_loc=0x8000041d
+	stack_trap "$LCTL set_param fail_loc=0"
+	dd if=$TMP/$tfile of=$DIR/$tfile bs=$pgsz count=1 skip=1 seek=1 \
+		conv=notrunc || error "write of page 1 failed"
+
+	fl=$($LCTL get_param -n fail_loc)
+	(( (fl & 0x40000000) != 0 )) ||
+		error "extent restart was not forced (fail_loc=$fl)"
+
+	# after sync, the client must count exactly the grant the OST gave it
+	sync
+	after=$(grant_gap_64k $osc $uuid) || error "cannot read grant"
+	echo "OST grant less client grant: before $before after $after"
+	(( after == before )) ||
+		error "client counts $((before - after)) bytes more grant"
+
+	cancel_lru_locks osc
+	cmp $TMP/$tfile $DIR/$tfile || error "data differs after restart"
+}

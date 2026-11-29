@@ -13841,26 +13841,35 @@ test_64k() {
 run_test 64k "grant of writes the OST refuses before preparing them"
 
 test_64l() {
-	[[ $PARALLEL == "yes" ]] && skip "skip parallel run"
+	[[ $PARALLEL != "yes" ]] || skip "skip parallel run"
 
 	local pgsz=$(get_page_size client)
 	local fl
 
 	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
+	# not zeroes, so a lost page does not read back as a hole
+	dd if=/dev/urandom of=$TMP/$tfile bs=$((pgsz * 2)) count=1 ||
+		error "dd to $TMP/$tfile failed"
+	stack_trap "rm -f $TMP/$tfile"
 
 	# The second page joins the extent the first page started, so it
-	# reserves no grant; force that extent to be restarted.  Skip the
-	# first page, which holds a new extent with no pages yet.
+	# holds no grant reservation when that extent is restarted; force
+	# the restart.  Skip the first page, which holds a new extent with
+	# no pages yet.
 	#define OBD_FAIL_OSC_EXTENT_RESTART 0x41d
 	#define CFS_FAIL_SKIP               0x20000000
 	$LCTL set_param fail_loc=0xa000041d fail_val=1
-	stack_trap "$LCTL set_param fail_loc=0"
-	dd if=/dev/zero of=$DIR/$tfile bs=$((pgsz * 2)) count=1 ||
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+	dd if=$TMP/$tfile of=$DIR/$tfile bs=$((pgsz * 2)) count=1 ||
 		error "write failed"
 
 	fl=$($LCTL get_param -n fail_loc)
 	(( (fl & 0x40000000) != 0 )) ||
 		error "extent restart was not forced (fail_loc=$fl)"
+
+	# the restarted page went to the OST in a new extent
+	cancel_lru_locks osc
+	cmp $TMP/$tfile $DIR/$tfile || error "data differs after restart"
 }
 run_test 64l "extent restart reserves grant again"
 
