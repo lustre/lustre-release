@@ -2382,6 +2382,68 @@ new_tgt:
 	RETURN(tgt);
 }
 
+/**
+ * lmv_create_next_tgt() - Select another MDT to retry a mkdir on
+ * @lmv: LMV device
+ * @op_data: operation data, op_mds is set to the selected MDT
+ * @tgt: MDT the mkdir failed on, added to @exclude_bitmap
+ * @exclude_bitmap: MDTs already tried, allocated on the first call
+ * @exclude_size: number of bits in @exclude_bitmap
+ * @retries: number of retries done so far
+ *
+ * A mkdir on the MDT named by "lfs mkdir -i", or else by the default layout,
+ * is not moved, since another MDT refuses it unless the named MDT is
+ * NOCREATE, see lod_declare_create().
+ *
+ * Return: the MDT to retry on, or NULL if there is none
+ */
+static struct lmv_tgt_desc *lmv_create_next_tgt(struct lmv_obd *lmv,
+						struct md_op_data *op_data,
+						struct lmv_tgt_desc *tgt,
+						unsigned long **exclude_bitmap,
+						__u32 *exclude_size,
+						int retries)
+{
+	__u32 active = lmv->lmv_mdt_descs.ltd_lmv_desc.ld_active_tgt_count;
+	const struct lmv_user_md *lum = op_data->op_data;
+	__u32 mdt = LMV_OFFSET_DEFAULT;
+	struct lmv_tgt_desc *new_tgt;
+
+	/* same order as lmv_locate_tgt_create() */
+	if (lmv_op_user_specific_mkdir(op_data))
+		mdt = le32_to_cpu(lum->lum_stripe_offset);
+	else if (!lmv_op_user_qos_mkdir(op_data) &&
+		 lmv_op_default_specific_mkdir(op_data))
+		mdt = op_data->op_default_lso1->lso_lsm.lsm_md_master_mdt_index;
+
+	if (active <= 1 || retries >= active || mdt == tgt->ltd_index)
+		return NULL;
+
+	/* MDT indices may be sparse and large, so size the set of MDTs
+	 * tried by the target table, and only when needed.
+	 */
+	if (!*exclude_bitmap) {
+		*exclude_size = lmv->lmv_mdt_descs.ltd_tgts_size;
+		OBD_ALLOC_PTR_ARRAY(*exclude_bitmap,
+				    BITS_TO_LONGS(*exclude_size));
+		if (!*exclude_bitmap)
+			return NULL;
+	}
+	/* an MDT added since may be beyond the bitmap */
+	if (tgt->ltd_index < *exclude_size)
+		set_bit(tgt->ltd_index, *exclude_bitmap);
+
+	new_tgt = lmv_locate_tgt_next_avail(lmv, op_data, *exclude_bitmap,
+					    *exclude_size);
+	if (IS_ERR(new_tgt) || new_tgt == tgt)
+		return NULL;
+
+	CDEBUG(D_INFO, "%s: retrying mkdir on MDT%04x (was MDT%04x)\n",
+	       lmv2obd_dev(lmv)->obd_name, new_tgt->ltd_index, tgt->ltd_index);
+
+	return new_tgt;
+}
+
 static int lmv_create(struct obd_export *exp, struct md_op_data *op_data,
 		      const void *data, size_t datalen, umode_t mode, uid_t uid,
 		      gid_t gid, kernel_cap_t cap_effective, __u64 rdev,
@@ -2389,11 +2451,12 @@ static int lmv_create(struct obd_export *exp, struct md_op_data *op_data,
 {
 	struct obd_device *obd = exp->exp_obd;
 	struct lmv_obd *lmv = &obd->u.lmv;
+	struct lmv_tgt_desc *new_tgt;
 	struct lmv_tgt_desc *tgt;
 	struct mdt_body *repbody;
 	unsigned long *exclude_bitmap = NULL;
 	__u32 exclude_size = 0;
-	int quota_retry = 0;
+	int retries = 0;
 	int rc;
 
 	ENTRY;
@@ -2422,8 +2485,21 @@ static int lmv_create(struct obd_export *exp, struct md_op_data *op_data,
 
 retry:
 	rc = lmv_fid_alloc(NULL, exp, &op_data->op_fid2, op_data);
-	if (rc)
-		GOTO(out, rc);
+	if (rc) {
+		/* e.g. the MDT could not store a new FID sequence (LU-21301) */
+		if (!S_ISDIR(mode) || rc == -EINTR || rc == -ERESTARTSYS)
+			GOTO(out, rc);
+
+		new_tgt = lmv_create_next_tgt(lmv, op_data, tgt,
+					      &exclude_bitmap, &exclude_size,
+					      retries);
+		if (!new_tgt)
+			GOTO(out, rc);
+
+		tgt = new_tgt;
+		retries++;
+		goto retry;
+	}
 
 	if (lmv_dir_striped(op_data->op_lso1))
 		op_data->op_layout_version =
@@ -2450,59 +2526,24 @@ retry:
 	 * find an alternative MDT with available quota space. Retry up to
 	 * the number of active MDTs.
 	 */
-	if (rc == -EDQUOT && S_ISDIR(mode) &&
-	    quota_retry < lmv->lmv_mdt_descs.ltd_lmv_desc.ld_active_tgt_count &&
-	    lmv->lmv_mdt_descs.ltd_lmv_desc.ld_active_tgt_count > 1) {
-		struct lmv_tgt_desc *new_tgt;
-
+	if (rc == -EDQUOT && S_ISDIR(mode)) {
 		CDEBUG(D_QUOTA,
-		       "%s: mkdir hit EDQUOT on MDT%04x (retry %d/%u), searching for alternative MDT: rc = %d\n",
-		       lmv2obd_dev(lmv)->obd_name, tgt->ltd_index, quota_retry,
-		       lmv->lmv_mdt_descs.ltd_lmv_desc.ld_active_tgt_count, rc);
+		       "%s: mkdir hit EDQUOT on MDT%04x (retry %d): rc = %d\n",
+		       lmv2obd_dev(lmv)->obd_name, tgt->ltd_index, retries, rc);
 
-		/* MDT indices may be sparse and large, so size the set of
-		 * MDTs tried by the target table, and only when needed.
-		 */
-		if (!exclude_bitmap) {
-			exclude_size = lmv->lmv_mdt_descs.ltd_tgts_size;
-			OBD_ALLOC_PTR_ARRAY(exclude_bitmap,
-					    BITS_TO_LONGS(exclude_size));
-			if (!exclude_bitmap)
-				GOTO(out, rc);
-		}
-		/* an MDT added since may be beyond the bitmap */
-		if (tgt->ltd_index < exclude_size)
-			set_bit(tgt->ltd_index, exclude_bitmap);
-
-		new_tgt = lmv_locate_tgt_next_avail(lmv, op_data,
-						    exclude_bitmap,
-						    exclude_size);
-		if (!IS_ERR(new_tgt) && new_tgt != tgt) {
-			CDEBUG(D_INFO,
-			       "\nretrying mkdir on MDT%04x (was MDT%04x)\n",
-			       new_tgt->ltd_index, tgt->ltd_index);
-
+		new_tgt = lmv_create_next_tgt(lmv, op_data, tgt,
+					      &exclude_bitmap, &exclude_size,
+					      retries);
+		if (new_tgt) {
 			if (*request != NULL) {
 				ptlrpc_req_put(*request);
 				*request = NULL;
 			}
 
 			tgt = new_tgt;
-			quota_retry++;
+			retries++;
 			/* a new FID is allocated on the new MDT at retry */
 			goto retry;
-		}
-
-		CDEBUG(D_QUOTA,
-		       "Failed to find alternative MDT: new_tgt=%p, tgt=%p, is_err=%d\n",
-		       new_tgt, tgt, IS_ERR(new_tgt));
-	} else {
-		if (rc == -EDQUOT) {
-			CDEBUG(D_QUOTA,
-			       "EDQUOT but conditions not met: S_ISDIR=%d, retry_count=%d/%u, mdt_count=%u\n",
-			       S_ISDIR(mode), quota_retry,
-			       lmv->lmv_mdt_descs.ltd_lmv_desc.ld_active_tgt_count,
-			       lmv->lmv_mdt_descs.ltd_lmv_desc.ld_active_tgt_count);
 		}
 	}
 

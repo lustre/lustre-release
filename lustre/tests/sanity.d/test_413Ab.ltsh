@@ -1,0 +1,64 @@
+# ---
+# summary: mkdir uses another MDT if FID allocation fails
+# jira: LU-21301
+# description: >
+#   If the client could not get a new FID sequence from the MDT selected
+#   for a new directory, e.g. because the MDT failed to store its sequence
+#   allocation, mkdir failed.  Make the sequence store fail once on
+#   MDT0000 and check that a round-robin mkdir that starts on MDT0000 is
+#   created on another MDT, while a file still fails, since it must be on
+#   the MDT of its parent.
+# keywords: [lmv, dne, fid]
+# duration: 10
+# requires:
+#   mdtcount: 2
+#   mds1_version: 2.17.62.63
+#   client_version: 2.17.62.65
+#   reason: mkdir retry after a failed FID allocation
+# modifies: [fail_loc, tunables]
+# observes: []
+# ...
+
+test_413Ab() {
+	local width="seq.cli-cli-$FSNAME-MDT0000-mdc-*.width"
+	local old_width=$($LCTL get_param -n $width | head -n1)
+	local rr=$($LCTL get_param -n lmv.*.qos_threshold_rr | head -n1)
+	local fail_loc
+	local mdt
+	local i
+
+	# get a sequence from every other MDT before the store fails
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	for ((i = 1; i < MDSCOUNT; i++)); do
+		$LFS mkdir -i $i $DIR/$tdir/pre$i || error "mkdir pre$i failed"
+	done
+
+	# one FID per sequence, so every create on MDT0000 needs a sequence
+	stack_trap "$LCTL set_param $width=$old_width"
+	$LCTL set_param $width=1 || error "set $width=1 failed"
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0"
+
+	# a file must be on the MDT of its parent, so its create fails
+	#define OBD_FAIL_SEQ_STORE		 0x1004
+	do_facet mds1 $LCTL set_param fail_loc=0x80001004
+	touch $DIR/$tdir/$tfile && error "create after failed store passed"
+
+	# a round-robin mkdir that starts on MDT0000 uses another MDT
+	stack_trap "$LCTL set_param lmv.*.qos_threshold_rr=$rr"
+	$LCTL set_param lmv.*.qos_threshold_rr=100 ||
+		error "set qos_threshold_rr=100 failed"
+	$LCTL set_param lmv.*.qos_rr_index=0 || error "set qos_rr_index failed"
+	#define OBD_FAIL_SEQ_STORE		 0x1004
+	do_facet mds1 $LCTL set_param fail_loc=0x80001004
+	$LFS mkdir -i -1 -c 1 $DIR/$tdir/$tdir ||
+		error "mkdir after failed store failed"
+	fail_loc=$(do_facet mds1 $LCTL get_param -n fail_loc)
+	do_facet mds1 $LCTL set_param fail_loc=0
+	# CFS_FAILED is set once the fail_loc has fired
+	(( fail_loc & 0x40000000 )) || error "store did not fail: $fail_loc"
+	mdt=$($LFS getdirstripe -m $DIR/$tdir/$tdir)
+	echo "$tdir created on MDT$mdt"
+	(( mdt != 0 )) || error "$tdir on MDT0000 after a failed store"
+
+	touch $DIR/$tdir/$tfile || error "create after store works failed"
+}

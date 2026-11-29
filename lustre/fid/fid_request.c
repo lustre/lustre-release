@@ -254,10 +254,7 @@ int seq_client_get_seq(const struct lu_env *env,
 	mutex_lock(&seq->lcs_mutex);
 
 	rc = seq_client_alloc_seq(env, seq, seqnr);
-	if (rc) {
-		CERROR("%s: Can't allocate new sequence: rc = %d\n",
-		       seq->lcs_name, rc);
-	} else {
+	if (!rc) {
 		CDEBUG(D_INFO, "%s: New sequence [0x%16.16llx]\n",
 		       seq->lcs_name, *seqnr);
 		seq->lcs_fid.f_seq = *seqnr;
@@ -315,11 +312,7 @@ int seq_client_alloc_fid(const struct lu_env *env,
 		u64 seqnr;
 
 		rc = seq_client_alloc_seq(env, seq, &seqnr);
-		if (rc) {
-			if (rc != -EINPROGRESS && rc != -EAGAIN)
-				CERROR("%s: Can't allocate new sequence: rc = %d\n",
-				       seq->lcs_name, rc);
-		} else {
+		if (!rc) {
 			CDEBUG(D_INFO, "%s: New sequence [0x%16.16llx]\n",
 			       seq->lcs_name, seqnr);
 
