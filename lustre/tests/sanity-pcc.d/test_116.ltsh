@@ -1,0 +1,68 @@
+# ---
+# summary: encrypted PCC-RO reads after the inode was evicted
+# jira: LU-18657
+# description: >
+#   Evicting the Lustre inode of an encrypted PCC-RO file detaches it from
+#   PCC.  The next open attached it again with i_size 0, and only a stat()
+#   set i_size to the clear text size saved with the PCC copy.  Until then,
+#   pcc_file_read_iter() trimmed reads to i_size, so reads returned EOF.
+#   dd does not stat the file before it reads, unlike cat or cmp.
+# keywords: [llite, pcc, encryption]
+# requires:
+#   client_version: 2.17.62
+#   reason: clear text size set at PCC-RO auto attach
+# modifies: [mount, tunables, hsm]
+# observes: [stats]
+# ...
+
+test_116() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"	# PCC backend for setup_pcc_mapping
+	local file=$DIR/$tdir/$tfile
+	local ref=$TMP/$tfile.ref
+	local out=$TMP/$tfile.out
+	local attach
+	local rpcs
+	local size
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	stack_trap cleanup_for_enc_tests
+	setup_for_enc_tests
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping
+
+	stack_trap "do_facet $SINGLEAGT rm -f $ref $out"
+	# not a whole number of encryption units
+	do_facet $SINGLEAGT "head -c 70000 /dev/urandom > $ref" ||
+		error "write $ref failed"
+	do_facet $SINGLEAGT cp $ref $file || error "write $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+
+	# Evict the inode, which detaches the file from PCC.  The open by dd
+	# attaches it again.  Only drop the caches before the PCC reads:
+	# reclaim of PCC pages decrypted in place can crash.
+	do_facet $SINGLEAGT "sync; echo 3 > /proc/sys/vm/drop_caches"
+	attach=$(calc_stats_facet llite.*.stats pcc_auto_attach)
+	do_facet $SINGLEAGT $LCTL set_param -n osc.*.stats=clear
+	# no skip=, as dd calls fstat() for it
+	do_facet $SINGLEAGT dd if=$file of=$out bs=3000 status=none ||
+		error "dd $file failed"
+	(( $(calc_stats_facet llite.*.stats pcc_auto_attach) == attach + 1 )) ||
+		error "open did not attach $file again"
+	rpcs=$(calc_stats_facet osc.*.stats ost_read)
+	(( rpcs == 0 )) || error "PCC read of $file sent $rpcs OST_READ RPCs"
+	size=$(do_facet $SINGLEAGT stat -c %s $out)
+	(( size == 70000 )) || error "read $size bytes of $file, not 70000"
+	do_facet $SINGLEAGT cmp $ref $out || error "PCC read of $file differs"
+	check_lpcc_state $file "readonly"
+}

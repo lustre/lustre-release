@@ -1650,6 +1650,35 @@ static int pcc_encsize_xattr_set(struct pcc_inode *pcci)
 	RETURN(rc);
 }
 
+/**
+ * pcc_encsize_xattr_get() - Get the clear text size of an encrypted file
+ * @pcc_dentry: dentry of the PCC-RO copy
+ * @size: set to the clear text size on success, unchanged otherwise
+ *
+ * Return:
+ * * %0 on success
+ * * %-ENODATA if the xattr is too short
+ * * %-ERANGE if the xattr is too long or the size is negative
+ * * other negative errno if the xattr could not be read
+ */
+static int pcc_encsize_xattr_get(struct dentry *pcc_dentry, loff_t *size)
+{
+	loff_t encsize;
+	int rc;
+
+	rc = __vfs_getxattr(pcc_dentry, pcc_dentry->d_inode, pcc_xattr_encsize,
+			    &encsize, sizeof(encsize));
+	if (rc < 0)
+		return rc;
+	if (rc != sizeof(encsize))
+		return -ENODATA;
+	if (encsize < 0)
+		return -ERANGE;
+
+	*size = encsize;
+	return 0;
+}
+
 static int pcc_get_layout_info(struct inode *inode, struct cl_layout *clt)
 {
 	struct lu_env *env;
@@ -1797,6 +1826,7 @@ static int pcc_try_dataset_attach(struct inode *inode, __u32 gen,
 	const struct cred *old_cred;
 	struct dentry *pcc_dentry = NULL;
 	char pathname[PCC_DATASET_MAX_PATH];
+	loff_t encsize = -1;
 	__u32 pcc_gen;
 	int rc;
 
@@ -1833,6 +1863,17 @@ static int pcc_try_dataset_attach(struct inode *inode, __u32 gen,
 	rc = 0;
 	/* The file is still valid cached in PCC, attach it immediately. */
 	if (pcc_gen == gen) {
+		if (IS_ENCRYPTED(inode) && type == LU_PCC_READONLY) {
+			rc = pcc_encsize_xattr_get(pcc_dentry, &encsize);
+			if (rc < 0) {
+				CDEBUG(D_CACHE,
+				       DFID" no PCC encsize: rc = %d\n",
+				       PFID(&lli->lli_fid), rc);
+				/* ignore this error, do not attach */
+				GOTO(out_put_pcc_dentry, rc = 0);
+			}
+		}
+
 		CDEBUG(D_CACHE, DFID" L.Gen (%d) consistent, auto attached.\n",
 		       PFID(&lli->lli_fid), gen);
 		if (!pcci) {
@@ -1858,6 +1899,15 @@ static int pcc_try_dataset_attach(struct inode *inode, __u32 gen,
 		}
 		pcc_inode_dsflags_set(lli, dataset);
 		pcc_layout_gen_set(pcci, gen);
+		/* The inode may be new after an eviction from the icache, and
+		 * its size not fetched yet.  Reads of the encrypted PCC copy
+		 * stop at i_size, as the copy holds whole encryption units.
+		 * Not under ll_inode_size_lock(), as in ll_update_inode():
+		 * ll_lov_setstripe_ea_info() holds it across an open whose
+		 * lock cancels take the PCC lock in pcc_layout_invalidate().
+		 */
+		if (encsize >= 0)
+			i_size_write(inode, encsize);
 		*cached = true;
 	}
 out_put_pcc_dentry:
@@ -3126,6 +3176,14 @@ int pcc_inode_getattr(struct inode *inode, u32 request_mask,
 	if (rc)
 		GOTO(out, rc);
 
+	size = stat.size;
+	/* The pcc_xattr_encsize xattr is only valid for PCC-RO. */
+	if (IS_ENCRYPTED(inode) && pcci->pcci_type == LU_PCC_READONLY) {
+		rc = pcc_encsize_xattr_get(pcci->pcci_path.dentry, &size);
+		if (rc)
+			GOTO(out, rc);
+	}
+
 	ll_inode_size_lock(inode);
 	if (test_and_clear_bit(LLIF_UPDATE_ATIME, &lli->lli_flags) ||
 	    inode_get_atime_sec(inode) < lli->lli_atime)
@@ -3147,18 +3205,6 @@ int pcc_inode_getattr(struct inode *inode, u32 request_mask,
 	if (mtime < stat.mtime.tv_sec)
 		mtime = stat.mtime.tv_sec;
 
-	size = stat.size;
-	/* The pcc_xattr_encsize xattr is only valid for PCC-RO. */
-	if (IS_ENCRYPTED(inode) && pcci->pcci_type == LU_PCC_READONLY) {
-		loff_t encsize;
-
-		rc = __vfs_getxattr(pcci->pcci_path.dentry,
-				    pcci->pcci_path.dentry->d_inode,
-				    pcc_xattr_encsize,
-				    &encsize, sizeof(encsize));
-		if (rc > 0)
-			size = encsize;
-	}
 	i_size_write(inode, size);
 	inode->i_blocks = stat.blocks;
 
