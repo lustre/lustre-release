@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/string.h>
+#include <linux/ctype.h>
 #include <linux/stat.h>
 #include <linux/errno.h>
 #include <linux/unistd.h>
@@ -146,6 +147,93 @@ static int libcfs_force_lbug(const struct lnet_debugfs_table *table,
 	return 0;
 }
 
+/* flag names for fail_loc, also in contrib/scripts/check_fail_names.sh */
+static const struct {
+	const char	*cff_name;
+	unsigned long	 cff_flag;
+} cfs_fail_flags[] = {
+	{ "once",	CFS_FAIL_ONCE },
+	{ "skip",	CFS_FAIL_SKIP },
+	{ "some",	CFS_FAIL_SOME },
+	{ "rand",	CFS_FAIL_RAND },
+	{ "usr1",	CFS_FAIL_USR1 },
+	{ "fault",	CFS_FAULT },
+};
+
+/* Return: the fail_loc flag named @name, or 0 if it is not a flag name */
+static unsigned long cfs_fail_flag(const char *name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cfs_fail_flags); i++) {
+		if (!strcasecmp(name, cfs_fail_flags[i].cff_name))
+			return cfs_fail_flags[i].cff_flag;
+	}
+
+	return 0;
+}
+
+/**
+ * cfs_fail_loc_parse() - parse a value written to fail_loc
+ * @buf: comma-separated tokens, modified by the parsing
+ * @fail_loc: new fail_loc value, set only on success
+ * @name: set to the location name in @buf, or NULL if set by number
+ *
+ * Each token is a number, a flag name from cfs_fail_flags[], or the name
+ * of a CFS_FAIL_NAMED() location, and the tokens are ORed together, e.g.
+ * "0x80000119", "NAME" or "NAME,once".  Only one token may select the
+ * location: a name, or a number with CFS_FAIL_MASK_LOC bits.
+ *
+ * Return: 0 on success, -EINVAL for a malformed value, or -EOPNOTSUPP for
+ * a name on a 32-bit kernel, whose fail_loc cannot hold a named ID
+ */
+static int cfs_fail_loc_parse(char *buf, unsigned long *fail_loc,
+			      const char **name)
+{
+	const char *loc_name = NULL;
+	bool have_loc = false;
+	unsigned long loc = 0;
+	char *tok;
+	int rc;
+
+	buf = strim(buf);
+	while ((tok = strsep(&buf, ",")) != NULL) {
+		unsigned long val;
+
+		tok = strim(tok);
+		if (!isascii(tok[0]) || (!isalpha(tok[0]) && tok[0] != '_')) {
+			rc = kstrtoul(tok, 0, &val);
+			if (rc)
+				return rc;
+		} else {
+			val = cfs_fail_flag(tok);
+			if (val) {
+				loc |= val;
+				continue;
+			}
+
+			if (BITS_PER_LONG < 64)
+				return -EOPNOTSUPP;
+			val = cfs_fail_name_id(tok, strlen(tok));
+			if (!val)
+				return -EINVAL;
+			loc_name = tok;
+		}
+
+		if (val & CFS_FAIL_MASK_LOC) {
+			if (have_loc)
+				return -EINVAL;
+			have_loc = true;
+		}
+		loc |= val;
+	}
+
+	*fail_loc = loc;
+	*name = loc_name;
+
+	return 0;
+}
+
 static int proc_fail_loc(const struct lnet_debugfs_table *table,
 			 int write, void __user *buffer, size_t *lenp,
 			 loff_t *ppos)
@@ -159,16 +247,26 @@ static int proc_fail_loc(const struct lnet_debugfs_table *table,
 	}
 
 	if (write) {
-		char kbuf[sizeof(cfs_fail_loc) * 4] = { '\0' };
+		char kbuf[CFS_FAIL_NAME_MAX * 2] = { '\0' };
+		unsigned long fail_loc;
+		const char *name;
 
-		if (*lenp > sizeof(kbuf))
+		if (*lenp >= sizeof(kbuf))
 			return -E2BIG;
 		if (copy_from_user(kbuf, buffer, *lenp))
 			return -EFAULT;
-		rc = kstrtoul(kbuf, 0, &cfs_fail_loc);
+		rc = cfs_fail_loc_parse(kbuf, &fail_loc, &name);
+		if (!rc) {
+			cfs_fail_loc_name_set(name);
+			cfs_fail_loc = fail_loc;
+		}
 		*ppos += *lenp;
 	} else {
 		char kbuf[64/3+3];
+
+		/* test the CFS_FAIL_NAMED() and fail_loc name parsing */
+		if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LIBCFS_FAIL_LOC_READ)))
+			return -EIO;
 
 		rc = scnprintf(kbuf, sizeof(kbuf), "%lu\n", cfs_fail_loc);
 		if (copy_to_user(buffer, kbuf, rc))

@@ -161,4 +161,10 @@ modules: __modules $(LUSTRE_BUILT_IN_KO2IBLND_NT) $(LUSTRE_EXTERNAL_KO2IBLND_NT)
 ifeq ($(LUSTRE_EMBED_BTF),yes)
 	$(SHELL) config/embed-btf.sh . "$(LINUX_OBJ)" "$(LINUXRELEASE)"
 endif
-__default: utils $(LUSTRE_MODULES_MT) $(SUBDIRS)
+__default: utils $(LUSTRE_MODULES_MT) $(SUBDIRS) check-fail-names
+
+# CFS_FAIL_NAMED() names must have distinct fail_loc IDs, and tests may
+# only set names that exist in the code
+check-fail-names:
+	bash contrib/scripts/check_fail_names.sh .
+.PHONY: check-fail-names

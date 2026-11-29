@@ -15,6 +15,7 @@
 #define _LIBCFS_FAIL_H
 
 #include <linux/types.h>
+#include <linux/string.h>
 #include <linux/libcfs/libcfs.h>
 #include <linux/libcfs/libcfs_debug.h>
 #include <linux/libcfs/libcfs_private.h>
@@ -26,9 +27,11 @@ extern int cfs_fail_err;
 extern wait_queue_head_t cfs_race_waitq;
 extern int cfs_race_state;
 
-int __cfs_fail_check_set(__u32 id, __u32 value, int set);
+int __cfs_fail_check_set(u64 id, u64 value, int set);
+void cfs_fail_print_named(const char *file, const char *func, int line,
+			  u64 id, u64 value, bool quiet);
 int __cfs_fail_timeout_set(const char *file, const char *func, int line,
-			   __u32 id, __u32 value, int ms, int set);
+			   u64 id, u64 value, int ms, int set);
 
 enum {
 	CFS_FAIL_LOC_NOSET = 0,
@@ -42,11 +45,21 @@ enum {
  *	"0x0100 - 0x3fff" for Lustre
  *	"0xe000 - 0xefff" for LNet
  *	"0xf000 - 0xffff" for LNDs
+ *	"0x0000000100000000 - 0x7fffffff00000000" for CFS_FAIL_NAMED()
+ *
+ * New failure locations should use CFS_FAIL_NAMED() and set fail_loc by
+ * name, instead of adding a numbered OBD_FAIL_* define.  The numbered
+ * values are kept unchanged for interop testing with older versions.
  */
 
 /* Failure injection control */
 #define CFS_FAIL_MASK_SYS    0x0000FF00
-#define CFS_FAIL_MASK_LOC   (0x000000FF | CFS_FAIL_MASK_SYS)
+#define CFS_FAIL_MASK_NAMED  0x7FFFFFFF00000000ULL /* name hash, 64-bit */
+#define CFS_FAIL_MASK_LOC   (0x000000FF | CFS_FAIL_MASK_SYS | \
+			     CFS_FAIL_MASK_NAMED)
+#define CFS_FAIL_NAME_MAX    64
+/* CFS_FAIL_NAMED() value until computed, it matches no location */
+#define CFS_FAIL_NAMED_NONE  CFS_FAIL_MASK_LOC
 
 #define CFS_FAILED_BIT       30
 /* CFS_FAILED is 0x40000000 */
@@ -65,7 +78,50 @@ enum {
 /* CFS_FAULT may be combined with any one of the above flags. */
 #define CFS_FAULT	     0x02000000 /* match any CFS_FAULT_CHECK */
 
-static inline bool CFS_FAIL_PRECHECK(__u32 id)
+u64 cfs_fail_name_id(const char *name, size_t len);
+void cfs_fail_loc_name_set(const char *name);
+
+static inline u64 cfs_fail_named_cached(u64 *cache, const char *name)
+{
+	u64 id = READ_ONCE(*cache);
+
+	if (likely(id))
+		return id;
+	if (cfs_fail_loc) {
+		id = cfs_fail_name_id(name, strlen(name));
+		WRITE_ONCE(*cache, id);
+	}
+
+	/* ID 0 would match a fail_loc that has only flags set */
+	return id ?: CFS_FAIL_NAMED_NONE;
+}
+
+/**
+ * CFS_FAIL_NAMED() - fail_loc ID of a named failure location
+ * @name: location name, a bare token such as LIBCFS_FAIL_LOC_READ
+ *
+ * Usable as the @id of every CFS_FAIL_* and CFS_RACE* macro, or as the
+ * new fail_loc @value of the _RESET macros.  Tests set it with
+ * "lctl set_param fail_loc=NAME[,once]".  The ID is a hash of the name,
+ * so it needs no central list, and is the same on every node and in every
+ * build.  It is computed the first time the site runs with fail_loc set,
+ * then cached there.  It is not a constant expression, so it cannot be
+ * used in a static initializer or a case label, and it must not be saved
+ * for later use, since it is CFS_FAIL_NAMED_NONE until computed.  The ID
+ * is above 32 bits, so never pass it through an int or u32.
+ *
+ * Return: the fail_loc ID for @name, or CFS_FAIL_NAMED_NONE if not
+ * computed yet
+ */
+#define CFS_FAIL_NAMED(name)						\
+({									\
+	static u64 cfs_fail_named_id;					\
+									\
+	BUILD_BUG_ON(sizeof(#name) > CFS_FAIL_NAME_MAX + 9 + 1);	\
+	cfs_fail_named_cached(&cfs_fail_named_id, #name);		\
+})
+
+static inline bool CFS_FAIL_PRECHECK(u64 id)
 {
 	return unlikely(cfs_fail_loc != 0 &&
 	      ((cfs_fail_loc & CFS_FAIL_MASK_LOC) == (id & CFS_FAIL_MASK_LOC) ||
@@ -77,7 +133,7 @@ static inline bool CFS_FAIL_PRECHECK(__u32 id)
 					 id, value, set, quiet)))
 
 static inline int cfs_fail_check_set_loc(const char *file, const char *func,
-					 int line, __u32 id, __u32 value,
+					 int line, u64 id, u64 value,
 					 int set, int quiet)
 {
 	int ret = 0;
@@ -87,11 +143,14 @@ static inline int cfs_fail_check_set_loc(const char *file, const char *func,
 		unsigned long failed_once = cfs_fail_loc & CFS_FAILED;
 
 		ret = __cfs_fail_check_set(id, value, set);
-		if (ret)
+		if (ret && (id & CFS_FAIL_MASK_NAMED))
+			cfs_fail_print_named(file, func, line, id, value,
+					     quiet && failed_once);
+		else if (ret)
 			CDEBUG_LIMIT_LOC(file, func, line,
 					 (quiet && failed_once) ?
 						D_INFO : D_CONSOLE,
-					 "*** cfs_fail_loc=%x, val=%u***\n",
+					 "*** cfs_fail_loc=%llx, val=%llu***\n",
 					 id, value);
 	}
 
@@ -156,7 +215,7 @@ static inline bool cfs_fail_index(unsigned int fail_val, unsigned int index)
 					   id, value, ms, set)))
 
 static inline int cfs_fail_timeout_set_loc(const char *file, const char *func,
-					   int line, __u32 id, __u32 value,
+					   int line, u64 id, u64 value,
 					   int ms, int set)
 {
 	if (CFS_FAIL_PRECHECK(id))
@@ -193,14 +252,14 @@ static inline int cfs_fail_timeout_set_loc(const char *file, const char *func,
  * the first and continues.
  */
 static inline void cfs_race_loc(const char *file, const char *func, int line,
-				__u32 id)
+				u64 id)
 {
 	if (CFS_FAIL_PRECHECK(id)) {
 		if (unlikely(__cfs_fail_check_set(id, 0, CFS_FAIL_LOC_NOSET))) {
 			int rc;
 			cfs_race_state = 0;
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					 "cfs_race id %x sleeping\n", id);
+					 "cfs_race id %llx sleeping\n", id);
 			/*
 			 * XXX: don't wait forever as there is no guarantee
 			 * that this branch is executed first. for testing
@@ -210,11 +269,11 @@ static inline void cfs_race_loc(const char *file, const char *func, int line,
 						      cfs_race_state != 0,
 						      cfs_time_seconds(5));
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					 "cfs_fail_race id %x awake: rc=%d\n",
+					 "cfs_fail_race id %llx awake: rc=%d\n",
 					 id, rc);
 		} else {
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					 "cfs_fail_race id %x waking\n", id);
+					 "cfs_fail_race id %llx waking\n", id);
 			cfs_race_state = 1;
 			wake_up(&cfs_race_waitq);
 		}
@@ -230,7 +289,7 @@ static inline void cfs_race_loc(const char *file, const char *func, int line,
  * cfs_race_wakeup(), the first thread will be woken up and continue.
  */
 static inline void cfs_race_wait_loc(const char *file, const char *func,
-				     int line, __u32 id)
+				     int line, u64 id)
 {
 	if (CFS_FAIL_PRECHECK(id)) {
 		if (unlikely(__cfs_fail_check_set(id, 0, CFS_FAIL_LOC_NOSET))) {
@@ -238,11 +297,11 @@ static inline void cfs_race_wait_loc(const char *file, const char *func,
 
 			cfs_race_state = 0;
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					 "cfs_race id %x sleeping\n", id);
+					 "cfs_race id %llx sleeping\n", id);
 			rc = wait_event_interruptible(cfs_race_waitq,
 						      cfs_race_state != 0);
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					 "cfs_fail_race id %x awake: rc=%d\n",
+					 "cfs_fail_race id %llx awake: rc=%d\n",
 					 id, rc);
 		}
 	}
@@ -253,12 +312,12 @@ static inline void cfs_race_wait_loc(const char *file, const char *func,
  * Wake up the thread that is waiting on the matching fail_loc.
  */
 static inline void cfs_race_wakeup_loc(const char *file, const char *func,
-				       int line, __u32 id)
+				       int line, u64 id)
 {
 	if (CFS_FAIL_PRECHECK(id)) {
 		if (likely(!__cfs_fail_check_set(id, 0, CFS_FAIL_LOC_NOSET))) {
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					 "cfs_fail_race id %x waking\n", id);
+					 "cfs_fail_race id %llx waking\n", id);
 			cfs_race_state = 1;
 			wake_up(&cfs_race_waitq);
 		}

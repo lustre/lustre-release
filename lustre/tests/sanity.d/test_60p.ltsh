@@ -1,0 +1,69 @@
+# ---
+# summary: set fail_loc by the name of a CFS_FAIL_NAMED location
+# jira: LU-21363
+# description: >
+#   proc_fail_loc() fails reads of fail_loc with -EIO when the
+#   LIBCFS_FAIL_LOC_READ location is set.  Set it by name, with and
+#   without flags, and check that the ID read back matches fail_loc_id(),
+#   that the console message gives the name, and that malformed values
+#   are rejected.
+# keywords: [libcfs, fail_loc]
+# duration: 2
+# modifies: [fail_loc]
+# observes: []
+# ...
+
+test_60p() {
+	local name=LIBCFS_FAIL_LOC_READ
+	local id=$(fail_loc_id $name)
+	local once_failed=$((0x80000000 | 0x40000000))
+	local loc
+
+	[[ $(getconf LONG_BIT) == 64 ]] ||
+		skip "named fail_loc needs a 64-bit kernel"
+
+	# a named ID is in bits 32-62, clear of numbered locations and flags
+	((id >= 0x100000000 && !(id & 0x80000000ffffffff))) ||
+		error "bad ID $id for $name"
+
+	# without flags, every read fails, and the message gives the name
+	$LCTL clear
+	$LCTL set_param fail_loc=$name || error "set fail_loc=$name failed"
+	$LCTL get_param -n fail_loc && error "read 1 of $name"
+	$LCTL get_param -n fail_loc && error "read 2 of $name"
+	$LCTL dk | grep "cfs_fail_loc=${id#0x} ($name)" ||
+		error "no cfs_fail_loc=${id#0x} ($name) in debug log"
+
+	# with "once", only the first read fails and FAILED is set
+	$LCTL set_param fail_loc=$name,once || error "set $name,once failed"
+	$LCTL get_param -n fail_loc && error "read 1 of $name,once"
+	loc=$($LCTL get_param -n fail_loc) || error "read 2 of $name,once"
+	((loc == (id | once_failed))) ||
+		error "$name,once: fail_loc=$loc != $id|once|failed"
+
+	# the prefix is optional, case is ignored, flags can be a number
+	$LCTL set_param fail_loc=obd_fail_${name,,},0x80000000 ||
+		error "set obd_fail_${name,,},0x80000000 failed"
+	$LCTL get_param -n fail_loc && error "read 1 of obd_fail_${name,,}"
+	loc=$($LCTL get_param -n fail_loc) ||
+		error "read 2 of obd_fail_${name,,}"
+	((loc == (id | once_failed))) ||
+		error "obd_fail_${name,,}: fail_loc=$loc != $id|once|failed"
+
+	# two names, a name with a numbered location, two numbered locations,
+	# bad characters, an empty token and a name over 64 characters are
+	# all rejected
+	local long=$(printf "%065d" 0)
+	local bad
+
+	for bad in "$name,$name" "$name,0x119" 0x119,0x120 "$name-1" "$name," \
+		   "X$long"; do
+		$LCTL set_param fail_loc="$bad" &&
+			error "fail_loc=$bad was accepted"
+	done
+
+	# numbered locations work as before (0x3fff is not used)
+	$LCTL set_param fail_loc=0x80003fff || error "set fail_loc=0x80003fff"
+	loc=$($LCTL get_param -n fail_loc) || error "read fail_loc=0x80003fff"
+	((loc == 0x80003fff)) || error "fail_loc=$loc != 0x80003fff"
+}

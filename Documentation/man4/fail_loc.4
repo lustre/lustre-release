@@ -1,10 +1,13 @@
-.TH FAIL_LOC 4 2026-10-09 "Lustre" "Lustre Kernel Interfaces"
+.TH FAIL_LOC 4 2026-11-29 "Lustre" "Lustre Kernel Interfaces"
 .SH NAME
 fail_loc, fail_val, fail_err \- inject failures for debugging and testing
 .SH SYNOPSIS
 .SY
 .B lctl set_param fail_loc=
 .RI [ FLAGS | ] LOCATION
+.SY
+.B lctl set_param fail_loc=
+.IR NAME [, FLAG ...]
 .SY
 .B lctl set_param fail_val=
 .I VALUE
@@ -46,16 +49,17 @@ crash the node or corrupt the filesystem, so
 .B fail_loc
 must never be set on a production system.
 .PP
-The low 16 bits of
+Bits 0 to 15 of
 .B fail_loc
-select one failure location, compiled into the code as an
+select a numbered failure location, and bits 32 to 62 a named one.
+Older locations are numbered, compiled into the code as an
 .B OBD_FAIL_*
 or
 .B CFS_FAIL_*
-constant.
+constant below 0x10000.
 Locations 0x0100 to 0x3fff are in Lustre, 0xe000 to 0xefff in LNet, and
 0xf000 to 0xffff in the LNDs.
-The list of locations and their meaning is in
+The list of numbered locations and their meaning is in
 .I lustre/include/obd_support.h
 and the other headers of the Lustre source, and each test script
 names the location it uses in a
@@ -63,11 +67,45 @@ names the location it uses in a
 comment next to the
 .B lctl set_param
 command that matches the constant being used.
+.PP
+Newer locations are named, compiled into the code as
+.BI CFS_FAIL_NAMED( NAME ),
+and are set by that name, for example
+.BR fail_loc=LIBCFS_FAIL_LOC_READ .
+The name may have an
+.B OBD_FAIL_
+or
+.B CFS_FAIL_
+prefix, and case is ignored.
+The location ID is a hash of the name, from 0x100000000 to
+0x7fffffff00000000, and is the same on every node and in every release.
+Named locations need a 64-bit kernel: a 32-bit kernel rejects a name with
+.BR EOPNOTSUPP .
+Flags follow the name, separated by commas, either as names (once, skip,
+some, rand, usr1, fault) or as numbers, for example
+.B fail_loc=LIBCFS_FAIL_LOC_READ,once
+or
+.BR fail_loc=LIBCFS_FAIL_LOC_READ,0x80000000 .
+Only one name, or one number with location bits, can be given.
+Reading
+.B fail_loc
+returns the number, and the console message of a location that fails
+gives the number and the name that was written.
+A release from before named locations rejects every name with an error
+.RB ( EINVAL ,
+or
+.B E2BIG
+for a value over 32 characters).
+A later release accepts any well-formed name, even one that is not in its
+code, which then never fails, so tests still need a version check.
+New locations should be named rather than numbered, so that they need
+no entry in a shared header.
+.PP
 Setting
 .B fail_loc
 to 0 disables failure injection.
 .PP
-The high bits of
+Bits 24 to 31 of
 .B fail_loc
 are flags that control when the location fails:
 .TP
@@ -136,6 +174,16 @@ and are resent
 .RB client# " lctl set_param fail_loc=0x08000505 fail_val=10"
 .EE
 .PP
+Make the next read of
+.B fail_loc
+itself fail with
+.BR EIO ,
+using the named location
+.BR LIBCFS_FAIL_LOC_READ :
+.EX
+.RB client# " lctl set_param fail_loc=LIBCFS_FAIL_LOC_READ,once"
+.EE
+.PP
 Stop injecting failures:
 .EX
 .RB client# " lctl set_param fail_loc=0 fail_val=0"
@@ -151,6 +199,7 @@ and the
 .B fail_val
 parameter since release 1.6.2.
 .\" Added in commit 1.6.0.1-181-gceca3d533a
+Named locations are accepted since release 2.18.0.
 .SH SEE ALSO
 .BR lctl-get_param (8),
 .BR lctl-set_param (8)

@@ -7953,6 +7953,29 @@ drop_mdt_ldlm_reply_once() {
 	return $RC
 }
 
+# Print the fail_loc ID of a CFS_FAIL_NAMED() location, in hex
+# usage: fail_loc_id NAME
+#   NAME: location name, with or without an OBD_FAIL_ or CFS_FAIL_ prefix
+# Tests set fail_loc by name (fail_loc=NAME,once), so they only need the
+# ID to check the value read back from fail_loc.  This is the same hash
+# as cfs_fail_name_id() in lnet/libcfs/fail.c.
+fail_loc_id() {
+	local name=${1^^}
+	local hash=$((0x811c9dc5))
+	local i c id
+
+	case $name in
+	OBD_FAIL_?*|CFS_FAIL_?*) name=${name:9};;
+	esac
+	for ((i = 0; i < ${#name}; i++)); do
+		printf -v c "%d" "'${name:i:1}"
+		hash=$((((hash ^ c) * 0x01000193) & 0xffffffff))
+	done
+	hash=$((hash & 0x7fffffff))
+	id=$(((hash ? hash : 1) << 32))
+	printf "%#x\n" $id
+}
+
 clear_failloc() {
 	local facet=$1
 	local pause=$2

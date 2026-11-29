@@ -334,7 +334,13 @@ and slaves on every target (`qsd_*`); LFSCK (`lfsck/`, see
   0xe000-0xefff and LNDs 0xf000-0xffff.  Flag bits such as
   `CFS_FAIL_ONCE` (0x80000000) control how often a point fires.  Tests
   set `fail_loc` and `fail_val` with `lctl set_param` on the node
-  concerned.
+  concerned.  New points are named instead of numbered:
+  `CFS_FAIL_CHECK(CFS_FAIL_NAMED(MDT_FOO))` in the code and
+  `fail_loc=MDT_FOO,once` in the test, with an ID hashed from the name
+  into bits 32-62 of the 64-bit `fail_loc`, so they need no entry in
+  `obd_support.h`.
+  `contrib/scripts/check_fail_names.sh` runs at build time to catch two
+  names with the same ID, and test names missing from the code.
 
 ## 14. Userspace
 

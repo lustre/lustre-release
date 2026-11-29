@@ -11,10 +11,14 @@
  * This file is part of Lustre, http://www.lustre.org/
  */
 
+#define DEBUG_SUBSYSTEM S_LNET
+
 #include <linux/types.h>
 #include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/random.h>
+#include <linux/ctype.h>
+#include <linux/string.h>
 #include <linux/libcfs/libcfs.h>
 #include <linux/libcfs/libcfs_fail.h>
 
@@ -27,13 +31,101 @@ EXPORT_SYMBOL(cfs_fail_val);
 int cfs_fail_err;
 EXPORT_SYMBOL(cfs_fail_err);
 
+/* name last written to fail_loc, or "" if none, for cfs_fail_print_named() */
+static char cfs_fail_loc_name[CFS_FAIL_NAME_MAX + 10];
+
 DECLARE_WAIT_QUEUE_HEAD(cfs_race_waitq);
 EXPORT_SYMBOL(cfs_race_waitq);
 
 int cfs_race_state;
 EXPORT_SYMBOL(cfs_race_state);
 
-int __cfs_fail_check_set(u32 id, u32 value, int set)
+/**
+ * cfs_fail_name_id() - convert a failure location name to its fail_loc ID
+ * @name: location name, with or without an OBD_FAIL_ or CFS_FAIL_ prefix
+ * @len: length of @name
+ *
+ * The ID is the 32-bit FNV-1a hash of the upper-case name without its
+ * prefix, masked to 31 bits and shifted into CFS_FAIL_MASK_NAMED, so it
+ * never matches a numbered location or a flag in the low 32 bits.  Bit 63
+ * stays clear so tests can handle the ID as a positive shell number.
+ * fail_loc_id() in test-framework.sh and check_fail_names.sh compute the
+ * same value, so keep them in sync.
+ *
+ * Return: the fail_loc ID, or 0 if @name is empty, too long, or has a
+ * character other than A-Z, a-z, 0-9 and '_'
+ */
+u64 cfs_fail_name_id(const char *name, size_t len)
+{
+	u32 hash = 0x811c9dc5;
+	size_t i;
+
+	if (len > 9 && (!strncasecmp(name, "OBD_FAIL_", 9) ||
+			!strncasecmp(name, "CFS_FAIL_", 9))) {
+		name += 9;
+		len -= 9;
+	}
+	if (len == 0 || len > CFS_FAIL_NAME_MAX)
+		return 0;
+
+	for (i = 0; i < len; i++) {
+		char c = name[i];
+
+		if (!isascii(c) || (!isalnum(c) && c != '_'))
+			return 0;
+		hash ^= (u8)toupper(c);
+		hash *= 0x01000193;
+	}
+
+	hash &= 0x7fffffff;
+
+	return (u64)(hash ?: 1) << 32;
+}
+EXPORT_SYMBOL(cfs_fail_name_id);
+
+/**
+ * cfs_fail_loc_name_set() - save the name written to fail_loc
+ * @name: location name, or NULL if fail_loc was set by number
+ *
+ * Called before the new fail_loc is set, so that the console message of a
+ * location that fails right away already finds its name.
+ */
+void cfs_fail_loc_name_set(const char *name)
+{
+	strscpy(cfs_fail_loc_name, name ?: "", sizeof(cfs_fail_loc_name));
+}
+
+/**
+ * cfs_fail_print_named() - print the console message of a named location
+ * @file: source file of the failure location
+ * @func: function of the failure location
+ * @line: line of the failure location
+ * @id: fail_loc ID of the location, from CFS_FAIL_NAMED()
+ * @value: value of the check, as in cfs_fail_check_set_loc()
+ * @quiet: print to the debug log only
+ *
+ * The name is deliberately copied without a lock, so a racing write to
+ * fail_loc can leave a mix of two names in the copy.  The name is only
+ * printed if its hash still gives @id, so a wrong or partly written name
+ * is never shown.
+ */
+void cfs_fail_print_named(const char *file, const char *func, int line,
+			  u64 id, u64 value, bool quiet)
+{
+	char name[sizeof(cfs_fail_loc_name)];
+
+	memcpy(name, cfs_fail_loc_name, sizeof(name));
+	name[sizeof(name) - 1] = '\0';
+	if (cfs_fail_name_id(name, strlen(name)) != (id & CFS_FAIL_MASK_NAMED))
+		name[0] = '\0';
+
+	CDEBUG_LIMIT_LOC(file, func, line, quiet ? D_INFO : D_CONSOLE,
+			 "*** cfs_fail_loc=%llx%s%s%s, val=%llu***\n", id,
+			 name[0] ? " (" : "", name, name[0] ? ")" : "", value);
+}
+EXPORT_SYMBOL(cfs_fail_print_named);
+
+int __cfs_fail_check_set(u64 id, u64 value, int set)
 {
 	static atomic_t cfs_fail_count = ATOMIC_INIT(0);
 
@@ -59,7 +151,7 @@ int __cfs_fail_check_set(u32 id, u32 value, int set)
 
 	/* check cfs_fail_val... */
 	if (set == CFS_FAIL_LOC_VALUE) {
-		if (cfs_fail_val != -1 && cfs_fail_val != value)
+		if (cfs_fail_val != -1 && cfs_fail_val != (u32)value)
 			return 0;
 	}
 
@@ -112,7 +204,7 @@ int __cfs_fail_check_set(u32 id, u32 value, int set)
 EXPORT_SYMBOL(__cfs_fail_check_set);
 
 int __cfs_fail_timeout_set(const char *file, const char *func, const int line,
-			   u32 id, u32 value, int ms, int set)
+			   u64 id, u64 value, int ms, int set)
 {
 	ktime_t till = ktime_add_ms(ktime_get(), ms);
 	int ret;
@@ -120,7 +212,7 @@ int __cfs_fail_timeout_set(const char *file, const char *func, const int line,
 	ret = __cfs_fail_check_set(id, value, set);
 	if (ret && likely(ms > 0)) {
 		CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-				 "cfs_fail_timeout id %x sleeping for %dms\n",
+				 "cfs_fail_timeout id %llx sleeping for %dms\n",
 				 id, ms);
 		while (ktime_before(ktime_get(), till)) {
 			schedule_timeout_uninterruptible(cfs_time_seconds(1)
@@ -134,7 +226,7 @@ int __cfs_fail_timeout_set(const char *file, const char *func, const int line,
 		}
 		if (cfs_fail_loc)
 			CDEBUG_LIMIT_LOC(file, func, line, D_ERROR,
-					"cfs_fail_timeout id %x awake\n", id);
+					"cfs_fail_timeout id %llx awake\n", id);
 	}
 	return ret;
 }

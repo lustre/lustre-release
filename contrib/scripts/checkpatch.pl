@@ -6460,6 +6460,13 @@ sub process {
 			}
 		}
 
+# Lustre new failure locations use names, not numbers in obd_support.h
+		if ($realfile =~ /\.h$/ && $realfile !~ m@/libcfs_fail\.h$@ &&
+		    $line =~ /^\+\s*#\s*define\s+(?:OBD|CFS)_FAIL_\w+\s+0x[0-9a-fA-F]+\b/) {
+			WARN("OBD_FAIL_NUMBER",
+			     "New failure locations should use CFS_FAIL_NAMED(NAME) and fail_loc=NAME instead of a number, see fail_loc(4)\n" . $herecurr);
+		}
+
 # Lustre minimize new CERROR messages
 		if ($line =~ /\b(CEMERG|CERROR|CNETERR|CWARN|LCONSOLE)\s*\(/) {
 			if ($rawline !~ /\(\"\%s: /) {

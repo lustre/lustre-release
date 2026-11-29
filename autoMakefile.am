@@ -84,6 +84,9 @@ endif # !EXTERNAL_KO2IBLND
 endif # BUILT_IN_KO2IBLND
 endif # MODULES
 
+# check-fail-names is in the top Makefile, so that "make" runs it too
+all-local: check-fail-names
+
 dist-hook:
 	rm -f $(distdir)/contrib/contrib-kernel-coverage.spec
 	find include/ -type f \( -name "*.h" \) \

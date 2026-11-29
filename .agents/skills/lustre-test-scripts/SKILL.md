@@ -256,10 +256,25 @@ test needs a check only for a *peer* that might lack the change it tests:
 
 ## Fault injection
 
-- The kernel code checks a fault point with `CFS_FAIL_CHECK(OBD_FAIL_xxx)`
-  (or `CFS_FAIL_TIMEOUT`, `CFS_RACE`, ...); IDs are in
-  `lustre/include/obd_support.h`.
-- The test copies the ID as a comment and sets it on the right node:
+- New fault points are named: the kernel code checks
+  `CFS_FAIL_CHECK(CFS_FAIL_NAMED(MDT_FOO))` (or `CFS_FAIL_TIMEOUT`,
+  `CFS_RACE`, ...), and the test sets it by that name, with any flags
+  after commas:
+
+  ```bash
+  do_facet mds1 $LCTL set_param fail_loc=MDT_FOO,once fail_val=0
+  ```
+
+  The ID is a hash of the name, so a new fault point needs no number and
+  no entry in `lustre/include/obd_support.h`.  If two names get the same
+  ID, or a test sets a name that is not in the code, the build fails
+  (`contrib/scripts/check_fail_names.sh`): rename the new point.  Older
+  servers reject a name with an error, so keep the usual server version
+  check for a new test.  `fail_loc_id NAME` prints the ID, to check a
+  value read back from `fail_loc`.
+- Existing fault points are numbered `OBD_FAIL_xxx` values in
+  `obd_support.h`, which stay unchanged for interop testing.  The test
+  copies the ID as a comment and sets it on the right node:
 
   ```bash
   #define OBD_FAIL_MDS_REINT_NET 0x107
@@ -267,10 +282,15 @@ test needs a check only for a *peer* that might lack the change it tests:
   ```
 
   Write `fail_loc` before `fail_val`, since `fail_val` is an argument of
-  that `fail_loc`.  `0x80000000` (`CFS_FAIL_ONCE`) fires once; other flag
-  bits are in `include/linux/libcfs/libcfs_fail.h`.  Reset with
-  `fail_loc=0` (or `reset_fail_loc`), and add a `stack_trap` so it is
-  reset on failure.
+  that `fail_loc`.  `0x80000000` (`CFS_FAIL_ONCE`, or `once` after a
+  name) fires once; other flag bits are in
+  `include/linux/libcfs/libcfs_fail.h`.  `run_one()` resets `fail_loc`
+  and `fail_val` on all nodes after every subtest
+  (`check_nodes_after_test()`), and `error()` does too, so a subtest
+  resets them itself (`fail_loc=0` or `reset_fail_loc`) only before
+  later steps that must run without the fault.  A `stack_trap` is needed
+  only in the rare case where the injected fault stops the subtest from
+  completing properly.
 - Existing helpers cover common cases: `drop_request`, `drop_reply`,
   `pause_bulk`, `drop_bl_callback`, `replay_barrier`, `fail mds1`.
 
