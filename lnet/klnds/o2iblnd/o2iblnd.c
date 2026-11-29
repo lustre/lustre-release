@@ -1610,21 +1610,15 @@ kiblnd_dev_hdev_gen(struct kib_dev *dev)
 }
 
 /* kiblnd_hca_remove() sets the NI fatal under kib_global_lock, so a
- * netdev event cannot clear it after the HCA goes
+ * netdev event cannot clear it after the HCA goes. The caller holds
+ * kib_global_lock.
  */
 static u32
-kiblnd_set_link_fatal_state(struct kib_dev *dev, struct lnet_ni *ni,
-			    bool link_down)
+kiblnd_set_link_fatal_state_locked(struct kib_dev *dev, struct lnet_ni *ni,
+				   bool link_down)
 {
-	unsigned long flags;
-	u32 before;
-
-	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
-	before = lnet_set_link_fatal_state(ni, link_down ||
-					   kiblnd_dev_hca_gone_locked(dev));
-	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
-
-	return before;
+	return lnet_set_link_fatal_state(ni, link_down ||
+					 kiblnd_dev_hca_gone_locked(dev));
 }
 
 static void
@@ -3592,39 +3586,30 @@ kiblnd_destroy_dev(struct kib_dev *dev)
 	LIBCFS_FREE(dev, sizeof(*dev));
 }
 
-/* Find the dev of @ifname in netns @ns. Each netns has its own devs. */
+/* Find the dev of @ifname in netns @ns. Each netns has its own devs. If
+ * no name is equal, return the first dev with the same name before the
+ * ':'. The caller holds kib_global_lock, or holds ln_lnd_mutex, which
+ * serializes kiblnd_startup() and kiblnd_shutdown(), the writers of
+ * kib_devs.
+ */
 static struct kib_dev *
-kiblnd_dev_search(struct net *ns, char *ifname)
+kiblnd_dev_search(struct net *ns, const char *ifname)
 {
+	size_t len = strcspn(ifname, ":");
 	struct kib_dev *alias = NULL;
 	struct kib_dev *dev;
-	char *colon;
-	char *colon2;
 
-	colon = strchr(ifname, ':');
 	list_for_each_entry(dev, &kiblnd_data.kib_devs, ibd_list) {
 		if (!net_eq(dev->ibd_ns, ns))
 			continue;
 
-		if (strcmp(&dev->ibd_ifname[0], ifname) == 0)
+		if (strcmp(dev->ibd_ifname, ifname) == 0)
 			return dev;
 
-		if (alias != NULL)
-			continue;
-
-		colon2 = strchr(dev->ibd_ifname, ':');
-		if (colon != NULL)
-			*colon = 0;
-		if (colon2 != NULL)
-			*colon2 = 0;
-
-		if (strcmp(&dev->ibd_ifname[0], ifname) == 0)
+		if (alias == NULL &&
+		    strcspn(dev->ibd_ifname, ":") == len &&
+		    strncmp(dev->ibd_ifname, ifname, len) == 0)
 			alias = dev;
-
-		if (colon != NULL)
-			*colon = ':';
-		if (colon2 != NULL)
-			*colon2 = ':';
 	}
 	return alias;
 }
@@ -3633,6 +3618,7 @@ static int
 kiblnd_handle_link_state_change(struct net_device *dev,
 				unsigned char operstate)
 {
+	rwlock_t *g_lock = &kiblnd_data.kib_global_lock;
 	struct lnet_ni *ni = NULL;
 	struct kib_dev *event_kibdev;
 	struct kib_net *net;
@@ -3641,11 +3627,24 @@ kiblnd_handle_link_state_change(struct net_device *dev,
 	bool found_ip = false;
 	u32 ni_state_before;
 	bool update_ping_buf = false;
-	int state;
+	unsigned long flags;
 
+	read_lock_irqsave(g_lock, flags);
 	event_kibdev = kiblnd_dev_search(dev_net(dev), dev->name);
+	read_unlock_irqrestore(g_lock, flags);
 	if (!event_kibdev)
 		goto out;
+
+	/* get_link() can sleep, so query it before the lock. Then search
+	 * again under the lock, because the dev can go in the gap.
+	 */
+	if (!link_down)
+		link_down = lnet_get_link_status_locked(dev) == 0;
+
+	read_lock_irqsave(g_lock, flags);
+	event_kibdev = kiblnd_dev_search(dev_net(dev), dev->name);
+	if (!event_kibdev)
+		goto out_unlock;
 
 	list_for_each_entry_safe(net, cnxt, &event_kibdev->ibd_nets, ibn_list) {
 		found_ip = false;
@@ -3696,13 +3695,8 @@ kiblnd_handle_link_state_change(struct net_device *dev,
 			goto ni_done;
 		}
 
-		if (link_down) {
-			ni_state_before = lnet_set_link_fatal_state(ni, 1);
-		} else {
-			state = lnet_get_link_status_locked(dev) == 0;
-			ni_state_before = kiblnd_set_link_fatal_state(
-						event_kibdev, ni, state);
-		}
+		ni_state_before = kiblnd_set_link_fatal_state_locked(
+					event_kibdev, ni, link_down);
 ni_done:
 		if (!update_ping_buf &&
 		    (ni->ni_state == LNET_NI_STATE_ACTIVE) &&
@@ -3710,6 +3704,8 @@ ni_done:
 		    (net->ibn_init == IBLND_INIT_ALL))
 			update_ping_buf = true;
 	}
+out_unlock:
+	read_unlock_irqrestore(g_lock, flags);
 
 	if (update_ping_buf)
 		lnet_mark_ping_buffer_for_update();
@@ -3726,11 +3722,14 @@ kiblnd_handle_inetaddr_change(struct net_device *dev, unsigned long event, int f
 	u32 ni_state_before;
 	bool update_ping_buf = false;
 	struct lnet_ni *ni = NULL;
+	unsigned long flags;
 	bool link_down;
 
+	/* The IPv6 address notifier can run in softirq without RTNL */
+	read_lock_irqsave(&kiblnd_data.kib_global_lock, flags);
 	event_kibdev = kiblnd_dev_search(dev_net(dev), dev->name);
 	if (!event_kibdev)
-		goto out;
+		goto out_unlock;
 
 	list_for_each_entry_safe(net, cnxt, &event_kibdev->ibd_nets,
 				 ibn_list) {
@@ -3740,18 +3739,19 @@ kiblnd_handle_inetaddr_change(struct net_device *dev, unsigned long event, int f
 			continue;
 
 		link_down = event == NETDEV_DOWN;
-		ni_state_before = kiblnd_set_link_fatal_state(event_kibdev, ni,
-							      link_down);
+		ni_state_before = kiblnd_set_link_fatal_state_locked(
+					event_kibdev, ni, link_down);
 		if (!update_ping_buf &&
 		    (ni->ni_state == LNET_NI_STATE_ACTIVE) &&
 		    (atomic_read(&ni->ni_fatal_error_on) != ni_state_before) &&
 		    (net->ibn_init == IBLND_INIT_ALL))
 			update_ping_buf = true;
 	}
+out_unlock:
+	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 
 	if (update_ping_buf)
 		lnet_mark_ping_buffer_for_update();
-out:
 	return 0;
 }
 

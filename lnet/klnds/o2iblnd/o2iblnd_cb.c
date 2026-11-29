@@ -3076,6 +3076,8 @@ kiblnd_passive_connect(struct rdma_cm_id *cmid, void *priv, int priv_nob)
 				libcfs_nidstr(&destnid));
 			goto failed;
 		}
+		/* kiblnd_shutdown() can remove and free a net */
+		read_lock_irqsave(g_lock, flags);
 		list_for_each_entry(net, &ibdev->ibd_nets, ibn_list) {
 			if ((net->ibn_dev == ibdev) &&
 			    (net->ibn_ni != NULL) &&
@@ -3087,9 +3089,12 @@ kiblnd_passive_connect(struct rdma_cm_id *cmid, void *priv, int priv_nob)
 				       ibdev->ibd_ifname, ibdev->ibd_nnets,
 				       &ibdev->ibd_addr,
 				       libcfs_nidstr(&destnid));
-				goto failed;
+				break;
 			}
 		}
+		read_unlock_irqrestore(g_lock, flags);
+		if (rej.ibr_why == IBLND_REJECT_EARLY)
+			goto failed;
 	}
 
 	if (ni == NULL ||			/* no matching net */
