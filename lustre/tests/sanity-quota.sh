@@ -412,6 +412,7 @@ get_quota_on_qsd() {
 	local qid
 	local qtype
 	local output
+	local slave=${6:-quota_slave}
 
 	facet=$1
 	device=$2
@@ -429,7 +430,7 @@ get_quota_on_qsd() {
 		*)	   error "unknown quota parameter $5";;
 	esac
 
-	do_facet $facet $LCTL get_param osd-*.*-${device}.quota_slave.$qtype |
+	do_facet $facet $LCTL get_param osd-*.*-${device}.${slave}.$qtype |
 		awk '($3 == '$qid') {getline; print $'$spec'; exit;}' | tr -d ,
 }
 
@@ -442,12 +443,13 @@ wait_quota_synced() {
 	local limit_type=$5
 	local limit_val=$6
 	local interval=0
+	local slave=${7:-quota_slave}
 
-	value=$(get_quota_on_qsd $facet $device $qtype $qid $limit_type)
+	value=$(get_quota_on_qsd $facet $device $qtype $qid $limit_type $slave)
 	while [[ $value != $limit_val ]]; do
 		(( interval != 0 )) ||
 			do_facet $facet $LCTL set_param \
-				osd-*.*-${device}.quota_slave.force_reint=1
+				osd-*.*-${device}.${slave}.force_reint=1
 
 		echo $value
 		(( interval <= 20 )) ||
@@ -456,7 +458,7 @@ wait_quota_synced() {
 		interval=$((interval + 1))
 		sleep 1
 
-		value=$(get_quota_on_qsd $facet $device $qtype $qid $limit_type)
+		value=$(get_quota_on_qsd $facet $device $qtype $qid $limit_type $slave)
 	done
 }
 
@@ -5339,23 +5341,27 @@ test_55() {
 	sync; sync_all_data || true
 
 	$LFS setquota -g $TSTUSR2 -b 0 -B 50M $DIR ||
-	error "failed to setquota on group $TSTUSR2"
+		error "failed to setquota on group $TSTUSR2"
+	wait_quota_synced "mds1" "MDT0000" "grp" $TSTID2 "hardlimit" \
+		$((50 * 1024)) "quota_slave_dt"
 
 	$LFS quota -v -g $TSTUSR2 $DIR
 
 	runas -u $TSTUSR -g $TSTUSR2 chgrp $TSTUSR2 $DIR/$tdir/$tfile &&
-	error "chgrp should failed with -EDQUOT"
+		error "chgrp should failed with -EDQUOT"
 
 	USED=$(getquota -g $TSTUSR2 global curspace)
 	echo "$USED"
 
 	$LFS setquota -g $TSTUSR2 -b 0 -B 300M $DIR ||
-	error "failed to setquota on group $TSTUSR2"
+		error "failed to setquota on group $TSTUSR2"
+	wait_quota_synced "mds1" "MDT0000" "grp" $TSTID2 "hardlimit" \
+		$((300 * 1024)) "quota_slave_dt"
 
 	$LFS quota -v -g $TSTUSR2 $DIR
 
 	runas -u $TSTUSR -g $TSTUSR2 chgrp $TSTUSR2 $DIR/$tdir/$tfile ||
-	error "chgrp should succeed"
+		error "chgrp should succeed"
 
 	$LFS quota -v -g $TSTUSR2 $DIR
 }
