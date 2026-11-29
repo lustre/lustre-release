@@ -135,6 +135,33 @@ LUSTRE_STATIC_UINT_ATTR(ping_interval, &ping_interval);
 LUSTRE_STATIC_UINT_ATTR(ldlm_timeout, &ldlm_timeout);
 LUSTRE_STATIC_UINT_ATTR(bulk_timeout, &bulk_timeout);
 
+static ssize_t static_intvalue_store(struct kobject *kobj,
+				     struct attribute *attr,
+				     const char *buffer, size_t count)
+{
+	struct static_lustre_uintvalue_attr *lattr = (void *)attr;
+	unsigned int val;
+	int rc;
+
+	rc = kstrtouint(buffer, 10, &val);
+	if (rc)
+		return rc;
+	if (val > INT_MAX)
+		return -ERANGE;
+
+	*lattr->value = val;
+
+	return count;
+}
+
+#define LUSTRE_STATIC_INT_ATTR(name, value)				\
+static struct static_lustre_uintvalue_attr lustre_sattr_##name =	\
+	{ __ATTR(name, 0644, static_uintvalue_show,			\
+		 static_intvalue_store), value }
+
+LUSTRE_STATIC_INT_ATTR(delayed_free_max, &lu_delayed_free_max);
+LUSTRE_STATIC_INT_ATTR(delayed_free_max_large, &lu_delayed_free_max_large);
+
 static ssize_t expected_clients_show(struct kobject *kobj,
 				     struct attribute *attr, char *buf)
 {
@@ -861,6 +888,8 @@ static struct attribute *lustre_attrs[] = {
 	&lustre_attr_no_transno.attr,
 	&lustre_sattr_bulk_timeout.u.attr,
 	&lustre_sattr_ldlm_timeout.u.attr,
+	&lustre_sattr_delayed_free_max.u.attr,
+	&lustre_sattr_delayed_free_max_large.u.attr,
 #endif
 	&lustre_attr_enable_fname_encoding.attr,
 	&lustre_attr_lbug_on_eviction.attr,

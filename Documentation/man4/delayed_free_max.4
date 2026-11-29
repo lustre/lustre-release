@@ -1,0 +1,61 @@
+.TH DELAYED_FREE_MAX 4 2026-11-26 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+delayed_free_max \- limit of destroyed objects waiting to be freed
+.SH SYNOPSIS
+.SY
+.B "lctl get_param delayed_free_max"
+.SY
+.BI "lctl set_param delayed_free_max=" COUNT
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+Global, applied to each MDT and OST separately
+.TP
+.B Config
+Always present on the server
+.TP
+.B Default
+One object per 8 MiB of RAM, between 4096 and 65536
+.SH DESCRIPTION
+When the last reference to a destroyed object is dropped, the object is
+freed by a background worker while fewer than
+.B delayed_free_max
+objects of that MDT or OST are waiting for it, so that a burst of unlinks
+does not wait for the frees.
+Past that limit the thread that dropped the reference frees the object
+itself, so a sustained unlink load slows to the rate at which objects are
+freed.
+A purge of the object cache that cannot block, such as the osd-zfs ARC
+prune callback, leaves the objects it drops to the worker, and stops once
+this many objects are waiting, leaving the rest in the cache.
+.PP
+Setting
+.B delayed_free_max
+to 0 frees every destroyed object inline, except those that the larger
+.BR delayed_free_max_large (4)
+limit still allows, and leaves in the cache the objects that a purge that
+cannot block would drop, so that only memory pressure frees them.
+.PP
+The site_stats file of the MDT or OST shows the number of objects waiting,
+the number queued for the background worker, and the number freed inline
+because a limit was reached, as its last three fields.
+.SH EXAMPLES
+To let up to 16384 objects of each target wait for the worker:
+.EX
+.RB mds# " lctl set_param delayed_free_max=16384"
+.EE
+.SH AVAILABILITY
+.B delayed_free_max
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" commit 2.17.62.x
+.SH SEE ALSO
+.BR delayed_free_max_large (4),
+.BR osd-ldiskfs.delayed_unlink_mb (4),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

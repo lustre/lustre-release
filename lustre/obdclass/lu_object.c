@@ -89,6 +89,15 @@ static long lu_cache_nr = LU_CACHE_NR_DEFAULT;
 module_param(lu_cache_nr, long, 0644);
 MODULE_PARM_DESC(lu_cache_nr, "Maximum number of objects in lu_object cache");
 
+#define LU_DELAYED_FREE_DEFAULT_MIN	4096
+#define LU_DELAYED_FREE_DEFAULT_MAX	65536
+/* let the worker free a batch per run rather than a few objects */
+#define LU_SITE_FLUSH_DELAY		(cfs_time_seconds(1) / 10)
+
+/* tuned through the delayed_free_max and delayed_free_max_large params */
+int lu_delayed_free_max;
+int lu_delayed_free_max_large;
+
 static void lu_object_free(const struct lu_env *env, struct lu_object *o);
 static __u32 ls_stats_read(struct lprocfs_stats *stats, int idx);
 
@@ -130,6 +139,30 @@ lu_site_wq_from_fid(struct lu_site *site, struct lu_fid *fid)
 }
 EXPORT_SYMBOL(lu_site_wq_from_fid);
 
+static void lu_site_free_done(struct lu_site *s)
+{
+	if (atomic_dec_and_test(&s->ls_free_count))
+		wake_up(&s->ls_freeq);
+}
+
+/*
+ * Count one more object waiting for the worker, unless @limit objects already
+ * wait.  Sets *first for the first one: its caller must kick the worker.
+ */
+static bool lu_site_free_reserve(struct lu_site *s, int limit, bool *first)
+{
+	int nr = atomic_read(&s->ls_free_count);
+
+	do {
+		if (nr >= limit)
+			return false;
+	} while (!atomic_try_cmpxchg(&s->ls_free_count, &nr, nr + 1));
+
+	if (nr == 0)
+		*first = true;
+	return true;
+}
+
 /**
  * lu_object_put() - Decrease reference counter on object
  * @env: current lustre environment
@@ -137,7 +170,8 @@ EXPORT_SYMBOL(lu_site_wq_from_fid);
  *
  * Decrease reference counter on object. If last reference is freed, return
  * object to the cache, unless lu_object_is_dying(o) holds. In the latter
- * case, free object immediately.
+ * case, free object immediately, or queue it for the background worker if
+ * the OSD marked it LU_OBJECT_DEFER_FREE.
  */
 void lu_object_put(const struct lu_env *env, struct lu_object *o)
 {
@@ -146,7 +180,10 @@ void lu_object_put(const struct lu_env *env, struct lu_object *o)
 	struct lu_site *site = o->lo_dev->ld_site;
 	struct lu_object *orig = o;
 	const struct lu_fid *fid = lu_object_fid(o);
-	bool free;
+	bool defer = false;
+	bool over = false;
+	bool first = false;
+	int limit;
 
 	LASSERTF(atomic_read(&top->loh_ref) > 0, "o %p\n", o);
 	/*
@@ -232,15 +269,35 @@ still_active:
 		rhashtable_remove_fast(&site->ls_obj_hash, &top->loh_hash,
 				       obj_hash_params);
 
-	free = lu_object_is_dfree(top) || !fid_is_norm(fid);
-	/* delayed free */
-	if (!free)
-		list_add_tail(&top->loh_lru, &bkt->lsb_free);
-
+	/*
+	 * Past the limit the caller frees the object itself, so a destroy
+	 * cannot run ahead of the frees it leaves behind.
+	 */
+	if (lu_object_is_defer_free(top)) {
+		if (lu_object_is_defer_free_large(top))
+			limit = max(READ_ONCE(lu_delayed_free_max_large),
+				    READ_ONCE(lu_delayed_free_max));
+		else
+			limit = READ_ONCE(lu_delayed_free_max);
+		defer = lu_site_free_reserve(site, limit, &first);
+		if (defer)
+			list_add_tail(&top->loh_lru, &bkt->lsb_free);
+		else
+			over = true;
+	}
 	spin_unlock(&bkt->lsb_waitq.lock);
+
+	if (defer) {
+		lprocfs_counter_incr(site->ls_stats, LU_SS_FREE_DEFERRED);
+		if (first)
+			queue_delayed_work(lu_site_flush_wq, &lu_site_flush,
+					   LU_SITE_FLUSH_DELAY);
+		return;
+	}
+	if (over)
+		lprocfs_counter_incr(site->ls_stats, LU_SS_FREE_OVER_LIMIT);
 	/* Object was already removed from hash above, can kill it. */
-	if (free)
-		lu_object_free(env, orig);
+	lu_object_free(env, orig);
 }
 EXPORT_SYMBOL(lu_object_put);
 
@@ -420,7 +477,8 @@ static void lu_object_free(const struct lu_env *env, struct lu_object *o)
  * @s: pointer to lu_site struct (lustre mount)
  * @nr: number of objects to purge (-1 to purge all objects, 0 purges nothing)
  * @canblock: if canblock is 0, then don't block awaiting for another instance
- * of lu_site_purge() to complete
+ * of lu_site_purge() to complete, and on a server site leave the purged objects
+ * to the background worker, stopping once delayed_free_max objects wait for it
  *
  * Return the part of @nr that was not purged (0 when @nr objects were purged,
  * -1 unchanged for a purge of all objects)
@@ -437,6 +495,10 @@ int lu_site_purge_objects(const struct lu_env *env, struct lu_site *s,
 	int                      count;
 	int                      bnr;
 	unsigned int             i;
+	bool first = false;
+	int limit = READ_ONCE(lu_delayed_free_max);
+	bool full = false;
+	bool defer;
 
 	if (CFS_FAIL_CHECK(OBD_FAIL_OBD_NO_LRU))
 		RETURN(0);
@@ -448,6 +510,9 @@ int lu_site_purge_objects(const struct lu_env *env, struct lu_site *s,
 	 */
 	if (nr == 0)
 		return 0;
+
+	/* ARC prune and other server purges that cannot block */
+	defer = !canblock && !lu_device_is_cl(s->ls_top_dev);
 
 	/*
 	 * Under LRU list lock, scan LRU list and move unreferenced objects to
@@ -472,28 +537,37 @@ again:
 		bkt = &s->ls_bkts[i];
 		spin_lock(&bkt->lsb_waitq.lock);
 
-		/* we can sleep with objects free */
-		if (canblock)
-			list_splice_init(&bkt->lsb_free, &dispose);
-
 		list_for_each_entry_safe(h, temp, &bkt->lsb_lru, loh_lru) {
-			struct lu_object *top = lu_object_top(h);
-			bool free;
+			/* OSP objects are freed inline */
+			bool queue = defer && !(h->loh_attr & LOHA_REMOTE);
 
 			LASSERT(atomic_read(&h->loh_ref) == 0);
 
 			LINVRNT(lu_bkt_hash(s, &h->loh_fid) == i);
 
+			/*
+			 * Freeing here would block the caller, such as the
+			 * ARC prune callback, so once the worker has enough
+			 * objects queued leave the rest in the cache.  The
+			 * shrinker can block, and frees what it purges.
+			 */
+			if (queue && !lu_site_free_reserve(s, limit, &first)) {
+				full = true;
+				break;
+			}
+
 			set_bit(LU_OBJECT_UNHASHED, &h->loh_flags);
 			rhashtable_remove_fast(&s->ls_obj_hash, &h->loh_hash,
 					       obj_hash_params);
-
-			free = lu_object_is_dfree(top->lo_header) ||
-				!fid_is_norm(lu_object_fid(top));
-			if (free || canblock)
-				list_move(&h->loh_lru, &dispose);
-			else
+			if (queue) {
 				list_move(&h->loh_lru, &bkt->lsb_free);
+				lprocfs_counter_incr(s->ls_stats,
+						     LU_SS_FREE_DEFERRED);
+				lprocfs_counter_incr(s->ls_stats,
+						     LU_SS_LRU_PURGED);
+			} else {
+				list_move(&h->loh_lru, &dispose);
+			}
 
 			percpu_counter_dec(&s->ls_lru_len_counter);
 			if (did_sth == 0)
@@ -522,18 +596,25 @@ again:
 			lprocfs_counter_incr(s->ls_stats, LU_SS_LRU_PURGED);
 		}
 
-		if (nr == 0)
+		if (nr == 0 || full)
 			break;
 	}
 	mutex_unlock(&s->ls_purge_mutex);
 
-	/* Final shutdown */
-	if (canblock && nr == ~0) {
-		wait_event_idle(s->ls_freeq,
-			atomic_read(&s->ls_free_done) == 1);
+	if (first) {
+		queue_delayed_work(lu_site_flush_wq, &lu_site_flush,
+				   LU_SITE_FLUSH_DELAY);
+		first = false;
 	}
 
-	if (nr != 0 && did_sth && start != 0) {
+	/* Final shutdown */
+	if (canblock && nr == ~0 && atomic_read(&s->ls_free_count) > 0) {
+		mod_delayed_work(lu_site_flush_wq, &lu_site_flush, 0);
+		wait_event_idle(s->ls_freeq,
+				atomic_read(&s->ls_free_count) == 0);
+	}
+
+	if (nr != 0 && did_sth && start != 0 && !full) {
 		start = 0; /* restart from the first bucket */
 		goto again;
 	}
@@ -1178,6 +1259,10 @@ int lu_site_init(struct lu_site *s, struct lu_device *top)
 	lprocfs_counter_init(s->ls_stats, LU_SS_CACHE_DEATH_RACE,
 			     0, "cache_death_race");
 	lprocfs_counter_init(s->ls_stats, LU_SS_LRU_PURGED, 0, "lru_purged");
+	lprocfs_counter_init(s->ls_stats, LU_SS_FREE_DEFERRED, 0,
+			     "free_deferred");
+	lprocfs_counter_init(s->ls_stats, LU_SS_FREE_OVER_LIMIT, 0,
+			     "free_over_limit");
 
 	INIT_LIST_HEAD(&s->ls_linkage);
 	s->ls_top_dev = top;
@@ -1187,7 +1272,7 @@ int lu_site_init(struct lu_site *s, struct lu_device *top)
 	INIT_LIST_HEAD(&s->ls_ld_linkage);
 	spin_lock_init(&s->ls_ld_lock);
 
-	atomic_set(&s->ls_free_done, 1);
+	atomic_set(&s->ls_free_count, 0);
 	init_waitqueue_head(&s->ls_freeq);
 
 	lu_dev_add_linkage(s, top);
@@ -2136,13 +2221,12 @@ static void lu_objects_flush(struct work_struct *work)
 {
 	struct lu_site *s;
 	struct lu_object_header *h;
+	bool again = false;
 
 	LIST_HEAD(dispose);
 
 	down_read(&lu_sites_guard);
 	list_for_each_entry(s, &lu_sites, ls_linkage) {
-
-		atomic_set(&s->ls_free_done, 0);
 		collect_free(s, &dispose);
 		/*
 		 * Free everything on the dispose list. This is safe against
@@ -2153,15 +2237,22 @@ static void lu_objects_flush(struct work_struct *work)
 						     loh_lru)) != NULL) {
 			list_del_init(&h->loh_lru);
 			lu_object_free(&lu_free_env, lu_object_top(h));
+			lu_site_free_done(s);
+			again = true;
+			cond_resched();
 		}
-
-		atomic_set(&s->ls_free_done, 1);
-		wake_up(&s->ls_freeq);
 	}
 	up_read(&lu_sites_guard);
 
-	queue_delayed_work(lu_site_flush_wq, &lu_site_flush,
-			   cfs_time_seconds(1));
+	/*
+	 * lu_object_put() and lu_site_purge_objects() queue this work only
+	 * when a site's count leaves zero, so objects queued during this pass
+	 * need another run. Looping here instead would leave
+	 * lu_objects_destroy_delayed() no bound.
+	 */
+	if (again)
+		queue_delayed_work(lu_site_flush_wq, &lu_site_flush,
+				   LU_SITE_FLUSH_DELAY);
 }
 
 void lu_objects_destroy_delayed(void)
@@ -2327,8 +2418,14 @@ int __init lu_global_init(void)
 	}
 
 	INIT_DELAYED_WORK(&lu_site_flush, lu_objects_flush);
-	queue_delayed_work(lu_site_flush_wq, &lu_site_flush,
-			   cfs_time_seconds(1));
+
+	/* one object per 8 MiB of RAM */
+	lu_delayed_free_max = clamp_t(unsigned long,
+				      totalram_pages() >> (23 - PAGE_SHIFT),
+				      LU_DELAYED_FREE_DEFAULT_MIN,
+				      LU_DELAYED_FREE_DEFAULT_MAX);
+	lu_delayed_free_max_large = lu_delayed_free_max +
+				    lu_delayed_free_max / 2;
 
 	return result;
 
@@ -2398,7 +2495,7 @@ int lu_site_stats_seq_print(const struct lu_site *s, struct seq_file *m)
 				  &((struct lu_site *)s)->ls_obj_hash);
 	chains = tbl->size;
 	rcu_read_unlock();
-	seq_printf(m, "%d/%d %d/%u %d %d %d %d %d %d %d\n",
+	seq_printf(m, "%d/%d %d/%u %d %d %d %d %d %d %d %d %d %d\n",
 		   stats.lss_busy,
 		   stats.lss_total,
 		   stats.lss_populated,
@@ -2409,7 +2506,10 @@ int lu_site_stats_seq_print(const struct lu_site *s, struct seq_file *m)
 		   ls_stats_read(s->ls_stats, LU_SS_CACHE_MISS),
 		   ls_stats_read(s->ls_stats, LU_SS_CACHE_RACE),
 		   ls_stats_read(s->ls_stats, LU_SS_CACHE_DEATH_RACE),
-		   ls_stats_read(s->ls_stats, LU_SS_LRU_PURGED));
+		   ls_stats_read(s->ls_stats, LU_SS_LRU_PURGED),
+		   atomic_read(&s->ls_free_count),
+		   ls_stats_read(s->ls_stats, LU_SS_FREE_DEFERRED),
+		   ls_stats_read(s->ls_stats, LU_SS_FREE_OVER_LIMIT));
 	return 0;
 }
 EXPORT_SYMBOL(lu_site_stats_seq_print);

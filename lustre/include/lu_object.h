@@ -540,26 +540,35 @@ struct lu_object {
 	struct list_head		   lo_linkage;
 };
 
+/* bit numbers in lu_object_header::loh_flags */
 enum lu_object_header_flags {
 	/*
 	 * Don't keep this object in cache. Object will be destroyed as soon
 	 * as last reference to it is released. This flag cannot be cleared
 	 * once set.
 	 */
-	LU_OBJECT_HEARD_BANSHEE = BIT(0),
+	LU_OBJECT_HEARD_BANSHEE,
 	/**
 	 * Mark this object has already been taken out of cache.
 	 */
-	LU_OBJECT_UNHASHED	= BIT(1),
+	LU_OBJECT_UNHASHED,
 	/**
 	 * Object is initialized, when object is found in cache, it may not be
 	 * intialized yet, the object allocator will initialize it.
 	 */
-	LU_OBJECT_INITED	= BIT(2),
+	LU_OBJECT_INITED,
 	/**
-	 * Direct object free
+	 * Free the object in the background once the last reference is
+	 * dropped, rather than in the thread dropping it, while fewer than
+	 * delayed_free_max objects wait for the worker.
 	 */
-	LU_OBJECT_DFREE		= BIT(3),
+	LU_OBJECT_DEFER_FREE,
+	/**
+	 * Freeing the object is expensive: with LU_OBJECT_DEFER_FREE, it
+	 * waits for the worker while fewer than delayed_free_max_large
+	 * objects do.
+	 */
+	LU_OBJECT_DEFER_FREE_LARGE,
 };
 
 enum lu_object_header_attr {
@@ -632,6 +641,8 @@ enum {
 	LU_SS_CACHE_RACE,
 	LU_SS_CACHE_DEATH_RACE,
 	LU_SS_LRU_PURGED,
+	LU_SS_FREE_DEFERRED,
+	LU_SS_FREE_OVER_LIMIT,
 	LU_SS_LAST_STAT
 };
 
@@ -678,8 +689,8 @@ struct lu_site {
 	struct lu_target	*ls_tgt;
 	/* Number of objects in lsb_lru_lists - used for shrinking */
 	struct percpu_counter   ls_lru_len_counter;
-	/** delayed free */
-	atomic_t		ls_free_done;
+	/* objects queued for, or being freed by, the background worker */
+	atomic_t		ls_free_count;
 	wait_queue_head_t	ls_freeq;
 };
 
@@ -744,11 +755,19 @@ static inline int lu_object_is_inited(const struct lu_object_header *h)
 	return test_bit(LU_OBJECT_INITED, &h->loh_flags);
 }
 
-/* Return true if object should free without delay */
-static inline int lu_object_is_dfree(const struct lu_object_header *h)
+static inline bool lu_object_is_defer_free(const struct lu_object_header *h)
 {
-	return test_bit(LU_OBJECT_DFREE, &h->loh_flags);
+	return test_bit(LU_OBJECT_DEFER_FREE, &h->loh_flags);
 }
+
+static inline bool
+lu_object_is_defer_free_large(const struct lu_object_header *h)
+{
+	return test_bit(LU_OBJECT_DEFER_FREE_LARGE, &h->loh_flags);
+}
+
+extern int lu_delayed_free_max;
+extern int lu_delayed_free_max_large;
 
 void lu_object_put(const struct lu_env *env, struct lu_object *o);
 void lu_object_put_nocache(const struct lu_env *env, struct lu_object *o);

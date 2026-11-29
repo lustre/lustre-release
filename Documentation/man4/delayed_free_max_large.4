@@ -1,0 +1,50 @@
+.TH DELAYED_FREE_MAX_LARGE 4 2026-11-26 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+delayed_free_max_large \- limit of large objects waiting to be freed
+.SH SYNOPSIS
+.SY
+.B "lctl get_param delayed_free_max_large"
+.SY
+.BI "lctl set_param delayed_free_max_large=" COUNT
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+Global, applied to each MDT and OST separately
+.TP
+.B Config
+Always present on the server
+.TP
+.B Default
+Half as much again as the initial
+.BR delayed_free_max (4)
+.SH DESCRIPTION
+A destroyed ldiskfs object using more than
+.BR osd-ldiskfs.delayed_unlink_mb (4)
+of space is freed by the background worker, rather than by the thread
+destroying it, while fewer than
+.B delayed_free_max_large
+objects of that MDT or OST are waiting, so that the thread does not wait
+for its blocks to be truncated.
+A value below
+.BR delayed_free_max (4)
+is treated as equal to it.
+.SH EXAMPLES
+To let large objects wait for the worker until 32768 objects do:
+.EX
+.RB oss# " lctl set_param delayed_free_max_large=32768"
+.EE
+.SH AVAILABILITY
+.B delayed_free_max_large
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" commit 2.17.62.x
+.SH SEE ALSO
+.BR delayed_free_max (4),
+.BR osd-ldiskfs.delayed_unlink_mb (4),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

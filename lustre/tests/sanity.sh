@@ -35248,6 +35248,116 @@ test_350() {
 }
 run_test 350 "force NID mismatch path to be exercised"
 
+test_361a() {
+	[[ "$ost1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only test"
+	local stats="obdfilter.$FSNAME-OST0000.site_stats"
+	local mod=/sys/module/obdclass/parameters
+
+	do_facet ost1 "$LCTL list_param delayed_free_max_large" ||
+		skip "OST has no large object free limit"
+	check_set_fallocate_or_skip
+
+	local param="osd-ldiskfs.delayed_unlink_mb"
+	local old=$(do_facet ost1 "$LCTL get_param -n $param")
+	local max=$(do_facet ost1 "$LCTL get_param -n delayed_free_max")
+	local files=20
+	local before
+	local after
+	local inline
+
+	do_facet ost1 "$LCTL set_param $param=1MiB"
+	stack_trap "do_facet ost1 $LCTL set_param $param=$old"
+	do_facet ost1 "$LCTL set_param delayed_free_max=0"
+	stack_trap "do_facet ost1 $LCTL set_param delayed_free_max=$max"
+	do_facet ost1 "$LCTL set_param delayed_free_max=$((1 << 31))" &&
+		error "delayed_free_max accepted 2^31"
+
+	test_mkdir $DIR/$tdir
+	stack_trap "rm -rf $DIR/$tdir"
+	$LFS setstripe -c 1 -i 0 $DIR/$tdir || error "(0) setstripe failed"
+	for ((i = 0; i < files; i++)); do
+		fallocate -l 2M $DIR/$tdir/$tfile.big.$i ||
+			error "(1) fallocate $DIR/$tdir/$tfile.big.$i failed"
+		echo data > $DIR/$tdir/$tfile.small.$i ||
+			error "(2) write $DIR/$tdir/$tfile.small.$i failed"
+	done
+	before=$(do_facet ost1 "$LCTL get_param -n $stats" |
+		 awk '{ print $11 }')
+	inline=$(do_facet ost1 "$LCTL get_param -n $stats" |
+		 awk '{ print $12 }')
+	rm -f $DIR/$tdir/$tfile.* || error "(3) rm failed"
+	wait_delete_completed
+	after=$(do_facet ost1 "$LCTL get_param -n $stats" | awk '{ print $11 }')
+	(( after - before >= files && after - before < 2 * files )) ||
+		error "(4) $((after - before)) deferred, expected $files"
+	inline=$(($(do_facet ost1 "$LCTL get_param -n $stats" |
+		    awk '{ print $12 }') - inline))
+	(( inline >= files )) ||
+		error "(5) $inline freed over the limit, expected $files"
+	wait_update_facet ost1 "$LCTL get_param -n $stats | cut -d' ' -f10" \
+		0 30 || error "(6) deferred frees not done"
+
+	do_facet ost1 "$LCTL set_param delayed_free_max=$max"
+	for ((i = 0; i < files; i++)); do
+		echo data > $DIR/$tdir/$tfile.small.$i ||
+			error "(7) write $DIR/$tdir/$tfile.small.$i failed"
+	done
+	before=$(do_facet ost1 "$LCTL get_param -n $stats" |
+		 awk '{ print $11 }')
+	rm -f $DIR/$tdir/$tfile.* || error "(8) rm failed"
+	wait_delete_completed
+	after=$(do_facet ost1 "$LCTL get_param -n $stats" | awk '{ print $11 }')
+	(( after - before >= files )) ||
+		error "(9) $((after - before)) of $files small frees deferred"
+	wait_update_facet ost1 "$LCTL get_param -n $stats | cut -d' ' -f10" \
+		0 30 || error "(10) deferred frees not done"
+
+	if ! do_facet mds1 "$LCTL list_param delayed_free_max"; then
+		echo "MDS has no delayed_free_max, purge check skipped"
+		return 0
+	fi
+
+	# a lookup that finds the cache over lu_cache_nr purges it without
+	# blocking, which leaves the cached objects to the worker
+	stats="mdt.$FSNAME-MDT0000.site_stats"
+	local cache_nr=$(do_facet mds1 "cat $mod/lu_cache_nr")
+
+	mkdir_on_mdt0 $DIR/$tdir/mdt0 || error "(11) mkdir failed"
+	for ((i = 0; i < files; i++)); do
+		touch $DIR/$tdir/mdt0/$tfile.$i ||
+			error "(12) touch $DIR/$tdir/mdt0/$tfile.$i failed"
+	done
+	before=$(do_facet mds1 "$LCTL get_param -n $stats" |
+		 awk '{ print $11 }')
+	do_facet mds1 "echo 1 > $mod/lu_cache_nr"
+	stack_trap "do_facet mds1 'echo $cache_nr > $mod/lu_cache_nr'"
+	touch $DIR/$tdir/mdt0/$tfile.new || error "(13) touch failed"
+	do_facet mds1 "echo $cache_nr > $mod/lu_cache_nr"
+	after=$(do_facet mds1 "$LCTL get_param -n $stats" | awk '{ print $11 }')
+	(( after - before >= files )) ||
+		error "(14) $((after - before)) purged objects deferred"
+	wait_update_facet mds1 "$LCTL get_param -n $stats | cut -d' ' -f10" \
+		0 30 || error "(15) deferred frees not done"
+
+	# with no room left for the worker, such a purge leaves the objects
+	# in the cache rather than freeing them itself
+	max=$(do_facet mds1 "$LCTL get_param -n delayed_free_max")
+	do_facet mds1 "$LCTL set_param delayed_free_max=0"
+	stack_trap "do_facet mds1 $LCTL set_param delayed_free_max=$max"
+	cancel_lru_locks mdc
+	stat $DIR/$tdir/mdt0/$tfile.* > /dev/null || error "(16) stat failed"
+	before=$(do_facet mds1 "$LCTL get_param -n $stats" |
+		 awk '{ print $9 }')
+	do_facet mds1 "echo 1 > $mod/lu_cache_nr"
+	touch $DIR/$tdir/mdt0/$tfile.new2 || error "(17) touch failed"
+	do_facet mds1 "echo $cache_nr > $mod/lu_cache_nr"
+	do_facet mds1 "$LCTL set_param delayed_free_max=$max"
+	after=$(do_facet mds1 "$LCTL get_param -n $stats" | awk '{ print $9 }')
+	(( after - before < files )) ||
+		error "(18) purge that cannot block freed $((after - before))"
+}
+run_test 361a "objects are freed in the background within limits"
+
 test_398a() { # LU-4198
 	local ost1_imp=$(get_osc_import_name client ost1)
 	local imp_name=$($LCTL list_param osc.$ost1_imp | head -n1 |

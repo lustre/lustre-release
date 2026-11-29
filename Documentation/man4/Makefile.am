@@ -16,6 +16,8 @@ else
 # classification, not the packaging list: a page left out of it still
 # installs and ships, but it is also included in the client parameters set.
 SERVER_MANFILES =				\
+	delayed_free_max.4			\
+	delayed_free_max_large.4		\
 	expected_clients.4			\
 	lod.%					\
 	mdd.%					\

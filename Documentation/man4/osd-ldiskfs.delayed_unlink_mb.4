@@ -1,0 +1,59 @@
+.TH OSD-LDISKFS.DELAYED_UNLINK_MB 4 2026-11-19 "Lustre" "Lustre Kernel Interfaces"
+.SH NAME
+osd-ldiskfs.delayed_unlink_mb \- size above which the larger free limit applies
+.SH SYNOPSIS
+.SY "lctl set_param"
+.BI osd-ldiskfs.delayed_unlink_mb= SIZE
+.YS
+.SY "lctl get_param"
+.B osd-ldiskfs.delayed_unlink_mb
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 | -rw-r--r--
+.TP
+.B Scope
+.br
+All ldiskfs MDT and OST devices on the node.
+.TP
+.B Default
+.br
+.RB delayed_unlink_mb=1024
+.SH DESCRIPTION
+When the last reference to a destroyed object is dropped, the object is
+freed by a background worker while fewer than
+.BR delayed_free_max (4)
+objects are waiting for it, and otherwise by the thread that dropped the
+reference.
+An object using more than
+.B delayed_unlink_mb
+MiB of space is still freed by the worker until
+.BR delayed_free_max_large (4)
+objects are waiting, so that the service thread destroying it does not wait
+for its blocks to be truncated.
+.PP
+.I SIZE
+is in MiB unless a unit suffix is given.
+The site_stats file of the MDT or OST shows the number of objects waiting,
+the number queued for the background worker, and the number freed inline
+because a limit was reached, as its last three fields.
+.SH EXAMPLES
+To give only objects larger than 4 GiB the larger background free limit:
+.EX
+.RB oss# " lctl set_param osd-ldiskfs.delayed_unlink_mb=4G"
+.EE
+.SH AVAILABILITY
+The
+.B delayed_unlink_mb
+parameter is part of the
+.BR lustre (7)
+filesystem package since release 2.16.0.
+.\" Added in commit v2_15_58-96-ga772e90243
+.SH SEE ALSO
+.BR delayed_free_max (4),
+.BR delayed_free_max_large (4),
+.BR lustre (7),
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

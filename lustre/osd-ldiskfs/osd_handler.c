@@ -72,6 +72,9 @@ int ldiskfs_track_declares_assert;
 module_param(ldiskfs_track_declares_assert, int, 0644);
 MODULE_PARM_DESC(ldiskfs_track_declares_assert, "LBUG during tracking of declares");
 
+/* 1 GiB in 512-byte sectors */
+static unsigned long ldiskfs_delayed_unlink_blocks = 1UL << (30 - 9);
+
 /* Slab to allocate dynlocks */
 struct kmem_cache *dynlock_cachep;
 
@@ -4215,6 +4218,10 @@ static int osd_destroy(const struct lu_env *env, struct dt_object *dt,
 
 	/* not needed in the cache anymore */
 	set_bit(LU_OBJECT_HEARD_BANSHEE, &dt->do_lu.lo_header->loh_flags);
+	set_bit(LU_OBJECT_DEFER_FREE, &dt->do_lu.lo_header->loh_flags);
+	if (inode->i_blocks > ldiskfs_delayed_unlink_blocks)
+		set_bit(LU_OBJECT_DEFER_FREE_LARGE,
+			&dt->do_lu.lo_header->loh_flags);
 	obj->oo_destroyed = 1;
 
 	RETURN(0);
@@ -9173,6 +9180,36 @@ static ssize_t track_declares_assert_store(struct kobject *kobj,
 }
 LUSTRE_RW_ATTR(track_declares_assert);
 
+static ssize_t delayed_unlink_mb_show(struct kobject *kobj,
+				      struct attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%lu\n",
+			 ldiskfs_delayed_unlink_blocks >> (20 - 9));
+}
+
+static ssize_t delayed_unlink_mb_store(struct kobject *kobj,
+				       struct attribute *attr,
+				       const char *buffer, size_t count)
+{
+	u64 bytes;
+	int rc;
+
+	rc = sysfs_memparse(buffer, count, &bytes, "MiB");
+	if (rc)
+		return rc;
+
+	ldiskfs_delayed_unlink_blocks = bytes >> 9;
+
+	return count;
+}
+LUSTRE_RW_ATTR(delayed_unlink_mb);
+
+static struct attribute *osd_ldiskfs_type_attrs[] = {
+	&lustre_attr_track_declares_assert.attr,
+	&lustre_attr_delayed_unlink_mb.attr,
+	NULL,
+};
+
 static int __init osd_init(void)
 {
 	struct kobject *kobj;
@@ -9204,14 +9241,16 @@ static int __init osd_init(void)
 
 	kobj = kset_find_obj(lustre_kset, LUSTRE_OSD_LDISKFS_NAME);
 	if (kobj) {
-		rc = sysfs_create_file(kobj,
-				       &lustre_attr_track_declares_assert.attr);
-		if (rc) {
-			CWARN("%s: track_declares_assert sysfs registration failed: rc = %d\n",
-			      "osd-ldiskfs", rc);
-			rc = 0;
-		}
+		struct attribute **attr;
 
+		for (attr = osd_ldiskfs_type_attrs; *attr; attr++) {
+			rc = sysfs_create_file(kobj, *attr);
+			if (rc) {
+				CWARN("%s: %s sysfs registration failed: rc = %d\n",
+				      "osd-ldiskfs", (*attr)->name, rc);
+				rc = 0;
+			}
+		}
 		kobject_put(kobj);
 	}
 
@@ -9224,8 +9263,10 @@ static void __exit osd_exit(void)
 
 	kobj = kset_find_obj(lustre_kset, LUSTRE_OSD_LDISKFS_NAME);
 	if (kobj) {
-		sysfs_remove_file(kobj,
-				  &lustre_attr_track_declares_assert.attr);
+		struct attribute **attr;
+
+		for (attr = osd_ldiskfs_type_attrs; *attr; attr++)
+			sysfs_remove_file(kobj, *attr);
 		kobject_put(kobj);
 	}
 	class_unregister_type(LUSTRE_OSD_LDISKFS_NAME);
