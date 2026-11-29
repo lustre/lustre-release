@@ -1,0 +1,118 @@
+# ---
+# summary: page cache of encrypted PCC-RO copies stays ciphertext
+# jira: LU-18657
+# description: >
+#   pcc_file_read_iter() decrypted the PCC copy of an encrypted file in the
+#   page cache of the PCC backend filesystem and marked those pages with
+#   PG_private_2.  Reclaim of them, as by drop_caches, then crashed ext4 in
+#   jbd2_journal_try_to_free_buffers(), and a truncate freed them with
+#   PG_private_2 set ("Bad page state").  The PCC copy must keep its
+#   ciphertext after PCC reads, which read it with direct IO, its page
+#   cache must be reclaimable, and reads must return the clear text after.
+# keywords: [llite, pcc, encryption, reclaim]
+# requires:
+#   client_version: 2.17.62
+#   reason: encrypted PCC-RO reads decrypt in a bounce page
+# modifies: [mount, tunables, hsm]
+# observes: []
+# ...
+
+test_115() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"	# PCC backend for setup_pcc_mapping
+	local file=$DIR/$tdir/$tfile
+	local ref=$TMP/$tfile.ref
+	local big=$DIR/$tdir/$tfile.big
+	local lpcc_path
+	local hole_end
+	local cached
+	local rpcs
+	local size
+	local fid
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	stack_trap cleanup_for_enc_tests
+	setup_for_enc_tests
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping
+
+	stack_trap "do_facet $SINGLEAGT rm -f $ref $ref.big"
+	# Not a whole number of pages or encryption units, with a hole from
+	# 8 KiB to the end of its page (to 12 KiB with 4 KiB pages), as the
+	# client encrypts the written pages from their start.
+	hole_end=$(do_facet $SINGLEAGT getconf PAGESIZE)
+	(( hole_end > 12288 )) || hole_end=12288
+	do_facet $SINGLEAGT "head -c 70000 /dev/urandom > $ref" ||
+		error "write $ref failed"
+	do_facet $SINGLEAGT "dd if=$ref of=$file bs=4096 count=2 &&
+		dd if=$ref of=$file bs=4096 skip=$((hole_end / 4096)) \
+			seek=$((hole_end / 4096)) &&
+		dd if=/dev/zero of=$ref bs=4096 seek=2 \
+			count=$(((hole_end - 8192) / 4096)) conv=notrunc" ||
+		error "write $file failed"
+	do_facet $SINGLEAGT cmp $file $ref ||
+		error "$file differs before the attach"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	fid=$(do_facet $SINGLEAGT $LFS path2fid $file | tr -d '[]')
+	lpcc_path=$(lpcc_fid2path $hsm_root $file $fid)
+	size=$(do_facet $SINGLEAGT stat -c %s $lpcc_path)
+	(( size == 73728 )) || error "PCC copy $lpcc_path has size $size"
+	# Drop the page cache that the attach copy left, so that only the PCC
+	# reads could fill it.  Keep the inodes, so that the size stays known.
+	do_facet $SINGLEAGT "sync; echo 1 > /proc/sys/vm/drop_caches"
+
+	# reads that are not page aligned, then whole pages
+	do_facet $SINGLEAGT $LCTL set_param -n osc.*.stats=clear
+	do_facet $SINGLEAGT "dd if=$file bs=3000 status=none | cmp - $ref" ||
+		error "PCC read of $file with 3000 byte reads differs"
+	do_facet $SINGLEAGT cmp $file $ref || error "PCC read of $file differs"
+	rpcs=$(calc_stats_facet osc.*.stats ost_read)
+	(( rpcs == 0 )) || error "PCC reads of $file sent $rpcs OST_READ RPCs"
+	check_lpcc_state $file "readonly"
+	# the PCC reads use direct IO, so the PCC copy stays out of the cache
+	if do_facet $SINGLEAGT "type fincore" &> /dev/null; then
+		cached=$(do_facet $SINGLEAGT \
+			 fincore --bytes --noheadings --output RES $lpcc_path)
+		(( cached == 0 )) ||
+			error "PCC reads of $file cached $cached bytes of copy"
+	fi
+	do_facet $SINGLEAGT cmp -s -n 70000 $lpcc_path $ref &&
+		error "PCC copy $lpcc_path holds clear text after PCC reads"
+
+	echo "drop the page cache after PCC reads"
+	do_facet $SINGLEAGT "sync; echo 1 > /proc/sys/vm/drop_caches"
+	do_facet $SINGLEAGT cmp $file $ref ||
+		error "PCC read of $file after drop_caches differs"
+	check_lpcc_state $file "readonly"
+
+	echo "unaligned PCC reads larger than the 1 MiB bounce buffer"
+	do_facet $SINGLEAGT "head -c 3146731 /dev/urandom > $ref.big" ||
+		error "write $ref.big failed"
+	do_facet $SINGLEAGT cp $ref.big $big
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $big ||
+		error "attach $big failed"
+	check_lpcc_state $big "readonly"
+	do_facet $SINGLEAGT $LCTL set_param -n osc.*.stats=clear
+	do_facet $SINGLEAGT "dd if=$big bs=1536000 iflag=skip_bytes skip=1001 \
+		status=none | cmp - $ref.big -i 0:1001" ||
+		error "PCC read of $big with 1536000 byte reads differs"
+	rpcs=$(calc_stats_facet osc.*.stats ost_read)
+	(( rpcs == 0 )) || error "PCC reads of $big sent $rpcs OST_READ RPCs"
+	check_lpcc_state $big "readonly"
+
+	echo "detach after PCC reads"
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "detach $file failed"
+	do_facet $SINGLEAGT cmp $file $ref ||
+		error "read of $file after the detach differs"
+}

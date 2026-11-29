@@ -1,0 +1,122 @@
+# ---
+# summary: encrypted PCC-RO file reads return clear text
+# jira: LU-18657
+# description: >
+#   The PCC copy of an encrypted file holds its ciphertext, and only
+#   pcc_file_read_iter() decrypted it, in the PCC page cache.  mmap() used
+#   the a_ops of the PCC copy, splice() read the PCC copy directly, and an
+#   O_DIRECT read went to the PCC copy on disk, so all returned ciphertext.
+#   The attach copy also left ciphertext in the Lustre page cache, which
+#   reads on the Lustre IO path then returned, and copied clear text that
+#   was cached there, as after a detach, into the PCC copy.  An
+#   O_CIPHERTEXT direct read, as by lfs migrate, must still get the
+#   ciphertext of whole encryption units from the OSTs.
+# keywords: [llite, pcc, encryption, mmap, splice, dio, migrate]
+# requires:
+#   client_version: 2.17.62
+#   reason: clear text from encrypted PCC-RO files
+# modifies: [mount, tunables, hsm]
+# observes: []
+# ...
+
+test_110() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"	# PCC backend for setup_pcc_mapping
+	local file=$DIR/$tdir/$tfile
+	local ref=$TMP/$tfile.ref
+	local out=$TMP/$tfile.out
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	stack_trap cleanup_for_enc_tests
+	setup_for_enc_tests
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping
+
+	stack_trap "do_facet $SINGLEAGT rm -f $ref $out"
+	# not a whole number of pages or encryption units
+	do_facet $SINGLEAGT "head -c 70000 /dev/urandom > $ref" ||
+		error "write $ref failed"
+
+	echo "mmap() read"
+	do_facet $SINGLEAGT cp $ref $file.mmap
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.mmap || error "attach $file.mmap failed"
+	check_lpcc_state $file.mmap "readonly"
+	do_facet $SINGLEAGT "$MMAP_CAT $file.mmap | cmp - $ref" ||
+		error "mmap() read of $file.mmap differs"
+	check_lpcc_state $file.mmap "readonly"
+
+	echo "O_DIRECT read"
+	do_facet $SINGLEAGT cp $ref $file.dio
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.dio || error "attach $file.dio failed"
+	check_lpcc_state $file.dio "readonly"
+	do_facet $SINGLEAGT dd if=$file.dio of=$out bs=64k iflag=direct ||
+		error "O_DIRECT read of $file.dio failed"
+	do_facet $SINGLEAGT cmp $out $ref ||
+		error "O_DIRECT read of $file.dio differs"
+	check_lpcc_state $file.dio "readonly"
+
+	echo "sendfile() read"
+	do_facet $SINGLEAGT cp $ref $file.splice
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.splice || error "attach $file.splice failed"
+	check_lpcc_state $file.splice "readonly"
+	do_facet $SINGLEAGT sendfile $file.splice $out ||
+		error "sendfile() read of $file.splice differs from read()"
+	do_facet $SINGLEAGT cmp $out $ref ||
+		error "sendfile() read of $file.splice differs"
+	check_lpcc_state $file.splice "readonly"
+
+	echo "read of a file opened before the attach"
+	do_facet $SINGLEAGT cp $ref $file.open
+	do_facet $SINGLEAGT "exec 7< $file.open &&
+		$LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file.open &&
+		cmp - $ref <&7" ||
+		error "read of $file.open opened before the attach differs"
+	check_lpcc_state $file.open "readonly"
+
+	echo "read after a detach, a read and a new attach"
+	do_facet $SINGLEAGT cp $ref $file.again
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.again || error "attach $file.again failed"
+	do_facet $SINGLEAGT $LFS pcc detach $file.again ||
+		error "detach $file.again failed"
+	# the layout stays PCC-RO, so the next attach does not prune the cache
+	do_facet $SINGLEAGT cmp $file.again $ref ||
+		error "read of $file.again after detach differs"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.again || error "attach $file.again again failed"
+	check_lpcc_state $file.again "readonly"
+	do_facet $SINGLEAGT cmp $file.again $ref ||
+		error "read of $file.again after the new attach differs"
+
+	echo "O_CIPHERTEXT read by lfs migrate"
+	do_facet $SINGLEAGT cp $ref $file.migrate
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER \
+		$file.migrate || error "attach $file.migrate failed"
+	check_lpcc_state $file.migrate "readonly"
+	do_facet $SINGLEAGT $LFS migrate -c 1 $file.migrate ||
+		error "migrate $file.migrate failed"
+	do_facet $SINGLEAGT cmp $file.migrate $ref ||
+		error "$file.migrate differs after migrate"
+
+	echo "mmap() read of a file attached at open"
+	do_facet $SINGLEAGT $LCTL pcc clear $MOUNT
+	do_facet $SINGLEAGT $LCTL pcc add $MOUNT $hsm_root \
+		-p "fname={*.dat}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1" ||
+		error "add PCC-RO rule failed"
+	do_facet $SINGLEAGT cp $ref $file.dat
+	check_lpcc_state $file.dat "none"
+	do_facet $SINGLEAGT "$MMAP_CAT $file.dat | cmp - $ref" ||
+		error "mmap() read of $file.dat differs"
+	check_lpcc_state $file.dat "readonly"
+}

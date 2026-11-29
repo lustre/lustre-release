@@ -86,6 +86,7 @@
 
 #define DEBUG_SUBSYSTEM S_LLITE
 
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/dcache.h>
@@ -1454,14 +1455,9 @@ static void pcc_inode_put(struct pcc_inode *pcci)
 {
 	if (atomic_dec_and_test(&pcci->pcci_refcount)) {
 		struct inode *inode = &pcci->pcci_lli->lli_vfs_inode;
-		struct inode *pcc_inode = pcci->pcci_path.dentry->d_inode;
 
-		if (inode && IS_ENCRYPTED(inode) && pcc_inode) {
-			/* get rid of all page cache pages for this pcc inode,
-			 * as they contain clear text data
-			 */
-			truncate_inode_pages_final(pcc_inode->i_mapping);
-			/* also get rid of pages cache pages for this Lustre
+		if (IS_ENCRYPTED(inode)) {
+			/* get rid of page cache pages for this Lustre
 			 * inode, as they might contain cipher text because
 			 * of the pcc file
 			 */
@@ -2524,6 +2520,34 @@ bool pcc_inode_permission(struct inode *inode)
 	       (mask & (0005));
 }
 
+/**
+ * pcc_copy_open() - open the PCC copy for a Lustre file
+ * @inode: Lustre inode
+ * @file: Lustre file being opened
+ * @path: path of the PCC copy
+ *
+ * pcc_file_read_decrypt() reads the ciphertext of an encrypted file with
+ * direct IO, so that the PCC backend does not cache it, if the backend
+ * supports direct IO.
+ *
+ * Return: the open PCC copy, or ERR_PTR() on error
+ */
+static struct file *pcc_copy_open(struct inode *inode, struct file *file,
+				  const struct path *path)
+{
+	const struct cred *cred = pcc_super_cred(inode->i_sb);
+	int flags = file->f_flags & ~O_DIRECT;
+	struct file *pcc_file;
+
+	if (IS_ENCRYPTED(inode)) {
+		pcc_file = dentry_open(path, flags | O_DIRECT, cred);
+		if (!IS_ERR(pcc_file) || PTR_ERR(pcc_file) != -EINVAL)
+			return pcc_file;
+	}
+
+	return dentry_open(path, flags, cred);
+}
+
 int pcc_file_open(struct inode *inode, struct file *file)
 {
 	struct pcc_inode *pcci;
@@ -2581,8 +2605,7 @@ int pcc_file_open(struct inode *inode, struct file *file)
 	CDEBUG(D_CACHE, "opening pcc file '%pd' - %pd\n",
 	       path->dentry, file->f_path.dentry);
 
-	pcc_file = dentry_open(path, file->f_flags & ~O_DIRECT,
-			       pcc_super_cred(inode->i_sb));
+	pcc_file = pcc_copy_open(inode, file, path);
 	if (IS_ERR_OR_NULL(pcc_file)) {
 		rc = pcc_file == NULL ? -EINVAL : PTR_ERR(pcc_file);
 		pcc_inode_put(pcci);
@@ -2636,18 +2659,155 @@ out:
 	RETURN_EXIT;
 }
 
+/**
+ * pcc_file_read_decrypt() - read the clear text of an encrypted PCC-RO file
+ * @inode: encrypted Lustre inode
+ * @iocb: kiocb of the read, with the PCC copy as file
+ * @iter: destination of the clear text, limited to the clear text size
+ *
+ * The PCC copy holds the ciphertext of the file, in whole encryption units.
+ * Read the pages that hold the requested bytes into bounce pages, with direct
+ * IO if pcc_copy_open() could open the PCC copy with O_DIRECT, and decrypt
+ * them there.  The page cache of the PCC copy belongs to the PCC backend
+ * filesystem: it must keep the ciphertext, and a page flag set there would
+ * make its reclaim or truncate crash.
+ *
+ * Return: number of bytes read, or negative errno if none was read
+ */
+static ssize_t pcc_file_read_decrypt(struct inode *inode, struct kiocb *iocb,
+				     struct iov_iter *iter)
+{
+	unsigned int blocksize = 1 << inode->i_blkbits;
+	unsigned int npages;
+	struct bio_vec *bvec;
+	ssize_t result = 0;
+	unsigned int i;
+	int nr;
+	int rc = 0;
+
+	npages = DIV_ROUND_UP((iocb->ki_pos & ~PAGE_MASK) +
+			      iov_iter_count(iter), PAGE_SIZE);
+	/* not more than a pipe can take, as for splice on RHEL 8 */
+	nr = iov_iter_npages(iter, npages);
+	if (nr > 0)
+		npages = min_t(unsigned int, npages, nr + 1);
+	npages = clamp_t(unsigned int, npages, 1,
+			 PCC_COPY_BUFFER_BYTES >> PAGE_SHIFT);
+	OBD_ALLOC_PTR_ARRAY(bvec, npages);
+	if (!bvec)
+		return -ENOMEM;
+	for (i = 0; i < npages; i++) {
+		bvec[i].bv_page = alloc_page(GFP_NOFS);
+		if (!bvec[i].bv_page)
+			GOTO(out_free, rc = -ENOMEM);
+	}
+
+	while (iov_iter_count(iter) > 0) {
+		/* whole pages, as direct IO on ZFS needs PAGE_SIZE alignment */
+		loff_t start = round_down(iocb->ki_pos, PAGE_SIZE);
+		size_t offs = iocb->ki_pos - start;
+		size_t len = min_t(size_t, npages * PAGE_SIZE - offs,
+				   iov_iter_count(iter));
+		struct iov_iter cipher_iter;
+		struct kiocb cipher_iocb;
+		size_t pos, unit, end;
+		ssize_t bytes;
+
+		nr = iov_iter_npages(iter, npages);
+		if (nr > 0)
+			len = min_t(size_t, len, nr * PAGE_SIZE);
+		for (i = 0; i * PAGE_SIZE < offs + len; i++) {
+			bvec[i].bv_offset = 0;
+			bvec[i].bv_len = PAGE_SIZE;
+		}
+		/* as for clear text, call ->read_iter of the PCC copy */
+		init_sync_kiocb(&cipher_iocb, iocb->ki_filp);
+		cipher_iocb.ki_pos = start;
+		iov_iter_bvec(&cipher_iter, READ, bvec, i, i * PAGE_SIZE);
+		bytes = iocb->ki_filp->f_op->read_iter(&cipher_iocb,
+						       &cipher_iter);
+		if (bytes < 0)
+			GOTO(out_free, rc = bytes);
+		if (bytes <= offs)
+			break;
+		len = min_t(size_t, len, bytes - offs);
+
+		/* decrypt the encryption units that hold the bytes read */
+		end = min_t(size_t, bytes,
+			    round_up(offs + len, LUSTRE_ENCRYPTION_UNIT_SIZE));
+		for (unit = round_down(offs, LUSTRE_ENCRYPTION_UNIT_SIZE);
+		     unit < end; unit += LUSTRE_ENCRYPTION_UNIT_SIZE) {
+			struct page *page = bvec[unit >> PAGE_SHIFT].bv_page;
+			size_t poff = unit & ~PAGE_MASK;
+			void *addr = page_address(page) + poff;
+			unsigned int b;
+
+			if (bytes - unit < LUSTRE_ENCRYPTION_UNIT_SIZE)
+				memset(addr + bytes - unit, 0,
+				       LUSTRE_ENCRYPTION_UNIT_SIZE -
+				       (bytes - unit));
+			/* A zero unit is a hole: leave it as 0s. */
+			if (!memchr_inv(addr, 0, LUSTRE_ENCRYPTION_UNIT_SIZE))
+				continue;
+
+			for (b = 0; b < LUSTRE_ENCRYPTION_UNIT_SIZE;
+			     b += blocksize) {
+				loff_t off = start + unit + b;
+
+				rc = llcrypt_decrypt_block_inplace(inode, page,
+						blocksize, poff + b,
+						off >> inode->i_blkbits);
+				if (rc)
+					GOTO(out_free, rc);
+			}
+		}
+
+		for (pos = offs; pos < offs + len; ) {
+			struct page *page = bvec[pos >> PAGE_SHIFT].bv_page;
+			size_t poff = pos & ~PAGE_MASK;
+			size_t n = min_t(size_t, PAGE_SIZE - poff,
+					 offs + len - pos);
+			size_t copied;
+
+			copied = copy_to_iter(page_address(page) + poff, n,
+					      iter);
+			iocb->ki_pos += copied;
+			result += copied;
+			if (copied < n)
+				GOTO(out_free, rc = -EFAULT);
+			pos += n;
+		}
+	}
+
+out_free:
+	for (i = 0; i < npages && bvec[i].bv_page; i++)
+		__free_page(bvec[i].bv_page);
+	OBD_FREE_PTR_ARRAY(bvec, npages);
+
+	return result > 0 ? result : rc;
+}
+
 ssize_t pcc_file_read_iter(struct kiocb *iocb,
 			   struct iov_iter *iter, bool *cached)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
 	struct pcc_file *pccf = ll_file2pccf(file);
-	unsigned int blockbits = 0, blocksize = 0;
-	pgoff_t start_index, end_index, index;
 	ssize_t result = 0;
+	size_t shorted;
+	loff_t isize;
 	int rc = 0;
 
 	ENTRY;
+	/*
+	 * Direct IO with O_CIPHERTEXT reads the data as stored on the OSTs,
+	 * to the end of the last encryption unit, so do not read the PCC
+	 * copy.  Checked for each read, as O_DIRECT can change.
+	 */
+	if (ll_dio_ciphertext(file)) {
+		*cached = false;
+		RETURN(0);
+	}
 	file->f_ra.ra_pages = 0;
 	if (pccf->pccf_file == NULL) {
 		*cached = false;
@@ -2675,99 +2835,19 @@ ssize_t pcc_file_read_iter(struct kiocb *iocb,
 		GOTO(out_filp, result);
 	}
 
-	/* from this point, we are dealing with an encrypted inode */
-	blockbits = inode->i_blkbits;
-	blocksize = 1 << blockbits;
-	start_index = iocb->ki_pos >> PAGE_SHIFT;
-	if (i_size_read(inode) == 0)
-		end_index = (iocb->ki_pos + (loff_t)iov_iter_count(iter) - 1)
-			>> PAGE_SHIFT;
-	else
-		end_index = (min(iocb->ki_pos + (loff_t)iov_iter_count(iter),
-				 i_size_read(inode)) - 1) >> PAGE_SHIFT;
-
-	/* Proceed to decryption of PCC-RO page cache pages */
-	for (index = start_index; index <= end_index; index++) {
-		struct address_space *mapping;
-		struct folio *folio = NULL;
-		unsigned int offs = 0;
-
-		mapping = file_inode(pccf->pccf_file)->i_mapping;
-		folio = get_folio_grab(mapping, index,
-				       FGP_LOCK | FGP_ACCESSED | FGP_CREAT,
-				       mapping_gfp_mask(mapping));
-		if (IS_ERR_OR_NULL(folio))
-			continue;
-
-		/* vmpage has already been decrypted */
-		if (folio_test_private_2(folio))
-			goto out_pageprivate2;
-
-		if (folio_test_dirty(folio))
-			/* this should not happen with PCC-RO */
-			GOTO(out_pageprivate2, rc = -EIO);
-		if (!folio_test_uptodate(folio)) {
-#ifdef HAVE_AOPS_READ_FOLIO
-			rc = mapping->a_ops->read_folio(pccf->pccf_file,
-							folio);
-#else
-			rc = mapping->a_ops->readpage(pccf->pccf_file,
-						      fpgptr(folio));
-#endif
-			if (rc) {
-				folio_put(folio);
-				continue;
-			}
-			folio_lock(folio);
-			if (!folio_test_uptodate(folio))
-				GOTO(out_pageprivate2, rc = -EIO);
-		}
-
-		while (offs < PAGE_SIZE) {
-			u64 lblk_num = ((u64)folio->index <<
-					(PAGE_SHIFT - blockbits)) +
-				       (offs >> blockbits);
-			unsigned int i;
-
-			/* A zero unit is a hole: leave it as 0s and skip
-			 * it, but keep decrypting the rest of the page.
-			 * The hole can be smaller than a page when
-			 * PAGE_SIZE is larger than LUSTRE_ENCRYPTION_UNIT_SIZE.
-			 */
-			if (is_empty_folio(folio, 0, offs,
-					   LUSTRE_ENCRYPTION_UNIT_SIZE)) {
-				offs += LUSTRE_ENCRYPTION_UNIT_SIZE;
-				continue;
-			}
-
-			for (i = offs;
-			     i < offs + LUSTRE_ENCRYPTION_UNIT_SIZE;
-			     i += blocksize, lblk_num++) {
-				rc = llcrypt_decrypt_block_inplace(inode,
-								fpgptr(folio),
-								   blocksize, i,
-								   lblk_num);
-				if (rc)
-					break;
-			}
-			if (rc)
-				GOTO(out_pageprivate2, rc);
-
-			offs += LUSTRE_ENCRYPTION_UNIT_SIZE;
-		}
-		/* set PagePrivate2 flag so that we know
-		 * this page is now decrypted
-		 */
-		folio_set_private_2(folio);
-
-out_pageprivate2:
-		folio_unlock(folio);
-		folio_put(folio);
-	}
-
-	result = iocb->ki_filp->f_op->read_iter(iocb, iter);
-	if (iocb->ki_pos > i_size_read(inode) && result > 0)
-		result -= iocb->ki_pos - i_size_read(inode);
+	/*
+	 * The PCC copy holds whole encryption units, so it can be longer
+	 * than the clear text.  Do not read past the clear text size, since a
+	 * splice() into a pipe would keep the data read past it.
+	 */
+	isize = i_size_read(inode);
+	if (iocb->ki_pos >= isize)
+		GOTO(out_filp, result = 0);
+	shorted = iov_iter_count(iter);
+	iov_iter_truncate(iter, isize - iocb->ki_pos);
+	shorted -= iov_iter_count(iter);
+	result = pcc_file_read_decrypt(inode, iocb, iter);
+	iov_iter_reexpand(iter, iov_iter_count(iter) + shorted);
 
 out_filp:
 	iocb->ki_filp = file;
@@ -2951,6 +3031,17 @@ ssize_t pcc_file_splice_read(struct file *in_file, loff_t *ppos,
 	ENTRY;
 	in_file->f_ra.ra_pages = 0;
 	if (!pcc_file) {
+		result = do_sys_splice_read(in_file, ppos, pipe,
+					    count, flags);
+		GOTO(out, result);
+	}
+
+	/*
+	 * Splicing the PCC copy of an encrypted file would return its
+	 * ciphertext.  Splice the Lustre file, whose ->read_iter reads the
+	 * PCC copy through pcc_file_read_iter(), which decrypts it.
+	 */
+	if (IS_ENCRYPTED(inode)) {
 		result = do_sys_splice_read(in_file, ppos, pipe,
 					    count, flags);
 		GOTO(out, result);
@@ -3258,6 +3349,15 @@ int pcc_file_mmap(struct file *file, struct vm_area_struct *vma,
 			pcc_file_fallback_set(lli, pccf);
 			GOTO(out, rc);
 		}
+
+		/*
+		 * The PCC copy of an encrypted file holds its ciphertext, and
+		 * only pcc_file_read_iter() decrypts it.  Faults through the
+		 * a_ops of the PCC copy would map the ciphertext, so mmap() an
+		 * encrypted file on the Lustre IO path, which decrypts it.
+		 */
+		if (IS_ENCRYPTED(inode))
+			GOTO(out, rc);
 
 		LASSERT(atomic_read(&pcci->pcci_refcount) > 1);
 
@@ -3851,6 +3951,56 @@ void pcc_create_attach_cleanup(struct super_block *sb,
 	pcc_dataset_put(pca->pca_dataset);
 }
 
+/**
+ * pcc_copy_cache_drop() - drop the Lustre page cache around an attach copy
+ * @inode: encrypted Lustre inode copied into PCC
+ *
+ * The attach copy of an encrypted file reads the Lustre file as ciphertext
+ * (see S_PCCCOPY).  Drop the page cache before the copy, or it would put
+ * the clear text of cached pages into the PCC copy, and after it, or reads
+ * and mmap() faults on the Lustre IO path would return the ciphertext.
+ * A page just read can still be in use by its RPC completion for a moment,
+ * so retry.  A page dirtied by a write is kept, and the attach then fails
+ * on the layout change of that write.
+ */
+static void pcc_copy_cache_drop(struct inode *inode)
+{
+	int rc;
+	int i;
+
+	for (i = 1; ; i++) {
+		rc = invalidate_inode_pages2(inode->i_mapping);
+		if (rc != -EBUSY || i == 5)
+			break;
+		msleep(20);
+	}
+	CDEBUG(D_CACHE, DFID": drop page cache, %d tries: rc = %d\n",
+	       PFID(ll_inode2fid(inode)), i, rc);
+}
+
+/**
+ * pcc_copy_ciphertext_end() - end the ciphertext read of an attach copy
+ * @inode: encrypted Lustre inode copied into PCC
+ *
+ * Stop reading the Lustre file as ciphertext once the copy is done, rather
+ * than at close, and restore the clear text size that ll_merge_attr() saved
+ * in lli_lazysize, as ll_prepare_close() does.
+ */
+static void pcc_copy_ciphertext_end(struct inode *inode)
+{
+	struct ll_inode_info *lli = ll_i2info(inode);
+
+	ll_inode_size_lock(inode);
+	if (IS_PCCCOPY(inode)) {
+		inode->i_flags &= ~S_PCCCOPY;
+		if (lli->lli_attr_valid & OBD_MD_FLLAZYSIZE)
+			i_size_write(inode, lli->lli_lazysize);
+	}
+	ll_inode_size_unlock(inode);
+
+	pcc_copy_cache_drop(inode);
+}
+
 static int pcc_filp_write(struct file *filp, const void *buf, ssize_t count,
 			  loff_t *offset)
 {
@@ -3889,16 +4039,23 @@ static ssize_t pcc_copy_data_buffered(struct file *src, struct file *dst)
 	if (buf == NULL)
 		RETURN(-ENOMEM);
 
+	if (IS_ENCRYPTED(inode)) {
+		inode->i_flags |= S_PCCCOPY;
+		pcc_copy_cache_drop(inode);
+	}
+
 	while (1) {
 		if (signal_pending(current))
 			GOTO(out_free, rc = -EINTR);
 
 		pos = offset;
-		if (inode && IS_ENCRYPTED(inode))
+		if (IS_ENCRYPTED(inode))
 			/* Setting the S_PCCCOPY flag prevents the Lustre file
 			 * from being decrypted in the OSC layer, so that the
-			 * PCC file contains ciphertext data.
-			 * S_PCCCOPY flag is removed in ll_prepare_close().
+			 * PCC file contains ciphertext data.  It is set again
+			 * for each read, as a close or an inode update from
+			 * the MDT can clear it, and pcc_copy_ciphertext_end()
+			 * clears it after the copy.
 			 */
 			inode->i_flags |= S_PCCCOPY;
 		rc2 = kernel_read(src, buf, buf_len, &pos);
@@ -3916,6 +4073,8 @@ static ssize_t pcc_copy_data_buffered(struct file *src, struct file *dst)
 
 	rc = offset;
 out_free:
+	if (IS_ENCRYPTED(inode))
+		pcc_copy_ciphertext_end(inode);
 	OBD_FREE_LARGE(buf, buf_len);
 	RETURN(rc);
 }
@@ -4214,7 +4373,6 @@ static int pcc_attach_data_archive(struct file *file, struct inode *inode,
 	bool direct = false;
 	struct path path;
 	ssize_t ret;
-	int flags = O_WRONLY | O_LARGEFILE;
 	int rc;
 
 	ENTRY;
@@ -4227,14 +4385,7 @@ static int pcc_attach_data_archive(struct file *file, struct inode *inode,
 
 	path.mnt = dataset->pccd_path.mnt;
 	path.dentry = *pcc_dentry;
-	/* If the inode is encrypted, we want the PCC file to be synced to the
-	 * storage. This is necessary as we are going to decrypt the page cache
-	 * pages of the PCC inode later in pcc_file_read_iter(), but still we
-	 * need to keep the ciphertext version on disk.
-	 */
-	if (IS_ENCRYPTED(inode))
-		flags |= O_SYNC;
-	pcc_file = dentry_open(&path, flags, current_cred());
+	pcc_file = dentry_open(&path, O_WRONLY | O_LARGEFILE, current_cred());
 	if (IS_ERR_OR_NULL(pcc_file)) {
 		rc = pcc_file == NULL ? -EINVAL : PTR_ERR(pcc_file);
 		GOTO(out_dentry, rc);

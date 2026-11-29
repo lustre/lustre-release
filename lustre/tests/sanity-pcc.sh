@@ -2522,21 +2522,22 @@ test_21j() {
 		error "file $file is corrupted (1)"
 	fid=$(do_facet $SINGLEAGT lfs path2fid $file | tr -d '[]')
 	lpcc_path=$(lpcc_fid2path $hsm_root $file $fid)
-	do_facet $SINGLEAGT cmp -bl -n 4096 $tmpfile $lpcc_path ||
-		error "file $lpcc_path is corrupted (2)"
+	# the PCC copy must keep the ciphertext after a PCC read
+	do_facet $SINGLEAGT cmp -s -n 4096 $tmpfile $lpcc_path &&
+		error "file $lpcc_path holds clear text (2)"
 
 	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
 		error "failed to PCC-RO detach file $file"
 	do_facet $SINGLEAGT cmp -s -n 4096 $tmpfile $lpcc_path &&
-		error "file $lpcc_path is corrupted (3)"
+		error "file $lpcc_path holds clear text (3)"
 
 	size=$(do_facet $SINGLEAGT stat "--printf=%s" $lpcc_path)
 	[ $size == 8192 ] || error "PCC file $lpcc_path incorrect size $size"
 
 	do_facet $SINGLEAGT cmp -bl $tmpfile $file ||
 		error "file $file is corrupted (4)"
-	do_facet $SINGLEAGT cmp -bl -n 4096 $tmpfile $lpcc_path ||
-		error "file $lpcc_path is corrupted (5)"
+	do_facet $SINGLEAGT cmp -s -n 4096 $tmpfile $lpcc_path &&
+		error "file $lpcc_path holds clear text (5)"
 
 	do_facet $SINGLEAGT cp $tmpfile ${file}_2
 	do_facet $SINGLEAGT $LFS getstripe ${file}_2
