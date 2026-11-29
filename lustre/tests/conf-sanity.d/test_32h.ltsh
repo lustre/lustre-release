@@ -1,0 +1,36 @@
+# ---
+# summary: pool quota upgrade test
+# commit:
+#   - '74a5b9efaaec ("LU-14853 tests: conf-sanity/32 upgrade 2.14/2.15 images")'
+# description: >
+#   For the 2.15 images, add the OST pool of the image again.  Check the
+#   pool quota limit and usage, that a write over the limit gets -EDQUOT,
+#   and the pool of the image file.
+# keywords: [upgrade, quota, pool]
+# duration: 94
+# start: stopped
+# requires:
+#   mds1_version: v2_13_53-128-g09f9fb3211cd
+#   client_version: v2_13_53-128-g09f9fb3211cd
+#   reason: OST pool quotas
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32h() {
+	local tarballs
+	local tarball
+	local found=false
+	local rc=0
+
+	t32_check
+	for tarball in $tarballs; do
+		[[ $tarball =~ "2_15" ]] ||
+			{ echo "skip $(basename $tarball)"; continue; }
+		found=true
+		pool_quota_upgrade=yes t32_test $tarball writeconf ||
+			rc=$?
+	done
+	$found || skip "no 2_15 $mds1_FSTYPE image"
+	return $rc
+}

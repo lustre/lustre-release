@@ -1,0 +1,38 @@
+# ---
+# summary: fscrypt data encryption upgrade test
+# commit:
+#   - '74a5b9efaaec ("LU-14853 tests: conf-sanity/32 upgrade 2.14/2.15 images")'
+# description: >
+#   For the 2.15 ldiskfs image, check that the encrypted files cannot be
+#   read before their directory is unlocked with the passphrase saved in
+#   the image, and can be after.
+# keywords: [upgrade, sec, fscrypt]
+# duration: 81
+# start: stopped
+# requires:
+#   mds1_version: v2_13_54-184-ga71586d4ee8d
+#   mds1_fstype: ldiskfs
+#   client_version: v2_13_54-184-ga71586d4ee8d
+#   tools: [fscrypt]
+#   reason: fscrypt data encryption
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32i() {
+	local tarballs
+	local tarball
+	local found=false
+	local rc=0
+
+	t32_check
+	for tarball in $tarballs; do
+		[[ $tarball =~ "2_15" && $tarball =~ "ldiskfs" ]] ||
+			{ echo "skip $(basename $tarball)"; continue; }
+		found=true
+		fscrypt_data_upgrade=yes t32_test $tarball writeconf ||
+			rc=$?
+	done
+	$found || skip "no 2_15 ldiskfs image"
+	return $rc
+}

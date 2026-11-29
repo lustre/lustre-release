@@ -1,0 +1,36 @@
+# ---
+# summary: pfl upgrade test
+# commit:
+#   - 'f2143c0790bb ("LU-11643 tests: add new images and tests for upgrade tests")'
+# description: >
+#   For the 2.10 images, check the layout of the PFL file and write to
+#   it, and enable project quota on the targets and check the project
+#   quota of the image.
+# keywords: [upgrade, pfl, quota]
+# duration: 82
+# start: stopped
+# requires:
+#   mds1_version: v2_9_55-45-g04fb37c5d931
+#   client_version: v2_9_55-45-g04fb37c5d931
+#   reason: PFL and project quota
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32f() {
+	local tarballs
+	local tarball
+	local found=false
+	local rc=0
+
+	t32_check
+	for tarball in $tarballs; do
+		[[ "$tarball" =~ "2_10" ]] ||
+			{ echo "skip $(basename $tarball)"; continue; }
+		found=true
+		pfl_upgrade=yes project_quota_upgrade=yes \
+		t32_test $tarball writeconf || rc=$?
+	done
+	$found || skip "no 2_10 $mds1_FSTYPE image"
+	return $rc
+}

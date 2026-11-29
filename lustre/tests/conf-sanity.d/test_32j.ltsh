@@ -1,0 +1,37 @@
+# ---
+# summary: fscrypt filename encryption upgrade test
+# commit:
+#   - '74a5b9efaaec ("LU-14853 tests: conf-sanity/32 upgrade 2.14/2.15 images")'
+# description: >
+#   For the 2.15 ldiskfs image, check that the names in the encrypted
+#   directory are hidden before it is unlocked, and shown after.
+# keywords: [upgrade, sec, fscrypt]
+# duration: 82
+# start: stopped
+# requires:
+#   mds1_version: v2_14_56-97-g4231fab66eab
+#   mds1_fstype: ldiskfs
+#   client_version: v2_14_56-97-g4231fab66eab
+#   tools: [fscrypt]
+#   reason: fscrypt filename encryption
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32j() {
+	local tarballs
+	local tarball
+	local found=false
+	local rc=0
+
+	t32_check
+	for tarball in $tarballs; do
+		[[ $tarball =~ "2_15" && $tarball =~ "ldiskfs" ]] ||
+			{ echo "skip $(basename $tarball)"; continue; }
+		found=true
+		fscrypt_name_upgrade=yes t32_test $tarball writeconf ||
+			rc=$?
+	done
+	$found || skip "no 2_15 ldiskfs image"
+	return $rc
+}

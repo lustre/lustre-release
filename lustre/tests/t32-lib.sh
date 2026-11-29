@@ -191,7 +191,7 @@ t32_newtarball() {
 
 	############
 	# fscrypt file data #
-	if (( $MDS1_VERSION >= $(version_code 2.13.55) )) &&
+	if (( MDS1_VERSION >= $(version_code v2_13_54-184-ga71586d4ee8d) )) &&
 		which fscrypt; then
 		local fscrypt_data_pass=$target_dir/fscrypt_data_pass
 		local fscrypt_data_dir=$target_dir/fscrypt_data_dir
@@ -239,7 +239,7 @@ t32_newtarball() {
 
 	############
 	# fscrypt file name #
-	if (( $MDS1_VERSION >= $(version_code 2.14.57) )) &&
+	if (( MDS1_VERSION >= $(version_code v2_14_56-97-g4231fab66eab) )) &&
 		which fscrypt; then
 		local fscrypt_name_pass=$target_dir/fscrypt_name_pass
 		local fscrypt_name_dir=$target_dir/fscrypt_name_dir
@@ -1633,7 +1633,8 @@ t32_test() {
 			fscrypt_data_dir=$tmp/mnt/lustre/fscrypt_data_dir
 			fscrypt_data_pass=$tmp/mnt/lustre/fscrypt_data_pass
 		fi
-		if (( $MDS1_VERSION >= $(version_code 2.13.55) )) &&
+		if (( MDS1_VERSION >=
+		      $(version_code v2_13_54-184-ga71586d4ee8d) )) &&
 			which fscrypt && [[ -s $fscrypt_data_pass ]]; then
 
 			yes | fscrypt setup --force --verbose ||
@@ -1672,7 +1673,8 @@ t32_test() {
 			fscrypt_name_dir=$tmp/mnt/lustre/fscrypt_name_dir
 			fscrypt_name_pass=$tmp/mnt/lustre/fscrypt_name_pass
 		fi
-		if (( $MDS1_VERSION >= $(version_code 2.14.57) )) &&
+		if (( MDS1_VERSION >=
+		      $(version_code v2_14_56-97-g4231fab66eab) )) &&
 			which fscrypt && [[ -s $fscrypt_name_pass ]]; then
 
 			local unlock_status=$(fscrypt status $fscrypt_name_dir |

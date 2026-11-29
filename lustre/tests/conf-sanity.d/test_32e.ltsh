@@ -1,0 +1,36 @@
+# ---
+# summary: dom upgrade test
+# commit:
+#   - 'a7625cd2f37a ("LU-3285 test: add Data-on-MDT tests and fixes")'
+#   - 'f51d4361d926 ("LU-10435 tests: add version check to conf-sanity test 32e")'
+# description: >
+#   For the 2.9 images, create a DoM file on the upgraded filesystem,
+#   write to it and check its size, and set dom_stripesize persistently.
+# keywords: [upgrade, dom]
+# duration: 64
+# start: stopped
+# requires:
+#   mds1_version: v2_10_55-30-g3cbe63e72c83
+#   client_version: v2_10_55-30-g3cbe63e72c83
+#   reason: Data-on-MDT
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32e() {
+	local tarballs
+	local tarball
+	local found=false
+	local rc=0
+
+	t32_check
+	for tarball in $tarballs; do
+		[[ "$tarball" =~ "2_9" ]] ||
+			{ echo "skip $(basename $tarball)"; continue; }
+		found=true
+		banner "testing $tarball upgrade with DoM"
+		dom_upgrade=yes t32_test $tarball writeconf || rc=$?
+	done
+	$found || skip "no 2_9 $mds1_FSTYPE image"
+	return $rc
+}

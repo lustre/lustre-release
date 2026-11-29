@@ -1,0 +1,35 @@
+# ---
+# summary: flr/dom upgrade test
+# commit:
+#   - 'f2143c0790bb ("LU-11643 tests: add new images and tests for upgrade tests")'
+# description: >
+#   For the 2.12 images, check that the FLR file has two mirrors and that
+#   the DoM file has its MDT component and size.
+# keywords: [upgrade, flr, dom]
+# duration: 73
+# start: stopped
+# requires:
+#   mds1_version: v2_10_55-119-g7d33c7714a43
+#   client_version: v2_10_55-119-g7d33c7714a43
+#   reason: FLR and DoM
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32g() {
+	local tarballs
+	local tarball
+	local found=false
+	local rc=0
+
+	t32_check
+	for tarball in $tarballs; do
+		[[ $tarball =~ "2_12" ]] ||
+			{ echo "skip $(basename $tarball)"; continue; }
+		found=true
+		flr_upgrade=yes dom_new_upgrade=yes \
+		t32_test $tarball writeconf || rc=$?
+	done
+	$found || skip "no 2_12 $mds1_FSTYPE image"
+	return $rc
+}
