@@ -49,7 +49,7 @@ TBD Whamcloud
          Vanilla
          -------
          vanilla linux 7.0.8   (ldiskfs)
-         vanilla linux 6.18.22 (ZFS + ldiskfs)
+         vanilla linux 6.18.65 (ZFS + ldiskfs)
          vanilla linux 6.12.95 (ZFS + ldiskfs)
          vanilla linux 6.6.13  (ZFS + ldiskfs)
          vanilla linux 6.1.36  (ZFS + ldiskfs)
@@ -119,7 +119,7 @@ TBD Whamcloud
          -------
          7.0.8                 (vanilla kernel.org)
          6.19.12               (vanilla kernel.org)
-         6.18.22               (vanilla kernel.org)
+         6.18.65               (vanilla kernel.org)
          6.17.6                (vanilla kernel.org)
          6.16.1                (vanilla kernel.org)
          6.15.6                (vanilla kernel.org)
