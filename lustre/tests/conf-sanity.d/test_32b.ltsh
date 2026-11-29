@@ -1,0 +1,29 @@
+# ---
+# summary: Upgrade with writeconf
+# commit:
+#   - '3c1c462399ee ("LU-1943 tests: Refresh conf-sanity 32[ab]")'
+#   - 'a1e6e75a8288 ("LU-12846 tests: verify orphan upgrade compatibilty")'
+#   - '4be1f7995f06 ("LU-15506 tests: fix sha1sum error for disk images with multiple mdts")'
+# description: >
+#   Mount each upgrade image with writeconf and quotas enabled.  Check the
+#   quota limits and usage, the file list, the sha1sums of the image files,
+#   their large xattr, and that parameters can be set persistently.
+# keywords: [upgrade, mgs, quota]
+# duration: 80
+# start: stopped
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32b() {
+	local tarballs
+	local tarball
+	local rc=0
+
+	t32_check $SLOW
+	for tarball in $tarballs; do
+		banner "testing $tarball upgrade with writeconf"
+		t32_test $tarball writeconf || rc=$?
+	done
+	return $rc
+}

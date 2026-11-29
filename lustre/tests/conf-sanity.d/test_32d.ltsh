@@ -1,0 +1,27 @@
+# ---
+# summary: convert filter_fid upgrade test
+# commit:
+#   - '5bd666d45ab6 ("LU-3335 scrub: convert filter_fid_old to LMA")'
+# description: >
+#   Mount each upgrade image without writeconf.  For an image made before
+#   2.3.64, OI scrub on OST0000 must convert the old filter_fid xattrs of
+#   its objects.
+# keywords: [upgrade, scrub, osd-ldiskfs]
+# duration: 156
+# start: stopped
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32d() {
+	local tarballs
+	local tarball
+	local rc=0
+
+	t32_check $SLOW
+	for tarball in $tarballs; do
+		banner "testing $tarball with filter_fid upgrade"
+		ff_convert=yes t32_test $tarball || rc=$?
+	done
+	return $rc
+}

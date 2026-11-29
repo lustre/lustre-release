@@ -1,0 +1,31 @@
+# ---
+# summary: dne upgrade test
+# commit:
+#   - '71bdcf99d7ab ("LU-1187 tests: Add DNE tests to conf sanity.")'
+#   - 'c2b82ef8a12e ("LU-3534 tests: a few tests cases for async update.")'
+#   - '4be1f7995f06 ("LU-15506 tests: fix sha1sum error for disk images with multiple mdts")'
+# description: >
+#   Mount each upgrade image with writeconf.  Add an MDT to an image with
+#   one, and copy the image files into a new striped directory, or for an
+#   image with more MDTs move its remote_dir and striped_dir_old there.
+#   Check their sha1sums, and migrate the directories to MDT0001 and back.
+# keywords: [upgrade, dne, migrate]
+# duration: 85
+# start: stopped
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32c() {
+	local tarballs
+	local tarball
+	local rc=0
+
+	t32_check $SLOW
+	for tarball in $tarballs; do
+		banner "testing $tarball upgrade with DNE"
+		load_modules
+		dne_upgrade=yes t32_test $tarball writeconf || rc=$?
+	done
+	return $rc
+}

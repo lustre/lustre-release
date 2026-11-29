@@ -1,0 +1,29 @@
+# ---
+# summary: Upgrade (not live)
+# commit:
+#   - '3c1c462399ee ("LU-1943 tests: Refresh conf-sanity 32[ab]")'
+#   - 'a1e6e75a8288 ("LU-12846 tests: verify orphan upgrade compatibilty")'
+# description: >
+#   Mount the targets of each upgrade image without writeconf, after
+#   replace_nids, mount a client and wait for the MDT orphan cleanup.  Then
+#   reload the modules and mount the MDT again, to check that the upgrade
+#   left no flag on it.
+# keywords: [upgrade, mgs, mdt]
+# duration: 157
+# start: stopped
+# modifies: [debug, mount, tunables]
+# observes: []
+# ...
+
+test_32a() {
+	local tarballs
+	local tarball
+	local rc=0
+
+	t32_check $SLOW
+	for tarball in $tarballs; do
+		banner "testing $tarball upgrade"
+		t32_test $tarball || rc=$?
+	done
+	return $rc
+}

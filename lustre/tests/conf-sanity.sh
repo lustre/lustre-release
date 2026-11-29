@@ -1331,63 +1331,6 @@ test_32newtarball() {
 }
 # run_test 32newtarball "Create new test_32 disk image tarball for this version"
 
-test_32a() {
-	local tarballs
-	local tarball
-	local rc=0
-
-	t32_check $SLOW
-	for tarball in $tarballs; do
-		banner "testing $tarball upgrade"
-		t32_test $tarball || let "rc += $?"
-	done
-	return $rc
-}
-run_test 32a "Upgrade (not live)"
-
-test_32b() {
-	local tarballs
-	local tarball
-	local rc=0
-
-	t32_check $SLOW
-	for tarball in $tarballs; do
-		banner "testing $tarball upgrade with writeconf"
-		t32_test $tarball writeconf || let "rc += $?"
-	done
-	return $rc
-}
-run_test 32b "Upgrade with writeconf"
-
-test_32c() {
-	local tarballs
-	local tarball
-	local rc=0
-
-	t32_check $SLOW
-	for tarball in $tarballs; do
-		banner "testing $tarball upgrade with DNE"
-		load_modules
-		dne_upgrade=yes t32_test $tarball writeconf || rc=$?
-	done
-	return $rc
-}
-run_test 32c "dne upgrade test"
-
-test_32d() {
-	local tarballs
-	local tarball
-	local rc=0
-
-	t32_check $SLOW
-	for tarball in $tarballs; do
-		banner "testing $tarball with filter_fid upgrade"
-		ff_convert=yes t32_test $tarball || rc=$?
-	done
-	return $rc
-}
-run_test 32d "convert filter_fid upgrade test"
-
 test_32e() {
 	[[ "$MDS1_VERSION" -ge $(version_code 2.10.56) ]] ||
 		skip "Need MDS version at least 2.10.56"
