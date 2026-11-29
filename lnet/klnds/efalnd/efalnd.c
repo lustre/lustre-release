@@ -189,6 +189,23 @@ kefalnd_errno_to_efa_status(int status)
 	}
 }
 
+static inline struct kefa_conn *
+kefalnd_get_conn_from_tx(struct kefa_tx *tx)
+{
+	struct kefa_conn *conn = tx->conn;
+
+	if (!conn) {
+		CERROR("TX[%p] received bad conn[%p], type[%s]", tx, conn,
+		       kefalnd_msgtype2str(tx->type));
+
+		return NULL;
+	}
+
+	kefalnd_conn_incref(conn);
+
+	return conn;
+}
+
 static unsigned int
 kefalnd_get_dev_prio(struct lnet_ni *ni, struct lnet_device_id *dev_id)
 {
@@ -855,18 +872,22 @@ kefalnd_set_sync_data(struct kefa_tx *tx, u64 cookie)
 static void
 kefalnd_send_sync_msg(struct kefa_tx *tx)
 {
+	struct kefa_conn *conn = kefalnd_get_conn_from_tx(tx);
+
+	LASSERT(conn);
 	LASSERT(tx->type == EFALND_MSG_PUTR_DONE ||
 		tx->type == EFALND_MSG_GETR_DONE);
 
 	CDEBUG(D_NET, "Sending last ctrl for TX type[%s] from[%s] to[%s]\n",
 	       kefalnd_msgtype2str(tx->type),
-	       libcfs_nidstr(&tx->conn->local_nid),
-	       libcfs_nidstr(&tx->conn->remote_nid));
+	       libcfs_nidstr(&conn->local_nid),
+	       libcfs_nidstr(&conn->remote_nid));
 
 	tx->send_sync = false;
-	kefalnd_init_comp_message(tx->conn, tx, tx->type, tx->status,
-				  tx->cookie);
-	kefalnd_launch_tx(tx->conn, tx);
+	kefalnd_init_comp_message(conn, tx, tx->type, tx->status, tx->cookie);
+	kefalnd_launch_tx(conn, tx);
+
+	kefalnd_conn_decref(conn);
 }
 
 void
@@ -1577,24 +1598,20 @@ kefalnd_tx_complete(struct kefa_ni *efa_ni, struct ib_wc *wc)
 		return;
 	}
 
-	conn = tx->conn;
-	if (!conn) {
-		CERROR("TX[%p] received bad conn[%p], type[%s]", tx, conn,
-		       kefalnd_msgtype2str(tx->type));
-
+	conn = kefalnd_get_conn_from_tx(tx);
+	if (!conn)
 		return;
-	}
 
 	if (atomic_read(&tx->ref_cnt) <= 0) {
 		EFA_DEV_ERR(efa_ni->efa_dev,
 			    "received completion on free TX\n");
-		return;
+		goto out;
 	}
 
 	if (wc->opcode == IB_WC_REG_MR) {
 		if (wc->status == IB_WC_SUCCESS) {
 			tx->fmr->state = KEFA_FMR_ACTIVE;
-			kefalnd_launch_tx(tx->conn, tx);
+			kefalnd_launch_tx(conn, tx);
 		} else {
 			EFA_DEV_ERR(efa_ni->efa_dev,
 				    "QP[%u] received FRWR[0x%x] completion with err[%u] vendor[%u]\n",
@@ -1619,6 +1636,9 @@ kefalnd_tx_complete(struct kefa_ni *efa_ni, struct ib_wc *wc)
 
 	if (atomic_dec_and_test(&tx->ref_cnt))
 		kefalnd_tx_done(tx);
+
+out:
+	kefalnd_conn_decref(conn);
 }
 
 static void
@@ -1655,7 +1675,8 @@ kefalnd_handle_getr_ack(struct kefa_ni *efa_ni,
 	if (!tx)
 		return -EINVAL;
 
-	conn = tx->conn;
+	conn = kefalnd_get_conn_from_tx(tx);
+	LASSERT(conn);
 
 	nob = getr_ack->rdma_desc.nob;
 	lnet_set_reply_msg_len(efa_ni->lnet_ni, tx->lntmsg[1], nob);
@@ -1682,6 +1703,7 @@ kefalnd_handle_getr_ack(struct kefa_ni *efa_ni,
 	if (atomic_dec_and_test(&tx->ref_cnt))
 		kefalnd_tx_done(tx);
 
+	kefalnd_conn_decref(conn);
 	return 0;
 }
 
