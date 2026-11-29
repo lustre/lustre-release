@@ -1550,6 +1550,19 @@ static int lod_xattr_get(const struct lu_env *env, struct dt_object *dt,
 			if (rc != sizeof(*lmv1))
 				RETURN(rc = rc > 0 ? -EINVAL : rc);
 
+			/* fail_val is the top byte of the hash flags << 16 |
+			 * migrate offset, only the LMV returned is changed
+			 */
+			if (CFS_FAIL_CHECK(OBD_FAIL_MIGRATE_BAD_OFFSET)) {
+				lmv1->lmv_hash_type |= cpu_to_le32(
+					((__u32)cfs_fail_val << 8) &
+					LMV_HASH_FLAG_LAYOUT_CHANGE);
+				lmv1->lmv_migrate_offset =
+					cpu_to_le32(cfs_fail_val & 0xffff);
+				lmv1->lmv_migrate_hash = lmv1->lmv_hash_type &
+					cpu_to_le32(LMV_HASH_TYPE_MASK);
+			}
+
 			rc1 = lod_load_lmv_shards(env, lod_dt_obj(dt),
 						  buf, false);
 		}
@@ -8768,12 +8781,17 @@ static int lod_dir_layout_check(const struct lu_env *env,
 	}
 
 	lum_stripe_count = le32_to_cpu(lum->lum_stripe_count);
-	lum_num_objs = lmv_foreign_to_md_stripes(lum_len);
+	if (le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC_SPECIFIC)
+		lum_num_objs = lmv_foreign_to_md_stripes(lum_len);
+	else
+		lum_num_objs = 0;
 
 	if (lmv_hash_is_migrating(lo->ldo_dir_hash_type))
 		lum_stripe_count = lo->ldo_dir_migrate_offset;
 
-	if (lum_num_objs > lum_stripe_count)
+	/* the migrate offset is from disk, it may not fit ldo_stripe[] */
+	if (lum_num_objs > lum_stripe_count ||
+	    lum_num_objs > lo->ldo_dir_stripe_count)
 		RETURN(-EINVAL);
 
 	for (i = 0; i < lum_num_objs; i++) {
@@ -8781,6 +8799,10 @@ static int lod_dir_layout_check(const struct lu_env *env,
 		struct dt_object *stripe_obj = lo->ldo_stripe[i];
 		__u32 lum_mds_idx, dt_mds_idx;
 		int type = LU_SEQ_RANGE_MDT;
+
+		/* the stripe FID on disk was bad, see lod_parse_dir_striping */
+		if (!stripe_obj)
+			RETURN(-EBADF);
 
 		lum_mds_idx = le32_to_cpu(stripe_desc->lum_mds);
 		rc = lod_fld_lookup(env, ld, lu_object_fid(&stripe_obj->do_lu),
@@ -10366,8 +10388,10 @@ static int lod_dir_declare_layout_shrink(const struct lu_env *env,
 	lmv_buf->lb_len = sizeof(info->lti_lmv.lmv_md_v1);
 
 	final_stripe_count = le32_to_cpu(lmu->lum_stripe_count);
-	LASSERT(final_stripe_count &&
-		final_stripe_count < lo->ldo_dir_stripe_count);
+	/* checked by the MDT against the on-disk LMV */
+	if (unlikely(!final_stripe_count ||
+		     final_stripe_count >= lo->ldo_dir_stripe_count))
+		return -EINVAL;
 
 	for (i = 0; i < lo->ldo_dir_stripe_count; i++) {
 		dto = lo->ldo_stripe[i];

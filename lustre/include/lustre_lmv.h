@@ -494,8 +494,7 @@ static inline bool lmv_is_sane2(const struct lmv_mds_md_v1 *lmv)
 		goto insane;
 
 	stripe_count = le32_to_cpu(lmv->lmv_stripe_count);
-	if (stripe_count == 0 || stripe_count > LMV_MAX_STRIPE_COUNT ||
-	    stripe_count < LMV_OVERSTRIPE_COUNT_MAX)
+	if (stripe_count <= 0 || stripe_count > LMV_MAX_STRIPE_COUNT)
 		goto insane;
 
 	if (!lmv_is_sane_hash_type(le32_to_cpu(lmv->lmv_hash_type)))
@@ -519,6 +518,14 @@ static inline bool lmv_is_sane(const struct lmv_mds_md_v1 *lmv)
 	}
 
 	return true;
+}
+
+/* lmv_is_sane_layout_change() for an LMV in disk byte order */
+static inline bool lmv_is_sane_migrate_offset(const struct lmv_mds_md_v1 *lmv)
+{
+	return lmv_is_sane_layout_change(le32_to_cpu(lmv->lmv_hash_type),
+					 le32_to_cpu(lmv->lmv_stripe_count),
+					 le32_to_cpu(lmv->lmv_migrate_offset));
 }
 
 static inline bool lmv_is_splitting(const struct lmv_mds_md_v1 *lmv)

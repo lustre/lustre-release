@@ -1,0 +1,69 @@
+# ---
+# summary: MDS handles bad migrate offset of striped directory
+# jira: LU-21256
+# description: >
+#   When a directory migration is finished, the MDS shrinks the layout to
+#   the stripe count given by its migrate offset, and a resumed migration
+#   is checked against the stripes up to it.  An offset that does not fit
+#   the stripe count of the LMV on the MDT was not handled correctly.
+#   Fault injection makes the MDS return such an LMV, without changing
+#   it on disk.  Both requests must fail with an error, and the directory
+#   must be usable again once the fault is cleared.
+# keywords: [lod, mdd, mdt, dne, migrate]
+# duration: 15
+# modifies: [fail_loc, mount]
+# observes: []
+# requires:
+#   mdtcount: 2
+#   mds1_version: 2.17.62.64
+#   reason: check of the migrate offset on the MDS
+# ...
+
+test_300ib() {
+	local dir=$DIR/$tdir/striped
+	local nfiles=5
+
+	$LFS mkdir -i 0 -c 1 $DIR/$tdir || error "mkdir $tdir failed"
+	$LFS mkdir -i 0 -c $MDSCOUNT -H fnv_1a_64 $dir ||
+		error "mkdir $dir failed"
+	createmany -o $dir/f- $nfiles || error "create files failed"
+
+	# drop the cached layout, so the client gets the bad one.  While a
+	# layout is cached, a reloaded one with the same layout version is
+	# rejected as a mismatch.
+	remount_client $MOUNT
+	stack_trap "remount_client $MOUNT"
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0"
+
+	# a migrating layout whose migrate offset is its stripe count, so the
+	# migration has no source stripe.  fail_val is the top byte of the
+	# hash flags << 16 | migrate offset, 0x80 is LMV_HASH_FLAG_MIGRATION.
+	#define OBD_FAIL_MIGRATE_BAD_OFFSET	0x1808
+	do_facet mds1 $LCTL set_param fail_loc=0x1808 \
+		fail_val=$((0x80 << 16 | MDSCOUNT)) ||
+		error "set fail_loc failed"
+
+	# finish the migration as "lfs migrate -m" does: setxattr of an
+	# LMV_USER_MAGIC lmv_user_md for $MDSCOUNT stripes on any MDT
+	local lum=0xd00cd30c$(printf "%02x" $MDSCOUNT)000000ffffffff
+
+	lum+=$(printf "%072d" 0)
+	setfattr -n trusted.lmv -v $lum $dir &&
+		error "finish migration with bad offset should fail"
+
+	# resume the migration to the stripe count given by the offset
+	$LFS migrate -m 0 -c $MDSCOUNT $dir &&
+		error "resume migration with bad offset should fail"
+
+	# the layout on the MDT is used again once the fault is cleared
+	do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0
+	remount_client $MOUNT
+
+	local count=$($LFS getdirstripe -c $dir)
+
+	(( count == MDSCOUNT )) ||
+		error "$dir has $count stripes, not $MDSCOUNT"
+	count=$(ls $dir | wc -l)
+	(( count == nfiles )) || error "ls $dir found $count != $nfiles files"
+	touch $dir/$tfile || error "touch $tfile failed"
+}

@@ -4954,6 +4954,17 @@ static int mdd_migrate_cmd_check(const struct lu_env *env, struct mdd_device *md
 	lmv_hash_type = lmv->lmv_hash_type & cpu_to_le32(LMV_HASH_TYPE_MASK);
 
 	if (lmv_is_migrating(lmv)) {
+		/* the layout check uses the offset to index the stripes */
+		if (!lmv_is_sane_migrate_offset(lmv)) {
+			rc = -EBADF;
+			CERROR("%s: '"DNAME"' bad migrate offset %u for %u stripes: rc = %d\n",
+			       mdd2obd_dev(mdd)->obd_name,
+			       encode_fn_luname(lname),
+			       le32_to_cpu(lmv->lmv_migrate_offset),
+			       le32_to_cpu(lmv->lmv_stripe_count), rc);
+			RETURN(rc);
+		}
+
 		if (lum_stripe_count != lmv->lmv_migrate_offset ||
 		    lum->lum_stripe_offset != lmv->lmv_master_mdt_index ||
 		    (lum_hash_type && lum_hash_type != lmv_hash_type)) {
@@ -5406,8 +5417,9 @@ int mdd_dir_layout_shrink(const struct lu_env *env,
 		lmu->lum_stripe_count = cpu_to_le32(1);
 
 	/* these were checked in MDT */
-	LASSERT(le32_to_cpu(lmu->lum_stripe_count) <
-		le32_to_cpu(lmv->lmv_stripe_count));
+	if (unlikely(le32_to_cpu(lmu->lum_stripe_count) >=
+		     le32_to_cpu(lmv->lmv_stripe_count)))
+		GOTO(out_lmv, rc = -EINVAL);
 	LASSERT(!lmv_is_splitting(lmv));
 	LASSERT(lmv_is_migrating(lmv) || lmv_is_merging(lmv));
 

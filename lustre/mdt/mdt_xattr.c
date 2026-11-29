@@ -457,6 +457,16 @@ int mdt_dir_layout_update(struct mdt_thread_info *info)
 		lum_stripe_count = cpu_to_le32(1);
 
 	if (lmv_is_migrating(lmv)) {
+		/* the layout is shrunk to the migrate offset */
+		if (!lmv_is_sane_migrate_offset(lmv)) {
+			rc = -EBADF;
+			CERROR("%s: "DFID" bad migrate offset %u for %u stripes: rc = %d\n",
+			       mdt_obd_name(mdt), PFID(rr->rr_fid1),
+			       le32_to_cpu(lmv->lmv_migrate_offset),
+			       le32_to_cpu(lmv->lmv_stripe_count), rc);
+			GOTO(unlock_obj, rc);
+		}
+
 		if (lmv->lmv_migrate_offset != lum_stripe_count) {
 			CERROR("%s: "DFID" migrate mdt count mismatch %u != %u\n",
 				mdt_obd_name(info->mti_mdt), PFID(rr->rr_fid1),
@@ -469,7 +479,7 @@ int mdt_dir_layout_update(struct mdt_thread_info *info)
 		 * directory.
 		 */
 
-		if (lum_stripe_count > 1 &&
+		if (le32_to_cpu(lum_stripe_count) > 1 &&
 		    (lmu->lum_hash_type & cpu_to_le32(LMV_HASH_TYPE_MASK)) &&
 		    (lmu->lum_hash_type & cpu_to_le32(LMV_HASH_TYPE_MASK)) !=
 		    (lmv->lmv_hash_type & cpu_to_le32(LMV_HASH_TYPE_MASK))) {
@@ -527,7 +537,8 @@ int mdt_dir_layout_update(struct mdt_thread_info *info)
 			GOTO(unlock_obj, rc = -EINVAL);
 		}
 
-		if (lum_stripe_count < lmv->lmv_stripe_count)
+		if (le32_to_cpu(lum_stripe_count) <
+		    le32_to_cpu(lmv->lmv_stripe_count))
 			shrink = true;
 	}
 
@@ -540,7 +551,7 @@ int mdt_dir_layout_update(struct mdt_thread_info *info)
 		struct lu_buf *buf = &info->mti_buf;
 		u32 version = le32_to_cpu(lmv->lmv_layout_version);
 
-		lmv->lmv_hash_type &= ~LMV_HASH_FLAG_LAYOUT_CHANGE;
+		lmv->lmv_hash_type &= cpu_to_le32(~LMV_HASH_FLAG_LAYOUT_CHANGE);
 		lmv->lmv_layout_version = cpu_to_le32(++version);
 		lmv->lmv_migrate_offset = 0;
 		lmv->lmv_migrate_hash = 0;
