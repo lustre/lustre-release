@@ -1207,7 +1207,7 @@ echo_md_dir_stripe_choose(const struct lu_env *env, struct echo_device *ed,
 	struct md_attr		*ma = &info->eti_ma;
 	struct lmv_mds_md_v1	*lmv;
 	struct lu_device        *ld = ed->ed_next;
-	unsigned int		idx;
+	int			idx;
 	struct lu_name		tmp_ln_name;
 	struct lu_fid		stripe_fid;
 	struct lu_object	*stripe_obj;
@@ -1250,8 +1250,9 @@ echo_md_dir_stripe_choose(const struct lu_env *env, struct echo_device *ed,
 
 	idx = lmv_name_to_stripe_index(lmv, tmp_ln_name.ln_name,
 				       tmp_ln_name.ln_namelen);
+	if (idx < 0)
+		return idx;
 
-	LASSERT(idx < le32_to_cpu(lmv->lmv_stripe_count));
 	fid_le_to_cpu(&stripe_fid, &lmv->lmv_stripe_fids[idx]);
 
 	stripe_obj = lu_object_find_at(env, &ed->ed_cl.cd_lu_dev, &stripe_fid,

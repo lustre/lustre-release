@@ -306,6 +306,34 @@ lmv_hash_crush(unsigned int count, const char *name, int namelen, bool crush2)
 	return idx;
 }
 
+/**
+ * lmv_is_sane_layout_change() - check the migrate offset of a dir layout
+ * @hash_type: LMV hash type and flags
+ * @stripe_count: stripe count of the whole layout
+ * @migrate_offset: target stripe count of a migration, stripe count before
+ *	split or after merge, see __lmv_name_to_stripe_index()
+ *
+ * The LMV comes from disk or from the MDS, so it may be corrupt.  Names
+ * are hashed over @migrate_offset stripes, or over the source stripes of
+ * a migration, so there must be at least one stripe in each layout.
+ *
+ * Return: true if the layout is not changing, or @migrate_offset fits
+ * @stripe_count.
+ */
+static inline bool lmv_is_sane_layout_change(__u32 hash_type,
+					     __u32 stripe_count,
+					     __u32 migrate_offset)
+{
+	if (lmv_hash_is_migrating(hash_type))
+		return migrate_offset > 0 && migrate_offset < stripe_count;
+
+	/* merge may keep the stripe count and only change the hash type */
+	if (lmv_hash_is_restriping(hash_type))
+		return migrate_offset > 0 && migrate_offset <= stripe_count;
+
+	return true;
+}
+
 /* directory layout may change in three ways:
  * 1. directory migration, in its LMV source stripes are appended after
  *    target stripes, \a migrate_hash is source hash type, \a migrate_offset is
@@ -325,7 +353,10 @@ __lmv_name_to_stripe_index(__u32 hash_type, __u32 stripe_count,
 	int stripe_index = 0;
 
 	LASSERT(namelen > 0);
-	LASSERT(stripe_count > 0);
+
+	if (stripe_count == 0 ||
+	    !lmv_is_sane_layout_change(hash_type, stripe_count, migrate_offset))
+		return -EBADFD;
 
 	if (lmv_hash_is_splitting(hash_type)) {
 		if (!new_layout) {

@@ -1,0 +1,104 @@
+# ---
+# summary: client handles bad migrate offset of striped directory
+# jira: LU-21256
+# description: >
+#   The client hashes a name over the stripes given by the migrate offset
+#   of a migrating, splitting or merging directory.  An offset that does
+#   not fit the stripe count of the LMV from the MDS was not handled
+#   correctly.  The client must treat such a directory like one with an
+#   unknown hash type: names are found on any stripe, create fails.  Once
+#   the good layout is reloaded from the MDS, create works again.
+# keywords: [lmv, dne, migrate]
+# duration: 15
+# modifies: [fail_loc, mount]
+# observes: []
+# requires:
+#   mdtcount: 2
+#   reason: striped directory
+# ...
+
+# Check a striped directory that the client sees with a bad layout change.
+# usage: sub_test_300ia DIR FLAGS OFFSET NFILES
+#   DIR: striped directory holding files f-0 to f-(NFILES - 1), whose
+#	 layout is not cached on the client yet
+#   FLAGS: top byte of the LMV_HASH_FLAG_* layout change flags the client sees
+#   OFFSET: migrate offset the client sees
+sub_test_300ia() {
+	local dir=$1
+	local flags=$2
+	local offset=$3
+	local nfiles=$4
+
+	echo "$dir: hash flags $flags, migrate offset $offset"
+	#define OBD_FAIL_LMV_BAD_LAYOUT_CHANGE	0x1916
+	$LCTL set_param fail_loc=0x1916 fail_val=$((flags << 16 | offset)) ||
+		error "set fail_loc failed"
+
+	# names are looked up on all stripes
+	local count=$(ls $dir | wc -l)
+	local i
+
+	(( count == nfiles )) || error "ls $dir found $count != $nfiles files"
+	for ((i = 0; i < nfiles; i++)); do
+		$CHECKSTAT -t file $dir/f-$i || error "stat $dir/f-$i failed"
+	done
+	rm $dir/f-0 || error "rm $dir/f-0 failed"
+
+	# the stripe to create a name on is not known
+	touch $dir/$tfile && error "touch $dir/$tfile should fail"
+	mkdir $dir/$tdir && error "mkdir $dir/$tdir should fail"
+
+	$LCTL set_param fail_loc=0 fail_val=0
+}
+
+test_300ia() {
+	# top byte of the hash flags
+	local split=0x88	# LMV_HASH_FLAG_SPLIT | LMV_HASH_FLAG_MIGRATION
+	local merge=0x84	# LMV_HASH_FLAG_MERGE | LMV_HASH_FLAG_MIGRATION
+	local migrate=0x80	# LMV_HASH_FLAG_MIGRATION
+	local nfiles=5
+	# name flags offset
+	local cases=("split0 $split 0"
+		     "merge0 $merge 0"
+		     "migrate0 $migrate 0"
+		     "migrate$MDSCOUNT $migrate $MDSCOUNT"
+		     "split$((MDSCOUNT + 1)) $split $((MDSCOUNT + 1))"
+		     "merge$((MDSCOUNT + 1)) $merge $((MDSCOUNT + 1))")
+
+	local c name flags offset
+
+	$LFS mkdir -i 0 -c 1 $DIR/$tdir || error "mkdir $tdir failed"
+	for c in "${cases[@]}"; do
+		read -r name flags offset <<< "$c"
+		$LFS mkdir -i 0 -c $MDSCOUNT -H fnv_1a_64 $DIR/$tdir/$name ||
+			error "mkdir $name failed"
+		createmany -o $DIR/$tdir/$name/f- $nfiles ||
+			error "create files in $name failed"
+	done
+
+	# drop the cached layouts, so the client unpacks each one again with
+	# the bad layout change.  While a layout is cached, a reloaded one with
+	# the same layout version is rejected as a mismatch.
+	remount_client $MOUNT
+	stack_trap "remount_client $MOUNT"
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+
+	for c in "${cases[@]}"; do
+		read -r name flags offset <<< "$c"
+		sub_test_300ia $DIR/$tdir/$name $flags $offset $nfiles
+	done
+
+	# the good layout from the MDS is used once it is reloaded
+	remount_client $MOUNT
+	for c in "${cases[@]}"; do
+		read -r name flags offset <<< "$c"
+		touch $DIR/$tdir/$name/$tfile ||
+			error "touch $name/$tfile after reload failed"
+
+		# f-0 was removed
+		local count=$(ls $DIR/$tdir/$name | wc -l)
+
+		(( count == nfiles )) ||
+			error "ls $name found $count != $nfiles files"
+	done
+}

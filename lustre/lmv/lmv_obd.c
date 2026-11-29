@@ -3917,6 +3917,14 @@ static int lmv_unpack_md_v1(struct obd_export *exp, struct lmv_stripe_md *lsm,
 	lsm->lsm_md_layout_version = le32_to_cpu(lmm1->lmv_layout_version);
 	lsm->lsm_md_migrate_offset = le32_to_cpu(lmm1->lmv_migrate_offset);
 	lsm->lsm_md_migrate_hash = le32_to_cpu(lmm1->lmv_migrate_hash);
+	/* fail_val is the top byte of the hash flags << 16 | migrate offset */
+	if (CFS_FAIL_CHECK(OBD_FAIL_LMV_BAD_LAYOUT_CHANGE)) {
+		lsm->lsm_md_hash_type |= ((__u32)cfs_fail_val << 8) &
+					 LMV_HASH_FLAG_LAYOUT_CHANGE;
+		lsm->lsm_md_migrate_offset = cfs_fail_val & 0xffff;
+		lsm->lsm_md_migrate_hash = lsm->lsm_md_hash_type &
+					   LMV_HASH_TYPE_MASK;
+	}
 	cplen = strscpy(lsm->lsm_md_pool_name, lmm1->lmv_pool_name,
 			sizeof(lsm->lsm_md_pool_name));
 
@@ -3951,6 +3959,22 @@ static int lmv_unpack_md_v1(struct obd_export *exp, struct lmv_stripe_md *lsm,
 
 		CDEBUG(D_INFO, "unpack fid #%d "DFID"\n", i,
 		       PFID(&lsm->lsm_md_oinfo[i].lmo_fid));
+	}
+
+	/* Names can't be hashed in a changing layout that doesn't fit the
+	 * stripe count.  Handle it like a failed migration, so that names
+	 * are looked up on every stripe, and create fails with -EBADF.
+	 */
+	if (!lmv_is_sane_layout_change(lsm->lsm_md_hash_type,
+				       lsm->lsm_md_stripe_count,
+				       lsm->lsm_md_migrate_offset)) {
+		CERROR("%s: dir stripe "DFID" bad layout hash=%#x count=%u migrate_offset=%u: rc = %d\n",
+		       exp->exp_obd->obd_name,
+		       PFID(&lsm->lsm_md_oinfo[0].lmo_fid),
+		       lsm->lsm_md_hash_type, lsm->lsm_md_stripe_count,
+		       lsm->lsm_md_migrate_offset, -EBADF);
+		lsm->lsm_md_hash_type = LMV_HASH_TYPE_UNKNOWN |
+					LMV_HASH_FLAG_BAD_TYPE;
 	}
 
 	RETURN(rc);
@@ -4001,6 +4025,9 @@ struct lmv_stripe_object *lmv_stripe_object_alloc(__u32 magic,
 				RETURN(ERR_PTR(-EPROTO));
 
 			count = lmv_mds_md_stripe_count_get(lmm);
+			if (count <= 0 || count > LMV_MAX_STRIPE_COUNT)
+				RETURN(ERR_PTR(-EPROTO));
+
 			size += count * sizeof(struct lu_fid);
 			if (lmm_size < size)
 				RETURN(ERR_PTR(-EPROTO));
