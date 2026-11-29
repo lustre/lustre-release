@@ -192,7 +192,8 @@ Change-Id: I0123456789abcdef0123456789abcdef01234567
 - Write commit messages, code comments and Gerrit or Jira text in short,
   plain sentences: many readers are not native English speakers.
 - Trailers are one contiguous block, and the hook rejects tags it does
-  not know, including `Co-Authored-By:`.  `Signed-off-by:` is your
+  not know, including `Co-Authored-By:` (credit a person who wrote part
+  of the patch with `Co-developed-by:`).  `Signed-off-by:` is your
   human's certification of the Developer Certificate of Origin: use the
   name and email from their `git config`, never your own.  Credit the
   agent with `Assisted-by:`, giving the exact model ID as the API reports

@@ -103,10 +103,10 @@ Change-Id: I<40 hex digits>
 
 - The hook accepts only `Test-Parameters`, `Build-Parameters`, `Fixes`,
   `Signed-off-by`, `Assisted-by`, `Change-Id`, `Acked-by`, `Tested-by`,
-  `Reported-by`, `Reviewed-by`, `Suggested-by`, `CC`, `CoverityID`,
-  `Linux-commit`, `Lustre-change`, `Lustre-commit`, `Was-Change-Id` and
-  `<Org>-bug-id`.  It rejects everything else, including
-  `Co-Authored-By`, `Link` and `Reviewed-on`.
+  `Reported-by`, `Reviewed-by`, `Suggested-by`, `Co-developed-by`, `CC`,
+  `CoverityID`, `Linux-commit`, `Lustre-change`, `Lustre-commit`,
+  `Was-Change-Id` and `<Org>-bug-id`.  It rejects everything else,
+  including `Co-Authored-By`, `Link` and `Reviewed-on`.
 - `Fixes:` uses a 12-character hash that resolves in the tree, and the
   quoted original summary.
 - `Signed-off-by:` certifies the Developer Certificate of Origin, which
@@ -114,6 +114,10 @@ Change-Id: I<40 hex digits>
   user.name` and `user.email` (`git commit -s`).  Never sign off as the
   agent or invent an identity, and make sure your human has reviewed
   the patch before it is pushed under their name.
+- `Co-developed-by:` credits another person who wrote part of the patch,
+  as in Linux.  It is followed at once by that person's own
+  `Signed-off-by:` (checkpatch checks this), and both come before your
+  human's `Signed-off-by:`.
 - `Assisted-by:` credits the agent: the agent name and the exact model ID
   as the API reports it, then any specialised tools used, space
   separated, e.g. `Assisted-by: ClaudeCode:claude-opus-5-5 ltvm
