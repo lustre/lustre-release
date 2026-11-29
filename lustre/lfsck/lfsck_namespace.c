@@ -668,19 +668,26 @@ int __lfsck_links_read(const struct lu_env *env, struct dt_object *obj,
  * @env: pointer to the thread context
  * @com: pointer to the lfsck component
  * @obj: pointer to the dt_object to be handled
+ * @crashed: the caller found the linkEA crashed (-EINVAL)
  *
  * The caller should take the ldlm lock before the calling.
  *
+ * If @crashed, the caller may have read the linkEA without the lock, and
+ * another thread may have rebuilt it since then. So check it again under
+ * the object lock, and keep a linkEA that has valid entries now (LU-21361).
+ *
  * Return:
  * * %0 for repaired cases
+ * * %1 if @crashed and the linkEA is valid now, so it was kept
  * * %negative error number on failure
  */
 static int lfsck_namespace_links_remove(const struct lu_env *env,
 					struct lfsck_component *com,
-					struct dt_object *obj)
+					struct dt_object *obj, bool crashed)
 {
 	struct lfsck_instance *lfsck = com->lc_lfsck;
 	struct dt_device *dev = lfsck_obj2dev(obj);
+	struct linkea_data ldata = { NULL };
 	struct thandle *th = NULL;
 	int rc = 0;
 
@@ -706,6 +713,10 @@ static int lfsck_namespace_links_remove(const struct lu_env *env,
 	if (unlikely(lfsck_is_dead_obj(obj)))
 		GOTO(unlock, rc = -ENOENT);
 
+	/* Use lti_linkea_buf2 to keep the caller's copy of the linkEA. */
+	if (crashed && lfsck_links_read2_with_rec(env, obj, &ldata) == 0)
+		GOTO(unlock, rc = 1);
+
 	rc = dt_xattr_del(env, obj, XATTR_NAME_LINK, th);
 
 	GOTO(unlock, rc);
@@ -718,8 +729,10 @@ stop:
 
 log:
 	CDEBUG(D_LFSCK,
-	       "%s: namespace LFSCK remove invalid linkEA for the object "DFID": rc = %d\n",
-	       lfsck_lfsck2name(lfsck), PFID(lfsck_dto2fid(obj)), rc);
+	       "%s: namespace LFSCK %s linkEA for the object "DFID": rc = %d\n",
+	       lfsck_lfsck2name(lfsck),
+	       rc > 0 ? "keep valid" : "remove invalid",
+	       PFID(lfsck_dto2fid(obj)), rc);
 
 	if (rc == 0) {
 		struct lfsck_namespace *ns = com->lc_file_ram;
@@ -2491,7 +2504,7 @@ lfsck_namespace_dsd_orphan(const struct lu_env *env,
 
 	ENTRY;
 	/* Remove the unrecognized linkEA. */
-	rc = lfsck_namespace_links_remove(env, com, obj);
+	rc = lfsck_namespace_links_remove(env, com, obj, false);
 	lfsck_ibits_unlock(lh, LCK_EX);
 	if (rc < 0 && rc != -ENODATA)
 		RETURN(rc);
@@ -3342,7 +3355,9 @@ lock:
 
 		if (rc == -EINVAL && !fid_is_zero(pfid)) {
 			/* Remove the corrupted linkEA. */
-			rc = lfsck_namespace_links_remove(env, com, child);
+			/* Read under @lh, so it cannot be repaired now. */
+			rc = lfsck_namespace_links_remove(env, com, child,
+							  false);
 			if (rc == 0)
 				/* Here, because of the crashed linkEA, we
 				 * cannot know whether there is some parent
@@ -3736,6 +3751,7 @@ static int lfsck_namespace_double_scan_one(const struct lu_env *env,
 	int rc;
 
 	ENTRY;
+again:
 	dt_read_lock(env, child, 0);
 	if (unlikely(lfsck_is_dead_obj(child))) {
 		dt_read_unlock(env, child);
@@ -3762,9 +3778,14 @@ static int lfsck_namespace_double_scan_one(const struct lu_env *env,
 				      MDS_INODELOCK_UPDATE |
 				      MDS_INODELOCK_XATTR, LCK_EX);
 		if (rc == 0) {
-			rc = lfsck_namespace_links_remove(env, com, child);
+			rc = lfsck_namespace_links_remove(env, com, child,
+							  true);
 			lfsck_ibits_unlock(&lh, LCK_EX);
 		}
+
+		/* Repaired meanwhile, check the new linkEA. */
+		if (rc > 0)
+			goto again;
 
 		GOTO(out, rc);
 	}
@@ -4625,17 +4646,24 @@ static int lfsck_namespace_exec_oit(const struct lu_env *env,
 		if (rc == 0) {
 			struct lustre_handle lh	= { 0 };
 
+			/* For test: let the assistant repair the linkEA */
+			CFS_FAIL_TIMEOUT(CFS_FAIL_NAMED(LFSCK_LINKEA_RM_DELAY),
+					 cfs_fail_val);
+
 			rc = lfsck_ibits_lock(env, lfsck, obj, &lh,
 					      MDS_INODELOCK_UPDATE |
 					      MDS_INODELOCK_XATTR, LCK_EX);
 			if (rc == 0) {
 				rc = lfsck_namespace_links_remove(env, com,
-								  obj);
+								  obj, true);
 				lfsck_ibits_unlock(&lh, LCK_EX);
 			}
 		}
 
-		GOTO(out, rc = (rc == -ENOENT ? 0 : rc));
+		/* rc > 0: the linkEA was repaired meanwhile, and it is
+		 * checked in the second-stage scanning (LNTF_CHECK_LINKEA).
+		 */
+		GOTO(out, rc = (rc == -ENOENT || rc > 0 ? 0 : rc));
 	}
 
 	if (rc && rc != -ENODATA)
@@ -5746,6 +5774,13 @@ dangling:
 
 		GOTO(out, rc);
 	}
+
+	/* For test: let the master on the remote MDT read the linkEA before
+	 * it is repaired here, see lfsck_namespace_exec_oit()
+	 */
+	if (dt_object_remote(obj))
+		CFS_FAIL_TIMEOUT(CFS_FAIL_NAMED(LFSCK_LINKEA_RM_DELAY),
+				 cfs_fail_val / 2);
 
 	if (!(bk->lb_param & LPF_DRYRUN) && lad->lad_advance_lock) {
 

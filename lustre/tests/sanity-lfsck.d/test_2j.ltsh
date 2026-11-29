@@ -1,0 +1,59 @@
+# ---
+# summary: namespace LFSCK keeps a linkEA repaired during the scan
+# jira: LU-21361
+# description: >
+#   The file f0 on MDT0 has a crashed linkEA header and a remote name
+#   on MDT1.  MDT1 rebuilds the linkEA while the MDT0 master is about
+#   to remove the crashed linkEA.  MDT0 must not remove the repaired
+#   linkEA, or the file is moved to lost+found.
+# keywords: [lfsck, dne, linkea]
+# duration: 15
+# requires:
+#   mdtcount: 2
+#   mds1_version: 2.17.90.1
+#   mds1_fstype: ldiskfs
+#   reason: linkEA kept if repaired during removal
+# modifies: [fail_loc, mount]
+# observes: []
+# ...
+
+test_2j()
+{
+	echo "#####"
+	echo "The file f0 on MDT0 has a crashed linkEA header and a remote"
+	echo "name on MDT1. MDT1 rebuilds the linkEA while the MDT0 master"
+	echo "is about to remove the crashed linkEA. MDT0 must not remove"
+	echo "the repaired linkEA."
+	echo "#####"
+
+	check_mount_and_prep
+	$LFS mkdir -i 0 $DIR/$tdir/d0 || error "(1) Fail to mkdir d0"
+	$LFS mkdir -i 1 $DIR/$tdir/d1 || error "(2) Fail to mkdir d1"
+	touch $DIR/$tdir/d0/f0 || error "(3) Fail to touch d0/f0"
+	ln $DIR/$tdir/d0/f0 $DIR/$tdir/d1/f1 || error "(4) Fail to link d1/f1"
+	local fid=$($LFS path2fid $DIR/$tdir/d0/f0)
+
+	stop mds1 > /dev/null || error "(5) Fail to stop mds1"
+	mount_fstype mds1 || error "(6) Fail to mount mds1"
+	do_facet mds1 setfattr -n trusted.link -v 0xdeadbeefdeadbeef \
+		$(facet_mntpt mds1)/ROOT/$tdir/d0/f0
+	local rc=$?
+	unmount_fstype mds1
+	(( rc == 0 )) || error "(7) Fail to corrupt linkEA header"
+	start_facet mds1 "$MOUNT_OPTS_SCRUB" 5
+
+	# MDT1 waits 4s to check the remote f0, and MDT0 waits 8s to remove
+	# the crashed linkEA, so MDT1 rebuilds it in between.
+	local mdts=$(mdts_nodes)
+
+	do_nodes $mdts $LCTL set_param fail_loc=LFSCK_LINKEA_RM_DELAY fail_val=8
+	$START_NAMESPACE -r -A || error "(8) Fail to start LFSCK for namespace"
+	wait_all_targets_blocked namespace completed 9
+	do_nodes $mdts $LCTL set_param fail_loc=0 fail_val=0
+
+	local names=$($LFS fid2path $DIR $fid | sort | xargs)
+	[[ "$names" == "$DIR/$tdir/d0/f0 $DIR/$tdir/d1/f1" ]] || {
+		$SHOW_NAMESPACE
+		error "(10) Fail to repair linkEA: $fid $names"
+	}
+}
