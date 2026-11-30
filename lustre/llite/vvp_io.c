@@ -430,6 +430,17 @@ static enum cl_lock_mode vvp_mode_from_vma(struct vm_area_struct *vma)
 	return CLM_READ;
 }
 
+/* iov_iter_iovec() does not handle ITER_UBUF */
+static struct iovec vvp_iter_iovec(const struct iov_iter *i)
+{
+	if (iter_is_ubuf(i))
+		return (struct iovec) {
+			.iov_base = (void __user *)iter_ubuf(i) + i->iov_offset,
+			.iov_len = iov_iter_count(i),
+		};
+	return iov_iter_iovec(i);
+}
+
 static int vvp_mmap_locks(const struct lu_env *env,
 			  struct vvp_io *vio, struct cl_io *io)
 {
@@ -457,13 +468,14 @@ static int vvp_mmap_locks(const struct lu_env *env,
 	if (mm == NULL)
 		RETURN(0);
 
-	if (!iter_is_iovec(vio->vui_iter) && !iov_iter_is_kvec(vio->vui_iter))
+	if (!user_backed_iter(vio->vui_iter) &&
+	    !iov_iter_is_kvec(vio->vui_iter))
 		RETURN(0);
 
 	for (i = *vio->vui_iter;
 	     iov_iter_count(&i);
 	     iov_iter_advance(&i, iov.iov_len)) {
-		iov = iov_iter_iovec(&i);
+		iov = vvp_iter_iovec(&i);
 		addr = (unsigned long)iov.iov_base;
 		bytes = iov.iov_len;
 
@@ -480,6 +492,19 @@ static int vvp_mmap_locks(const struct lu_env *env,
 			struct inode *inode = de->d_inode;
 			struct cl_object *obj = ll_i2info(inode)->lli_clob;
 			int flags = CEF_MUST;
+
+			/*
+			 * Only lock a mapping of the file of this IO: a lock on
+			 * another object makes cl_io_lock() fail (LU-18915).
+			 */
+			if (!cl_object_same(io->ci_obj, obj))
+				goto next;
+
+			/* the buffer may start before the mapping */
+			if (addr < vma->vm_start) {
+				bytes -= vma->vm_start - addr;
+				addr = vma->vm_start;
+			}
 
 			if (ll_file_nolock(file)) {
 				/* For no lock case is not allowed for mmap */
@@ -507,7 +532,9 @@ static int vvp_mmap_locks(const struct lu_env *env,
 			 * io only ever reads user level buffer, and CIT_READ
 			 * only writes on it.
 			 */
-			policy_from_vma(&policy, vma, addr, bytes);
+			policy_from_vma(&policy, vma, addr,
+					min_t(size_t, bytes,
+					      vma->vm_end - addr));
 			descr->cld_mode = vvp_mode_from_vma(vma);
 			descr->cld_obj = obj;
 			descr->cld_start = policy.l_extent.start >> PAGE_SHIFT;
@@ -521,7 +548,13 @@ static int vvp_mmap_locks(const struct lu_env *env,
 
 			if (result < 0)
 				break;
-
+			/*
+			 * The DIO is done under this lock now, so it must not
+			 * drop the lock before its BRWs are done.
+			 */
+			if (iocb_ki_flags_check(vio->vui_iocb, IOCB_DIRECT))
+				io->ci_dio_lock = 1;
+next:
 			if (vma->vm_end - addr >= bytes)
 				break;
 
@@ -532,7 +565,8 @@ static int vvp_mmap_locks(const struct lu_env *env,
 		if (result < 0)
 			break;
 	}
-	RETURN(result);
+	/* +1 from cl_io_lock_alloc_add() means the lock was already added */
+	RETURN(result < 0 ? result : 0);
 }
 
 static void vvp_io_advance(const struct lu_env *env,

@@ -277,8 +277,10 @@ static void cl_lock_descr_merge(struct cl_lock_descr *d0,
 	if (d1->cld_mode == CLM_WRITE && d0->cld_mode != CLM_WRITE)
 		d0->cld_mode = CLM_WRITE;
 
-	if (d1->cld_mode == CLM_GROUP && d0->cld_mode != CLM_GROUP)
+	if (d1->cld_mode == CLM_GROUP && d0->cld_mode != CLM_GROUP) {
 		d0->cld_mode = CLM_GROUP;
+		d0->cld_gid = d1->cld_gid;
+	}
 }
 
 static int cl_lockset_merge(const struct cl_lockset *set,

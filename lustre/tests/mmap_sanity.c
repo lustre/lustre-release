@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <limits.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -424,31 +425,13 @@ out_close:
 	return rc;
 }
 
-static int cancel_lru_locks(char *filter)
+/* write @val to the parameters that match @pattern */
+static int write_param(const char *pattern, const char *val)
 {
 	glob_t paths;
-	pid_t child;
 	int rc, i;
 
-	child = fork();
-	if (child < 0) {
-		return -errno;
-	} else if (child) {
-		int status;
-
-		rc = waitpid(child, &status, WNOHANG);
-		if (rc == child)
-			rc = 0;
-		return rc;
-	}
-
-	if (filter)
-		rc = cfs_get_param_paths(&paths,
-					 "ldlm/namespaces/*-%s-*/lru_size",
-					 filter);
-	else
-		rc = cfs_get_param_paths(&paths,
-					 "ldlm/namespaces/*/lru_size");
+	rc = cfs_get_param_paths(&paths, "%s", pattern);
 	if (rc != 0)
 		return -EINVAL;
 
@@ -461,20 +444,31 @@ static int cancel_lru_locks(char *filter)
 				paths.gl_pathv[i], strerror(errno));
 			break;
 		}
-
-		rc = fwrite("clear", strlen("clear") + 1, 1, f);
-		if (rc < 1) {
+		if (fwrite(val, strlen(val) + 1, 1, f) < 1 || fclose(f)) {
 			rc = -errno;
-			fprintf(stderr, "fwrite failed for '%s': %s\n",
+			fprintf(stderr, "cannot write '%s': %s\n",
 				paths.gl_pathv[i], strerror(errno));
-			fclose(f);
 			break;
 		}
-		fclose(f);
 	}
 
 	cfs_free_param_data(&paths);
-	_exit(rc);
+	return rc;
+}
+
+/* returns once the locks are gone, unlike a "clear" from a child process */
+static int cancel_lru_locks(char *filter)
+{
+	char pattern[PATH_MAX];
+
+	if (filter)
+		snprintf(pattern, sizeof(pattern),
+			 "ldlm/namespaces/*-%s-*/lru_size", filter);
+	else
+		snprintf(pattern, sizeof(pattern),
+			 "ldlm/namespaces/*/lru_size");
+
+	return write_param(pattern, "clear");
 }
 
 /*
@@ -1038,6 +1032,249 @@ out:
 	return rc;
 }
 
+static int mmap_tst13_check(int fd, char *buf, size_t len, off_t off, char c,
+			    const char *what)
+{
+	size_t i;
+
+	if (fd >= 0 && pread(fd, buf, len, off) != len) {
+		perror("pread()");
+		return -EIO;
+	}
+	for (i = 0; i < len; i++) {
+		if (buf[i] != c) {
+			fprintf(stderr, "%s: byte %zu is '%c', expected '%c'\n",
+				what, i, buf[i], c);
+			return -EIO;
+		}
+	}
+	return 0;
+}
+
+/*
+ * O_DIRECT read and write with a buffer that is a MAP_SHARED mapping of the
+ * same file, see LU-20607. File layout, n bytes per letter:
+ * a b M c d, where M (at 2n) is the mapped range.
+ */
+static int mmap_tst13(char *mnt)
+{
+	size_t n = page_size * 4;
+	char fname[256], fname2[256], *buf = NULL, *map = MAP_FAILED;
+	const char *fill = "abMcd";
+	struct iovec iov[2];
+	int fd, dfd = -1, fd2 = -1, i, rc;
+
+	snprintf(fname, sizeof(fname), "%s/mmap_file13", mnt);
+	if (unlink(fname) && errno != ENOENT) {
+		perror("unlink()");
+		return -errno;
+	}
+	fd = open(fname, O_CREAT | O_RDWR, 0600);
+	if (fd < 0) {
+		perror(fname);
+		return -errno;
+	}
+	rc = posix_memalign((void **)&buf, page_size, 5 * n);
+	if (rc) {
+		rc = -rc;
+		goto out;
+	}
+	for (i = 0; i < 5; i++)
+		memset(buf + i * n, fill[i], n);
+	if (pwrite(fd, buf, 5 * n, 0) != 5 * n || fsync(fd)) {
+		perror("pwrite()");
+		rc = -errno;
+		goto out;
+	}
+	dfd = open(fname, O_RDWR | O_DIRECT);
+	if (dfd < 0) {
+		perror(fname);
+		rc = -errno;
+		goto out;
+	}
+	map = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 2 * n);
+	if (map == MAP_FAILED) {
+		perror("mmap()");
+		rc = -errno;
+		goto out;
+	}
+
+	/* the whole buffer is the mapping */
+	if (pread(dfd, map, n, 0) != n) {
+		perror("pread(O_DIRECT)");
+		rc = -errno;
+		goto out;
+	}
+	rc = mmap_tst13_check(-1, map, n, 0, 'a', "read into mapping");
+	if (rc)
+		goto out;
+
+	/* read from another file into the mapping */
+	snprintf(fname2, sizeof(fname2), "%s/mmap_file13b", mnt);
+	fd2 = open(fname2, O_CREAT | O_TRUNC | O_RDWR | O_DIRECT, 0600);
+	if (fd2 < 0) {
+		perror(fname2);
+		rc = -errno;
+		goto out;
+	}
+	memset(buf, 'z', n);
+	if (pwrite(fd2, buf, n, 0) != n || pread(fd2, map, n, 0) != n) {
+		perror("pread(O_DIRECT) other file");
+		rc = -errno;
+		goto out;
+	}
+	rc = mmap_tst13_check(-1, map, n, 0, 'z', "read other file");
+	if (rc)
+		goto out;
+
+	/* a non-mapped page first, so part of the IO is already sent */
+	iov[0].iov_base = buf;
+	iov[0].iov_len = n;
+	iov[1].iov_base = map;
+	iov[1].iov_len = n;
+	if (preadv(dfd, iov, 2, 3 * n) != 2 * n) {
+		perror("preadv(O_DIRECT)");
+		rc = -errno;
+		goto out;
+	}
+	rc = mmap_tst13_check(-1, buf, n, 0, 'c', "preadv anon") ?:
+	     mmap_tst13_check(-1, map, n, 0, 'd', "preadv into mapping");
+	if (rc)
+		goto out;
+
+	/* two halves of the mapping: the second lock merges into the first */
+	iov[0].iov_base = map;
+	iov[0].iov_len = n / 2;
+	iov[1].iov_base = map + n / 2;
+	iov[1].iov_len = n / 2;
+	if (preadv(dfd, iov, 2, 4 * n) != n) {
+		perror("preadv(O_DIRECT) two halves");
+		rc = -EIO;
+		goto out;
+	}
+	rc = mmap_tst13_check(-1, map, n, 0, 'd', "preadv halves into mapping");
+	if (rc)
+		goto out;
+
+	/* write from the mapping, which now holds 'd' */
+	if (pwrite(dfd, map, n, 0) != n) {
+		perror("pwrite(O_DIRECT)");
+		rc = -errno;
+		goto out;
+	}
+
+	/* data must be in the file once the mapping and cache are gone */
+	munmap(map, n);
+	map = MAP_FAILED;
+	rc = cancel_lru_locks("osc");
+	if (rc)
+		goto out;
+	/* O_DIRECT, so the page cache cannot hide lost data */
+	rc = mmap_tst13_check(dfd, buf, n, 2 * n, 'd', "mapped range") ?:
+	     mmap_tst13_check(dfd, buf, n, 0, 'd', "write from mapping");
+out:
+	if (map != MAP_FAILED)
+		munmap(map, n);
+	if (dfd >= 0)
+		close(dfd);
+	if (fd2 >= 0) {
+		close(fd2);
+		unlink(fname2);
+	}
+	close(fd);
+	free(buf);
+	unlink(fname);
+	return rc;
+}
+
+/*
+ * Buffered readv() and writev() with two iovecs in a MAP_SHARED mapping of
+ * the same file, once the locks are gone (LU-20607). The second iovec adds
+ * no new lock to the IO, which used to make the IO skip its own lock.
+ * The file is not cached then, so fast read does not serve the read.
+ * File layout, n bytes per letter: a M b, where M (at n) is mapped.
+ */
+static int mmap_tst14(char *mnt)
+{
+	size_t n = page_size * 4;
+	char fname[256], *buf = NULL, *map = MAP_FAILED;
+	struct iovec iov[2];
+	int fd, dfd = -1, rc;
+
+	snprintf(fname, sizeof(fname), "%s/mmap_file15", mnt);
+	fd = open(fname, O_CREAT | O_TRUNC | O_RDWR, 0600);
+	if (fd < 0) {
+		perror(fname);
+		return -errno;
+	}
+	rc = posix_memalign((void **)&buf, page_size, n);
+	if (rc) {
+		rc = -rc;
+		goto out;
+	}
+	memset(buf, 'a', n);
+	if (pwrite(fd, buf, n, 0) != n) {
+		rc = -EIO;
+		goto out;
+	}
+	memset(buf, 'M', n);
+	if (pwrite(fd, buf, n, n) != n) {
+		rc = -EIO;
+		goto out;
+	}
+	memset(buf, 'b', n);
+	if (pwrite(fd, buf, n, 2 * n) != n || fsync(fd)) {
+		perror("pwrite()");
+		rc = -EIO;
+		goto out;
+	}
+	dfd = open(fname, O_RDONLY | O_DIRECT);
+	map = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, n);
+	if (dfd < 0 || map == MAP_FAILED) {
+		perror("open/mmap");
+		rc = -errno;
+		goto out;
+	}
+	rc = cancel_lru_locks("osc");
+	if (rc)
+		goto out;
+
+	iov[0].iov_base = map;
+	iov[0].iov_len = n / 2;
+	iov[1].iov_base = map + n / 2;
+	iov[1].iov_len = n / 2;
+	if (readv(fd, iov, 2) != n) {
+		fprintf(stderr, "readv() into the mapping is short\n");
+		rc = -EIO;
+		goto out;
+	}
+	rc = mmap_tst13_check(-1, map, n, 0, 'a', "readv into mapping");
+	if (rc)
+		goto out;
+
+	rc = cancel_lru_locks("osc");
+	if (rc)
+		goto out;
+	if (pwritev(fd, iov, 2, 2 * n) != n) {
+		fprintf(stderr, "writev() from the mapping is short\n");
+		rc = -EIO;
+		goto out;
+	}
+	munmap(map, n);
+	map = MAP_FAILED;
+	rc = cancel_lru_locks("osc") ?:
+	     mmap_tst13_check(dfd, buf, n, 2 * n, 'a', "writev on disk");
+out:
+	if (map != MAP_FAILED)
+		munmap(map, n);
+	if (dfd >= 0)
+		close(dfd);
+	close(fd);
+	free(buf);
+	unlink(fname);
+	return rc;
+}
+
 static int remote_tst(int tc, char *mnt)
 {
 	int rc = 0;
@@ -1078,6 +1315,8 @@ MMAP_TEST_WRAPPER(9)
 MMAP_TEST_WRAPPER(10)
 MMAP_TEST_WRAPPER(11)
 MMAP_TEST_WRAPPER(12)
+MMAP_TEST_WRAPPER(13)
+MMAP_TEST_WRAPPER(14)
 
 static struct test_tbl_entry test_tbl[] = {
 	{
@@ -1139,6 +1378,16 @@ static struct test_tbl_entry test_tbl[] = {
 		.tte_fn = test12,
 		.tte_desc = "mmap test12: mtime not change for readonly mmap access",
 		.tte_num = 12,
+	},
+	{
+		.tte_fn = test13,
+		.tte_desc = "mmap test13: O_DIRECT IO into a mapping",
+		.tte_num = 13,
+	},
+	{
+		.tte_fn = test14,
+		.tte_desc = "mmap test14: readv/writev into a mapping",
+		.tte_num = 14,
 	},
 	TEST_REGISTER_END
 };

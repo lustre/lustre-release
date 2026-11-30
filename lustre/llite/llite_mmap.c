@@ -58,7 +58,7 @@ struct vm_area_struct *our_vma(struct mm_struct *mm, unsigned long addr,
 
 	vma_iter_init(&vmi, mm, addr);
 	for_each_vma(vmi, vma) {
-		if (vma->vm_start < (addr + bytes))
+		if (vma->vm_start >= addr + bytes)
 			break;
 		if (vma->vm_ops && vma->vm_ops == &ll_file_vm_ops &&
 		    vma->vm_flags & VM_SHARED) {

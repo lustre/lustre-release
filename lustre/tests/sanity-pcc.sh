@@ -980,7 +980,7 @@ test_4() {
 	local loopfile="$TMP/$tfile"
 	local mntpt="/mnt/pcc.$tdir"
 	local hsm_root="$mntpt/$tdir"
-	local excepts="-e 7 -e 8 -e 9"
+	local excepts="-e 7 -e 8 -e 9 -e 13 -e 14"
 
 	is_project_quota_supported || skip "project quota is not supported"
 
@@ -1003,6 +1003,8 @@ test_4() {
 	#    defined data type".
 	# mmap_sanity tst7/tst8/tst9 all failed on Lustre and local ext4.
 	# Thus, we exclude sanity tst7/tst8/tst9 from the PCC testing.
+	# mmap_sanity tst13/tst14 test Lustre IO with a buffer that maps the
+	# file, while a PCC-cached file does its IO in the PCC backend.
 	$LUSTRE/tests/mmap_sanity -d $DIR/$tdir -m $DIR2/$tdir $excepts ||
 		error "mmap_sanity test failed"
 	sync; sleep 1; sync
