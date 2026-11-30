@@ -1317,11 +1317,6 @@ int tgt_sendpage(struct tgt_session_info *tsi, struct lu_rdpg *rdpg, int nob)
 	if (desc == NULL)
 		RETURN(-ENOMEM);
 
-	if (!(exp_connect_flags(exp) & OBD_CONNECT_BRW_SIZE))
-		/* old client requires reply size in it's PAGE_SIZE,
-		 * which is rdpg->rp_count */
-		nob = rdpg->rp_count;
-
 	for (i = 0, tmpcount = nob; i < rdpg->rp_npages && tmpcount > 0;
 	     i++, tmpcount -= tmpsize) {
 		tmpsize = min_t(int, tmpcount, PAGE_SIZE);
@@ -1345,7 +1340,7 @@ static int tgt_obd_idx_read(struct tgt_session_info *tsi)
 	struct tgt_thread_info	*tti = tgt_th_info(tsi->tsi_env);
 	struct lu_rdpg		*rdpg = &tti->tti_u.rdpg.tti_rdpg;
 	struct idx_info		*req_ii, *rep_ii;
-	int			 rc, i;
+	int			 rc;
 
 	ENTRY;
 
@@ -1391,19 +1386,11 @@ static int tgt_obd_idx_read(struct tgt_session_info *tsi)
 		GOTO(out, rc = -EFAULT);
 	rdpg->rp_count = min_t(unsigned int, req_ii->ii_count << LU_PAGE_SHIFT,
 			       exp_max_brw_size(tsi->tsi_exp));
-	rdpg->rp_npages = (rdpg->rp_count + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
 	/* allocate pages to store the containers */
-	OBD_ALLOC_PTR_ARRAY(rdpg->rp_folios, rdpg->rp_npages);
-	if (rdpg->rp_folios == NULL)
-		GOTO(out, rc = -ENOMEM);
-	for (i = 0; i < rdpg->rp_npages; i++) {
-		rdpg->rp_folios[i] = folio_alloc(GFP_NOFS, 0);
-		if (IS_ERR_OR_NULL(rdpg->rp_folios[i])) {
-			rdpg->rp_folios[i] = NULL;
-			GOTO(out, rc = -ENOMEM);
-		}
-	}
+	rc = rdpg_folios_alloc(rdpg);
+	if (rc)
+		GOTO(out, rc);
 
 	/* populate pages with key/record pairs */
 	rc = dt_index_read(tsi->tsi_env, tsi->tsi_tgt->lut_bottom, rep_ii, rdpg);
@@ -1414,18 +1401,18 @@ static int tgt_obd_idx_read(struct tgt_session_info *tsi)
 		 "dt_index_read() returned more than asked %d > %d\n",
 		 rc, rdpg->rp_count);
 
-	/* send pages to client */
-	rc = tgt_sendpage(tsi, rdpg, rc == -EAGAIN ? 0 : rc);
+	/* send whole pages, dt_index_page_adjust() filled the last one */
+	if (rc == -EAGAIN)
+		rc = 0;
+	else
+		rc = min_t(unsigned int, round_up(rc, PAGE_SIZE),
+			   rdpg->rp_count);
+	rc = tgt_sendpage(tsi, rdpg, rc);
 	if (rc)
 		GOTO(out, rc);
 	EXIT;
 out:
-	if (rdpg->rp_folios) {
-		for (i = 0; i < rdpg->rp_npages; i++)
-			if (rdpg->rp_folios[i])
-				folio_put(rdpg->rp_folios[i]);
-		OBD_FREE_PTR_ARRAY(rdpg->rp_folios, rdpg->rp_npages);
-	}
+	rdpg_folios_free(rdpg);
 	return rc;
 }
 

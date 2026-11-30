@@ -921,6 +921,10 @@ struct lu_rdpg {
 /* for dt_index_walk / mdd_readpage */
 void *rdpg_page_get(const struct lu_rdpg *rdpg, unsigned int index);
 void rdpg_page_put(const struct lu_rdpg *rdpg, unsigned int index, void *kaddr);
+void rdpg_page_clear(const struct lu_rdpg *rdpg, unsigned int index,
+		     void *kaddr);
+int rdpg_folios_alloc(struct lu_rdpg *rdpg);
+void rdpg_folios_free(struct lu_rdpg *rdpg);
 
 enum lu_xattr_flags {
 	LU_XATTR_REPLACE = BIT(0),

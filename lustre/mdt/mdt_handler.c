@@ -3315,7 +3315,6 @@ static int mdt_readpage(struct tgt_session_info *tsi)
 	struct mdt_object	*object;
 	struct mdt_body		*repbody;
 	int			 rc;
-	int			 i;
 
 	ENTRY;
 
@@ -3348,19 +3347,9 @@ static int mdt_readpage(struct tgt_session_info *tsi)
 		rdpg->rp_attrs |= LUDA_64BITHASH;
 	rdpg->rp_count  = min_t(unsigned int, reqbody->mbo_nlink,
 				exp_max_brw_size(tsi->tsi_exp));
-	rdpg->rp_npages = (rdpg->rp_count + PAGE_SIZE - 1) >>
-			  PAGE_SHIFT;
-	OBD_ALLOC_PTR_ARRAY_LARGE(rdpg->rp_folios, rdpg->rp_npages);
-	if (rdpg->rp_folios == NULL)
-		RETURN(-ENOMEM);
-
-	for (i = 0; i < rdpg->rp_npages; ++i) {
-		rdpg->rp_folios[i] = folio_alloc(GFP_NOFS, 0);
-		if (IS_ERR_OR_NULL(rdpg->rp_folios[i])) {
-			rdpg->rp_folios[i] = NULL;
-			GOTO(free_rdpg, rc = -ENOMEM);
-		}
-	}
+	rc = rdpg_folios_alloc(rdpg);
+	if (rc)
+		RETURN(rc);
 
 	/* call lower layers to fill allocated pages with directory data */
 	rc = mo_readpage(tsi->tsi_env, mdt_object_child(object), rdpg);
@@ -3372,11 +3361,7 @@ static int mdt_readpage(struct tgt_session_info *tsi)
 
 	EXIT;
 free_rdpg:
-
-	for (i = 0; i < rdpg->rp_npages; i++)
-		if (rdpg->rp_folios[i])
-			folio_put(rdpg->rp_folios[i]);
-	OBD_FREE_PTR_ARRAY_LARGE(rdpg->rp_folios, rdpg->rp_npages);
+	rdpg_folios_free(rdpg);
 
 	if (CFS_FAIL_CHECK(OBD_FAIL_MDS_SENDPAGE))
 		RETURN(0);

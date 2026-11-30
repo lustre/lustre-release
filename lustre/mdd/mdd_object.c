@@ -4998,7 +4998,7 @@ int mdd_readpage(const struct lu_env *env, struct md_object *obj,
 		LASSERT(rdpg->rp_folios != NULL);
 
 		dp = (struct lu_dirpage *)rdpg_page_get(rdpg, 0);
-		memset(dp, 0, sizeof(struct lu_dirpage));
+		rdpg_page_clear(rdpg, 0, dp);
 		dp->ldp_hash_start = cpu_to_le64(rdpg->rp_hash);
 		dp->ldp_hash_end   = cpu_to_le64(MDS_DIR_END_OFF);
 		dp->ldp_flags = cpu_to_le32(LDF_EMPTY);
@@ -5012,16 +5012,17 @@ int mdd_readpage(const struct lu_env *env, struct md_object *obj,
 		struct lu_dirpage *dp;
 
 		dp = (struct lu_dirpage *)rdpg_page_get(rdpg, 0);
-		dp->ldp_hash_start = cpu_to_le64(rdpg->rp_hash);
 		if (rc == 0) {
 			/*
 			 * No pages were processed, mark this for first page
 			 * and send back.
 			 */
+			rdpg_page_clear(rdpg, 0, dp);
 			dp->ldp_hash_end = cpu_to_le64(MDS_DIR_END_OFF);
 			dp->ldp_flags = cpu_to_le32(LDF_EMPTY);
 			rc = min_t(unsigned int, LU_PAGE_SIZE, rdpg->rp_count);
 		}
+		dp->ldp_hash_start = cpu_to_le64(rdpg->rp_hash);
 		rdpg_page_put(rdpg, 0, dp);
 	}
 

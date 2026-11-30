@@ -253,7 +253,8 @@ static int mgs_nidtbl_read(struct obd_export *exp, struct mgs_nidtbl *tbl,
 					kaddr = NULL;
 				}
 				/* allocate a new page */
-				folios[index] = folio_alloc(GFP_KERNEL, 0);
+				folios[index] = folio_alloc(GFP_KERNEL |
+							    __GFP_ZERO, 0);
 				if (IS_ERR_OR_NULL(folios[index])) {
 					folios[index] = NULL;
 					rc = -ENOMEM;

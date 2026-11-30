@@ -992,6 +992,83 @@ void rdpg_page_put(const struct lu_rdpg *rdpg, unsigned int index, void *kaddr)
 }
 EXPORT_SYMBOL(rdpg_page_put);
 
+/**
+ * rdpg_page_clear() - clear one page of a readpage or index reply
+ * @rdpg: page read descriptor
+ * @index: index of the page, as passed to rdpg_page_get()
+ * @kaddr: address returned by rdpg_page_get()
+ *
+ * The page fillers write only the header and the records of each
+ * container, and the containers are sent whole, so clear each page
+ * before it is filled.  Only pages that are filled are cleared.
+ */
+void rdpg_page_clear(const struct lu_rdpg *rdpg, unsigned int index,
+		     void *kaddr)
+{
+	size_t len = PAGE_SIZE;
+
+	if (!rdpg->rp_npages)
+		len = min_t(size_t, len,
+			    rdpg->rp_count - ((size_t)index << PAGE_SHIFT));
+	memset(kaddr, 0, len);
+}
+EXPORT_SYMBOL(rdpg_page_clear);
+
+/**
+ * rdpg_folios_alloc() - allocate the folios for a readpage or index reply
+ * @rdpg: descriptor with @rdpg->rp_count set to the bytes requested
+ *
+ * Set @rdpg->rp_npages and allocate that many folios for the reply bulk.
+ *
+ * Return:
+ * * %0 on success
+ * * %-EINVAL if @rp_count is zero
+ * * %-ENOMEM on allocation failure, with nothing left allocated
+ */
+int rdpg_folios_alloc(struct lu_rdpg *rdpg)
+{
+	unsigned int i;
+
+	if (rdpg->rp_count == 0)
+		return -EINVAL;
+
+	rdpg->rp_npages = DIV_ROUND_UP(rdpg->rp_count, PAGE_SIZE);
+	OBD_ALLOC_PTR_ARRAY_LARGE(rdpg->rp_folios, rdpg->rp_npages);
+	if (!rdpg->rp_folios)
+		return -ENOMEM;
+
+	for (i = 0; i < rdpg->rp_npages; i++) {
+		rdpg->rp_folios[i] = folio_alloc(GFP_NOFS, 0);
+		if (!rdpg->rp_folios[i]) {
+			rdpg_folios_free(rdpg);
+			return -ENOMEM;
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(rdpg_folios_alloc);
+
+/**
+ * rdpg_folios_free() - release folios allocated by rdpg_folios_alloc()
+ * @rdpg: descriptor whose folios are released, may have none
+ */
+void rdpg_folios_free(struct lu_rdpg *rdpg)
+{
+	unsigned int i;
+
+	if (!rdpg->rp_folios)
+		return;
+
+	for (i = 0; i < rdpg->rp_npages; i++)
+		if (rdpg->rp_folios[i])
+			folio_put(rdpg->rp_folios[i]);
+	OBD_FREE_PTR_ARRAY_LARGE(rdpg->rp_folios, rdpg->rp_npages);
+	rdpg->rp_folios = NULL;
+	rdpg->rp_npages = 0;
+}
+EXPORT_SYMBOL(rdpg_folios_free);
+
 void dt_read_lock(const struct lu_env *env, struct dt_object *dt,
 		  unsigned int role)
 {
@@ -1149,6 +1226,7 @@ int dt_index_walk(const struct lu_env *env, struct dt_object *obj,
 		int		 i;
 
 		lp = addr = rdpg_page_get(rdpg, pageidx);
+		rdpg_page_clear(rdpg, pageidx, addr);
 		/* fill lu pages */
 		for (i = 0; i < LU_PAGE_COUNT; i++, lp++, bytes -= LU_PAGE_SIZE) {
 			rc = filler(env, obj, lp,

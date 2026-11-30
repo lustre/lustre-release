@@ -2889,7 +2889,7 @@ int nodemap_get_config_req(struct obd_device *mgs_obd,
 	const struct ptlrpc_bulk_frag_ops *frag_ops = &ptlrpc_bulk_kiov_pin_ops;
 	struct mgs_config_body *body;
 	struct mgs_config_res *res;
-	struct lu_rdpg rdpg;
+	struct lu_rdpg rdpg = { 0 };
 	struct idx_info nodemap_ii;
 	struct ptlrpc_bulk_desc *desc;
 	struct tg_export_data *rqexp_ted = &req->rq_export->exp_target_data;
@@ -2906,25 +2906,16 @@ int nodemap_get_config_req(struct obd_device *mgs_obd,
 		RETURN(-EINVAL);
 
 	rdpg.rp_count = (body->mcb_units << body->mcb_bits);
-	rdpg.rp_npages = (rdpg.rp_count + PAGE_SIZE - 1) >>
-		PAGE_SHIFT;
-	if (rdpg.rp_npages > PTLRPC_MAX_BRW_PAGES)
+	if (rdpg.rp_count > PTLRPC_MAX_BRW_SIZE)
 		RETURN(-EINVAL);
 
 	CDEBUG(D_INFO, "reading nodemap log, name '%s', size = %u\n",
 	       body->mcb_name, rdpg.rp_count);
 
 	/* allocate pages to store the containers */
-	OBD_ALLOC_PTR_ARRAY(rdpg.rp_folios, rdpg.rp_npages);
-	if (rdpg.rp_folios == NULL)
-		RETURN(-ENOMEM);
-	for (i = 0; i < rdpg.rp_npages; i++) {
-		rdpg.rp_folios[i] = folio_alloc(GFP_NOFS, 0);
-		if (IS_ERR_OR_NULL(rdpg.rp_folios[i])) {
-			rdpg.rp_folios[i] = NULL;
-			GOTO(out, rc = -ENOMEM);
-		}
-	}
+	rc = rdpg_folios_alloc(&rdpg);
+	if (rc)
+		RETURN(rc);
 
 	rdpg.rp_hash = body->mcb_offset;
 	nodemap_ii.ii_magic = IDX_INFO_MAGIC;
@@ -2966,12 +2957,7 @@ int nodemap_get_config_req(struct obd_device *mgs_obd,
 	ptlrpc_free_bulk(desc);
 
 out:
-	if (rdpg.rp_folios != NULL) {
-		for (i = 0; i < rdpg.rp_npages; i++)
-			if (rdpg.rp_folios[i])
-				folio_put(rdpg.rp_folios[i]);
-		OBD_FREE_PTR_ARRAY(rdpg.rp_folios, rdpg.rp_npages);
-	}
+	rdpg_folios_free(&rdpg);
 	return rc;
 }
 EXPORT_SYMBOL(nodemap_get_config_req);
