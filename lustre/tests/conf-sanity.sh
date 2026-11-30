@@ -5986,7 +5986,13 @@ test_81() { # LU-4665
 	local i
 	local saved_ostindex1=$OSTINDEX1
 	local LOV_V1_INSANE_STRIPE_INDEX=$(max_lov_stripe_index)
-	local invalid_index=$((LOV_V1_INSANE_STRIPE_INDEX+4))
+	local invalid_index
+
+	# mkfs.lustre rejects indices above 65503 only since LU-11850,
+	# older ones reject only >= INDEX_UNASSIGNED (65535)
+	(( OST1_VERSION >= $(version_code v2_16_52-126-gf70332330a) )) ||
+		LOV_V1_INSANE_STRIPE_INDEX=65532
+	invalid_index=$((LOV_V1_INSANE_STRIPE_INDEX + 4))
 
 	for i in $((LOV_V1_INSANE_STRIPE_INDEX + 3)) $((RANDOM + invalid_index)); do
 		echo -e "\nFormat ost1 with --index=$i, should fail"
