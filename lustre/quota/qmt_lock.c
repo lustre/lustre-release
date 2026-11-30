@@ -22,6 +22,22 @@
 
 #include "qmt_internal.h"
 
+/**
+ * qmt_res_has_lvb() - check that a resource holds quota master LVB data
+ * @res: DLM resource in the MDT namespace
+ *
+ * qmt_lvbo_init() sets lr_lvb_data only on a plain lock resource in the
+ * quota global sequence: an lquota_entry for a per-ID lock, or the global
+ * index dt_object for a global lock.  Check this before using lr_lvb_data.
+ *
+ * Return: true if @res holds quota master LVB data
+ */
+static bool qmt_res_has_lvb(const struct ldlm_resource *res)
+{
+	return res->lr_type == LDLM_PLAIN && res->lr_lvb_data &&
+	       res->lr_name.name[LUSTRE_RES_ID_SEQ_OFF] == FID_SEQ_QUOTA_GLB;
+}
+
 /* intent policy function called from mdt_intent_opc() when the intent is of
  * quota type */
 int qmt_intent_policy(const struct lu_env *env, struct lu_device *ld,
@@ -68,6 +84,9 @@ int qmt_intent_policy(const struct lu_env *env, struct lu_device *ld,
 	if (ldlm_rep == NULL)
 		RETURN(err_serious(-EFAULT));
 
+	if (!qmt_res_has_lvb(res))
+		GOTO(out, rc = -EPROTO);
+
 	uuid = &(*lockp)->l_export->exp_client_uuid;
 	switch (it->opc) {
 
@@ -98,7 +117,6 @@ int qmt_intent_policy(const struct lu_env *env, struct lu_device *ld,
 		 * lq_lvb_data anymore ... And do extra get
 		 * and put on it */
 		lqe = res->lr_lvb_data;
-		LASSERT(lqe != NULL);
 		lqe_getref(lqe);
 
 		rc = qmt_pool_lqes_lookup(env, qmt, lqe_rtype(lqe), stype,
@@ -391,6 +409,9 @@ int qmt_lvbo_update(struct lu_device *ld, struct ldlm_resource *res,
 		/* no need to update lvb for global quota locks */
 		RETURN(0);
 
+	if (!qmt_res_has_lvb(res))
+		RETURN(-EPROTO);
+
 	lvb = req_capsule_server_swab_get(&req->rq_pill, &RMF_DLM_LVB,
 					  lustre_swab_lquota_lvb);
 	if (lvb == NULL) {
@@ -400,7 +421,6 @@ int qmt_lvbo_update(struct lu_device *ld, struct ldlm_resource *res,
 	}
 
 	lqe = res->lr_lvb_data;
-	LASSERT(lqe != NULL);
 	lqe_getref(lqe);
 
 	/* allocate environement */
@@ -517,8 +537,7 @@ int qmt_lvbo_fill(struct lu_device *ld, struct ldlm_lock *lock, void *lvb,
 	LASSERT(res != NULL);
 	rc = 0;
 
-	if (res->lr_type != LDLM_PLAIN || res->lr_lvb_data == NULL ||
-	    res->lr_name.name[LUSTRE_RES_ID_SEQ_OFF] != FID_SEQ_QUOTA_GLB)
+	if (!qmt_res_has_lvb(res))
 		RETURN(-EINVAL);
 
 	env = lu_env_find();
@@ -576,7 +595,7 @@ int qmt_lvbo_free(struct lu_device *ld, struct ldlm_resource *res)
 
 	ENTRY;
 
-	if (res->lr_lvb_data == NULL)
+	if (!qmt_res_has_lvb(res))
 		RETURN(0);
 
 	if (res->lr_name.name[LUSTRE_RES_ID_QUOTA_SEQ_OFF] != 0) {

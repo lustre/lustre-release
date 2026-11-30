@@ -4127,6 +4127,9 @@ static int mdt_quota_dqacq(struct tgt_session_info *tsi)
 	if (qmt == NULL)
 		RETURN(err_serious(-EOPNOTSUPP));
 
+	if (!(exp_connect_flags(tsi->tsi_exp) & OBD_CONNECT_LIGHTWEIGHT))
+		RETURN(err_serious(-EPERM));
+
 	rc = qmt_hdls.qmth_dqacq(tsi->tsi_env, qmt, tgt_ses_req(tsi));
 	RETURN(rc);
 }
@@ -5893,6 +5896,10 @@ static int mdt_intent_opc(enum ldlm_intent_flags it_opc,
 
 		if (qmt == NULL)
 			RETURN(-EOPNOTSUPP);
+
+		if (!(exp_connect_flags(req->rq_export) &
+		      OBD_CONNECT_LIGHTWEIGHT))
+			RETURN(-EPERM);
 
 		if (mdt_rdonly(req->rq_export))
 			RETURN(-EROFS);

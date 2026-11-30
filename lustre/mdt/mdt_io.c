@@ -1584,11 +1584,15 @@ int mdt_dom_object_size(const struct lu_env *env, struct mdt_device *mdt,
 	if (IS_ERR(res))
 		RETURN(-ENOENT);
 
+	if (IS_LQUOTA_RES(res))
+		GOTO(out, rc = -ENOENT);
+
 	/* Update lvbo data if DoM lock returned or if LVB is not yet valid. */
 	if (dom_lock || !mdt_dom_lvb_is_valid(res))
 		mdt_dom_lvbo_update(res, NULL, NULL, false);
 
 	mdt_lvb2reply(res, mb, NULL);
+out:
 	ldlm_resource_putref(res);
 	RETURN(rc);
 }
@@ -1624,6 +1628,9 @@ int mdt_glimpse_enqueue(struct mdt_thread_info *mti, struct ldlm_namespace *ns,
 	int rc;
 
 	ENTRY;
+
+	if (IS_LQUOTA_RES(res))
+		RETURN(-EPROTO);
 
 	policy = ldlm_get_processing_policy(res);
 	LASSERT(policy != NULL);
@@ -1713,6 +1720,9 @@ int mdt_brw_enqueue(struct mdt_thread_info *mti, struct ldlm_namespace *ns,
 	int rc = 0;
 
 	ENTRY;
+
+	if (IS_LQUOTA_RES(res))
+		RETURN(-EPROTO);
 
 	req_capsule_set_size(mti->mti_pill, &RMF_MDT_MD, RCL_SERVER, 0);
 	req_capsule_set_size(mti->mti_pill, &RMF_ACL, RCL_SERVER, 0);

@@ -31,6 +31,10 @@ int mdt_dom_lvb_alloc(struct ldlm_resource *res)
 {
 	struct ost_lvb *lvb;
 
+	/* quota resources hold quota master LVB data, not DoM */
+	if (IS_LQUOTA_RES(res))
+		return -EPROTO;
+
 	mutex_lock(&res->lr_lvb_mutex);
 	if (res->lr_lvb_data == NULL) {
 		OBD_ALLOC_PTR(lvb);
@@ -54,6 +58,9 @@ int mdt_dom_lvb_alloc(struct ldlm_resource *res)
 int mdt_dom_lvb_is_valid(struct ldlm_resource *res)
 {
 	struct ost_lvb *res_lvb = res->lr_lvb_data;
+
+	if (IS_LQUOTA_RES(res))
+		return 0;
 
 	return !(res_lvb == NULL || OST_LVB_IS_ERR(res_lvb->lvb_blocks));
 }
