@@ -2113,10 +2113,13 @@ static int do_read_folio(struct file *file, struct folio *folio)
 	 * Direct read can fall back to buffered read, but DIO is done
 	 * with lockless i/o, and buffered requires LDLM locking, so in
 	 * this case we must restart without lockless.
+	 *
+	 * filemap_get_pages() may drop -ENOLCK and call ->read_folio()
+	 * again in the same io, so keep failing until the io is restarted.
 	 */
 	if (iocb_ki_flags_check(vio->vui_iocb, IOCB_DIRECT) &&
 	    lcc && lcc->lcc_type == LCC_RW &&
-	    !io->ci_dio_lock) {
+	    (!io->ci_dio_lock || io->ci_need_restart)) {
 		folio_unlock(folio);
 		io->ci_dio_lock = 1;
 		io->ci_need_restart = 1;

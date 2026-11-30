@@ -19054,6 +19054,35 @@ test_119y()
 }
 run_test 119y "racing mprotect does not let a DIO write send other data"
 
+test_119z()
+{
+	dio_readv_writev_support
+	$LCTL get_param osc.*.import | grep connect_flags: |
+		grep -q "unaligned_dio" ||
+			skip "need unaligned_dio support"
+
+	local file=$DIR/$tfile
+
+	stack_trap "rm -f $file"
+	$LFS setstripe -c 1 -i 0 $file || error "setstripe $file failed"
+	rwv -f $file -w -n 1 0x800000 || error "write $file failed"
+	cancel_lru_locks osc
+
+	# take the PW lock again without caching the pages to be read
+	rwv -f $file -w -s 0x700000 -n 1 0x1000 ||
+		error "write $file at 7MB failed"
+
+	# each iovec falls back to buffered read, the first two restart with
+	# the lock and read ahead, the last must not go lockless past them,
+	# or it deadlocks on the client's own PW lock
+	#define OBD_FAIL_LLITE_DIO_FALLBACK	0x143a
+	$LCTL set_param fail_loc=0x143a
+	stack_trap "$LCTL set_param fail_loc=0"
+	timeout 90s rwv -f $file -Dr -v -n 3 0x10001 0x10001 0x400000 ||
+		error "DIO readv with forced fallback failed"
+}
+run_test 119z "DIO readv fallback to buffered read"
+
 test_120a() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 	remote_mds_nodsh && skip "remote MDS with nodsh"
