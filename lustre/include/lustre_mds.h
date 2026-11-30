@@ -46,7 +46,6 @@ static inline int md_should_create(enum mds_open_flags open_flags)
 	       !(open_flags & MDS_OPEN_LEASE);
 }
 
-/* do NOT or the MAY_*'s, you'll get the weakest */
 static inline int mds_accmode(enum mds_open_flags open_flags)
 {
 	unsigned int may_mask = 0;
@@ -55,8 +54,9 @@ static inline int mds_accmode(enum mds_open_flags open_flags)
 		may_mask |= MAY_READ;
 	if (open_flags & (MDS_FMODE_WRITE | MDS_OPEN_TRUNC | MDS_OPEN_APPEND))
 		may_mask |= MAY_WRITE;
+	/* an exec open needs MAY_EXEC instead of MAY_READ */
 	if (open_flags & MDS_FMODE_EXEC)
-		may_mask = MAY_EXEC;
+		may_mask = (may_mask & ~MAY_READ) | MAY_EXEC;
 
 	return may_mask;
 }

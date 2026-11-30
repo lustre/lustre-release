@@ -428,8 +428,8 @@ static int mdt_mfd_open(struct mdt_thread_info *info, struct mdt_object *p,
 	if (rc)
 		RETURN(rc);
 
-	rc = mo_open(info->mti_env, mdt_object_child(o),
-		     created ? open_flags | MDS_OPEN_CREATED : open_flags,
+	info->mti_spec.sp_created = !!created;
+	rc = mo_open(info->mti_env, mdt_object_child(o), open_flags,
 		     &info->mti_spec);
 	if (rc != 0) {
 		/* If we allow the client to chgrp (CFS_SETGRP_PERM), but the
@@ -1943,7 +1943,8 @@ struct mdt_object *mdt_orphan_open(struct mdt_thread_info *info,
 		GOTO(out, rc);
 	}
 
-	rc = mo_open(env, mdt_object_child(obj), MDS_OPEN_CREATED, spec);
+	spec->sp_created = 1;
+	rc = mo_open(env, mdt_object_child(obj), 0, spec);
 	if (rc < 0)
 		CERROR("%s: cannot open volatile file "DFID", orphan "
 		       "file will be left in PENDING directory until "

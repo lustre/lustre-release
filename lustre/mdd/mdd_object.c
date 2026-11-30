@@ -4446,19 +4446,24 @@ void mdd_object_make_hint(const struct lu_env *env, struct mdd_object *parent,
 	nc->do_ops->do_ah_init(env, hint, np, nc, attr->la_mode & S_IFMT);
 }
 
-static int mdd_accmode(const struct lu_env *env, const struct lu_attr *la,
-		       enum mds_open_flags open_flags)
+static unsigned int mdd_accmode(const struct lu_env *env,
+				const struct lu_attr *la,
+				enum mds_open_flags open_flags)
 {
-	/* Sadly, NFSD reopens a file repeatedly during operation, so the
-	 * "acc_mode = 0" allowance for newly-created files isn't honoured.
-	 * NFSD uses the MDS_OPEN_OWNEROVERRIDE flag to say that a file
-	 * owner can write to a file even if it is marked readonly to hide
-	 * its brokenness. (bug 5781)
+	/* The client sets MDS_OPEN_OWNEROVERRIDE on an open without an
+	 * intent, after the VFS or NFSD checked the permission.  NFSD
+	 * reopens a file this way after creating it, so the owner must be
+	 * able to write a file created read-only. (b=5781)
+	 *
+	 * Skip the mode check only if the owner could change the mode of
+	 * the file: with the nodemap file_perms role, and if the file is
+	 * not immutable or append-only.
 	 */
-	if (open_flags & MDS_OPEN_OWNEROVERRIDE) {
-		struct lu_ucred *uc = lu_ucred_check(env);
+	if ((open_flags & MDS_OPEN_OWNEROVERRIDE) &&
+	    !(la->la_flags & (LUSTRE_IMMUTABLE_FL | LUSTRE_APPEND_FL))) {
+		const struct lu_ucred *uc = lu_ucred_check(env);
 
-		if ((uc == NULL) || (la->la_uid == uc->uc_fsuid))
+		if (uc && uc->uc_rbac_file_perms && la->la_uid == uc->uc_fsuid)
 			return 0;
 	}
 
@@ -4472,7 +4477,7 @@ static int mdd_accmode(const struct lu_env *env, const struct lu_attr *la,
  * @obj: metadata object
  * @attr: common attribute of the object
  * @open_flags: MDS flags passed from client
- * @is_replay: Additional params passed to open/create
+ * @spec: additional parameters of the open
  *
  * Return:
  * * O on success
@@ -4481,7 +4486,8 @@ static int mdd_accmode(const struct lu_env *env, const struct lu_attr *la,
 static int mdd_open_sanity_check(const struct lu_env *env,
 				 struct mdd_object *obj,
 				 const struct lu_attr *attr,
-				 enum mds_open_flags open_flags, int is_replay)
+				 enum mds_open_flags open_flags,
+				 const struct md_op_spec *spec)
 {
 	unsigned int may_mask;
 	int rc;
@@ -4491,19 +4497,26 @@ static int mdd_open_sanity_check(const struct lu_env *env,
 	/* EEXIST check, also opening of *open* orphans is allowed so we can
 	 * open-by-handle unlinked files
 	 */
-	if (mdd_is_dead_obj(obj) && !is_replay &&
+	if (mdd_is_dead_obj(obj) && !spec->no_create &&
 	    likely(!(mdd_is_orphan_obj(obj) && obj->mod_count > 0)))
 		RETURN(-ENOENT);
 
 	if (S_ISLNK(attr->la_mode))
 		RETURN(-ELOOP);
 
-	may_mask = mdd_accmode(env, attr, open_flags);
+	if (mds_accmode(open_flags) & MAY_WRITE) {
+		if (S_ISDIR(attr->la_mode))
+			RETURN(-EISDIR);
 
-	if (S_ISDIR(attr->la_mode) && (may_mask & MAY_WRITE))
-		RETURN(-EISDIR);
+		/* Nobody gets write access to an immutable file */
+		if ((attr->la_valid & LA_FLAGS) &&
+		    (attr->la_flags & LUSTRE_IMMUTABLE_FL))
+			RETURN(-EACCES);
+	}
 
-	if (!(open_flags & MDS_OPEN_CREATED)) {
+	/* the creator may open a new file whatever its mode */
+	if (!spec->sp_created) {
+		may_mask = mdd_accmode(env, attr, open_flags);
 		rc = mdd_permission_internal(env, obj, attr, may_mask);
 		if (rc)
 			RETURN(rc);
@@ -4557,8 +4570,7 @@ static int mdd_open(const struct lu_env *env, struct md_object *obj,
 	if (rc != 0)
 		GOTO(out, rc);
 
-	rc = mdd_open_sanity_check(env, mdd_obj, attr, open_flags,
-				   spec->no_create);
+	rc = mdd_open_sanity_check(env, mdd_obj, attr, open_flags, spec);
 	if ((rc == -EACCES) && (mdd->mdd_cl.mc_current_mask & BIT(CL_DN_OPEN)))
 		type = CL_DN_OPEN;
 	else if (rc != 0)
