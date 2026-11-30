@@ -1978,7 +1978,8 @@ void ll_merge_blocks_try(const struct lu_env *env, struct inode *inode)
  *
  * FILE, MIRROR, and STRIPE are accepted. A mirror id must be in
  * [1, MIRROR_ID_MAX]. STRIPE ios_stripe_idx must be less than
- * LOV_EC_MAX_CODING_STRIPES. OBJECT is reserved.
+ * LOV_EC_MAX_CODING_STRIPES. OBJECT is reserved. LL_IO_SCOPE_FL_NDELAY
+ * is only for MIRROR and STRIPE.
  *
  * Return: 0 on success, -EOPNOTSUPP if reserved, otherwise -EINVAL
  */
@@ -1986,7 +1987,7 @@ static int ll_io_scope_validate(const struct ll_ioc_io_scope *scope)
 {
 	int i;
 
-	if (scope->ios_flags != 0)
+	if (scope->ios_flags & ~LL_IO_SCOPE_FL_NDELAY)
 		return -EINVAL;
 
 	for (i = 0; i < ARRAY_SIZE(scope->ios_padding); i++) {
@@ -1998,7 +1999,7 @@ static int ll_io_scope_validate(const struct ll_ioc_io_scope *scope)
 	case LL_IO_SCOPE_FILE:
 		if (scope->ios_mirror_id != 0 ||
 		    scope->ios_layout_version != 0 ||
-		    scope->ios_stripe_idx != 0)
+		    scope->ios_stripe_idx != 0 || scope->ios_flags != 0)
 			return -EINVAL;
 		break;
 	case LL_IO_SCOPE_MIRROR:
@@ -2100,9 +2101,9 @@ void ll_io_scope_init(struct cl_io *io, const struct file *file,
 	case LL_IO_SCOPE_MIRROR:
 	case LL_IO_SCOPE_STRIPE:
 		/* designated I/O has only one source; do not retry other
-		 * mirrors
+		 * mirrors, but fail rather than wait for an OST if asked
 		 */
-		io->ci_ndelay = 0;
+		io->ci_ndelay = !!(ios->ios_flags & LL_IO_SCOPE_FL_NDELAY);
 		io->ci_designated_mirror = ios->ios_mirror_id;
 		if (ios->ios_layout_version != 0)
 			io->ci_layout_version = ios->ios_layout_version;
@@ -5903,12 +5904,13 @@ again:
 			    ll_i2info(inode)->lli_attr_valid & OBD_MD_FLSIZE)
 				goto again;
 		}
-		if (io->ci_ndelay) {
+		/* designated I/O with LL_IO_SCOPE_FL_NDELAY must not wait */
+		if (io->ci_ndelay && !io->ci_designated_mirror) {
 			io->ci_ndelay = 0;
 			goto again;
 		}
 		/* still unavailable, e.g. deactivated: EOF is not known */
-		retval = -EIO;
+		retval = io->ci_ndelay ? -EAGAIN : -EIO;
 	}
 	/* every mirror has been tried: wait for the OSTs */
 	if (rc == -EIO && io->ci_ndelay && io->ci_tried_all_mirrors) {

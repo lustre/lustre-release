@@ -11,6 +11,7 @@ lfs-mirror-resync \- resynchronize an out-of-sync mirrored file
 .RB [ --stats ]
 .RB [ --stats-interval=\c
 .IR INTERVAL_SECONDS ]
+.RB [ --wait ]
 .IR MIRRORED_FILE " [" MIRRORED_FILE2 " ...]"
 .YS
 .SH DESCRIPTION
@@ -59,6 +60,20 @@ Without
 the stale parity of a stale
 .B nosync
 data mirror is left stale with it.
+.P
+The parity of an erasure coded mirror is computed from its data, and with no
+stale mirror it is verified against the data, so every OST of the parity and
+of its data must be available.
+If one of them cannot be reached, the command fails at once with
+.BR EAGAIN ,
+leaving the file as it was, unless
+.B --wait
+is given.
+If one stops during the resync, the command fails too, and the file stays in
+the
+.B sync_pending
+state, with its parity partly rewritten, until it is resynced again.
+Its access and modification times are then not restored.
 .SH OPTIONS
 .TP
 .BI --only " MIRROR_ID\fR[,...]"
@@ -98,6 +113,12 @@ MiB/s. An optional suffix can be used to specify units in
 or
 .BR G igabytes
 per second.
+.TP
+.B --wait
+Wait for an OST of an erasure coded mirror or of its data that cannot be
+reached to return, e.g. after an OSS failover, rather than fail with
+.BR EAGAIN .
+If the OST stops during the resync, start it over once the OST is back.
 .SH EXAMPLES
 Resynchronize all of the stale and sync-able mirror(s) for /mnt/lustre/file1
 and /mnt/lustre/file2:

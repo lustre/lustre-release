@@ -133,7 +133,8 @@ static inline int lfs_mirror_read(int argc, char **argv);
 static inline int lfs_mirror_write(int argc, char **argv);
 static inline int lfs_mirror_copy(int argc, char **argv);
 static inline int lfs_mirror_verify_file(const char *fname, __u16 *mirror_ids,
-					 int ids_nr, int verbose, int stale);
+					 int ids_nr, int verbose, int stale,
+					 bool wait_ost);
 static int lfs_pcc_attach(int argc, char **argv);
 static int lfs_pcc_attach_fid(int argc, char **argv);
 static int lfs_pcc_detach(int argc, char **argv);
@@ -327,12 +328,12 @@ command_t mirror_cmdlist[] = {
 		"usage: lfs mirror resync [--only MIRROR_ID[,...]]|\n"
 		"\t\t[--stats|--stats-interval=SECONDS]\n"
 		"\t\t[--bandwidth|-W BANDWIDTH_MB[MG]]\n"
-		"\t\t[--force-resync|-f]\n"
+		"\t\t[--force-resync|-f] [--wait]\n"
 		"\t\tMIRRORED_FILE [MIRRORED_FILE2...]\n" },
 	{ .pc_name = "verify", .pc_func = lfs_mirror_verify,
 	  .pc_help = "Verify mirrored file(s).\n"
 		"usage: lfs mirror verify [--only MIRROR_ID[,...]]\n"
-		"\t\t[--stale|-s] [--verbose|-v]\n"
+		"\t\t[--stale|-s] [--verbose|-v] [--wait]\n"
 		"\t\tMIRRORED_FILE [MIRRORED_FILE2 ...]\n" },
 	{ .pc_help = NULL }
 };
@@ -15657,18 +15658,150 @@ static bool lfs_mirror_resync_comp_has(const struct llapi_resync_comp *comps,
 	return false;
 }
 
-int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
-			   __u16 *mirror_ids, int ids_nr,
-			   long stats_interval_sec, long bandwidth_bytes_sec,
-			   bool force_resync)
+/* seconds between checks for an OST that resync waits for */
+#define LFS_OST_WAIT_SEC	5
+
+/*
+ * stat() @fname for its type only, which needs no glimpse of the OSTs, so it
+ * does not wait for one that is down when the size of the file is not known
+ */
+static int lfs_stat_mode(const char *fname, mode_t *mode)
+{
+#ifdef HAVE_STATX
+	struct statx stx;
+
+	if (statx(AT_FDCWD, fname, 0, STATX_TYPE, &stx) < 0)
+		return -errno;
+	*mode = stx.stx_mode;
+#else
+	struct stat stbuf;
+
+	if (stat(fname, &stbuf) < 0)
+		return -errno;
+	*mode = stbuf.st_mode;
+#endif
+	return 0;
+}
+
+/**
+ * lfs_mirror_wait_osts() - Check, or wait, that EC resync can reach its OSTs
+ * @fname: file name, for messages
+ * @fd: open file
+ * @layout: layout of the file
+ * @ec_ids: ids of the EC parity components to resync or verify
+ * @ec_count: number of ids in @ec_ids
+ * @wait_ost: wait for an OST that cannot be reached, rather than fail
+ *
+ * Return: 0 if every OST answered at once, 1 if lfs had to wait for one,
+ * -EAGAIN if one cannot be reached and @wait_ost is not set, other -errno
+ */
+static int lfs_mirror_wait_osts(const char *fname, int fd,
+				struct llapi_layout *layout,
+				const __u32 *ec_ids, int ec_count,
+				bool wait_ost)
+{
+	bool waited = false;
+	__u32 ost_idx;
+	int rc;
+
+	while ((rc = llapi_ec_osts_check(fd, layout, ec_ids, ec_count,
+					 &ost_idx)) == -EAGAIN) {
+		if (!wait_ost) {
+			fprintf(stderr, "%s: '%s' OST%04x unavailable\n",
+				progname, fname, ost_idx);
+			return rc;
+		}
+		if (!waited)
+			fprintf(stderr, "%s: '%s' waiting for OST%04x\n",
+				progname, fname, ost_idx);
+		waited = true;
+		sleep(LFS_OST_WAIT_SEC);
+	}
+	if (rc < 0)
+		fprintf(stderr, "%s: '%s' cannot check the OSTs: %s\n",
+			progname, fname, strerror(-rc));
+
+	return rc < 0 ? rc : waited;
+}
+
+/* times to start over a failed EC resync or verify while the OSTs answer */
+#define LFS_OST_RETRIES		3
+
+/**
+ * lfs_mirror_retry_osts() - Whether an EC resync or verify should start over
+ * @fname: file name, for messages
+ * @fd: open file
+ * @layout: layout of the file
+ * @ec_ids: ids of the EC parity components to resync or verify
+ * @ec_count: number of ids in @ec_ids
+ * @wait_ost: wait for an OST that cannot be reached
+ * @rcp: error of the resync or verify, set to -EAGAIN if an OST cannot be
+ *	reached now
+ * @retries: times it started over while the OSTs answered
+ *
+ * The I/O of the resync is not resent, so start over a few times, after a
+ * pause, if every OST answers now, e.g. after a lost RPC, a quick failover,
+ * a checksum error or -EINPROGRESS from an OST, and with @wait_ost also
+ * once an OST is back.
+ *
+ * Return: true to start over
+ */
+static bool lfs_mirror_retry_osts(const char *fname, int fd,
+				  struct llapi_layout *layout,
+				  const __u32 *ec_ids, int ec_count,
+				  bool wait_ost, int *rcp, int *retries)
+{
+	int rc;
+
+	/* errors of an RPC to an OST that could not be reached */
+	switch (*rcp) {
+	case -EAGAIN:
+	case -EIO:
+	case -ENODEV:
+	case -ENOTCONN:
+	case -ESHUTDOWN:
+	case -ETIMEDOUT:
+		break;
+	default:
+		return false;
+	}
+
+	rc = lfs_mirror_wait_osts(fname, fd, layout, ec_ids, ec_count,
+				  wait_ost);
+	if (rc == 1) {
+		*retries = 0;
+		return true;
+	}
+	/* as when the OST was unavailable before the resync */
+	if (rc == -EAGAIN)
+		*rcp = rc;
+
+	if (rc || ++*retries > LFS_OST_RETRIES)
+		return false;
+
+	/* the error may last a while, as for -EINPROGRESS */
+	sleep(LFS_OST_WAIT_SEC);
+	return true;
+}
+
+static int lfs_mirror_resync_file_wait(const char *fname,
+				       struct ll_ioc_lease *ioc,
+				       __u16 *mirror_ids, int ids_nr,
+				       long stats_interval_sec,
+				       long bandwidth_bytes_sec,
+				       bool force_resync, bool wait_ost)
 {
 	struct llapi_resync_comp
 		stale_comp_array[LFS_RESYNC_COMPS_MAX] = { { 0 } };
 	struct llapi_layout *new_layout;
 	struct llapi_layout *layout;
+	__u32 ec_ids[ARRAY_SIZE(stale_comp_array)];
 	struct stat stbuf;
 	int stale_comp_count = 0;
+	int ec_count = 0;
+	int retries = 0;
 	uint32_t flr_state;
+	mode_t mode;
 	uint64_t start;
 	uint64_t end;
 	int idx;
@@ -15676,13 +15809,13 @@ int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
 	int rc;
 	int rc2;
 
-	if (stat(fname, &stbuf) < 0) {
+	rc = lfs_stat_mode(fname, &mode);
+	if (rc < 0) {
 		fprintf(stderr, "%s: cannot stat file '%s': %s.\n", progname,
-			fname, strerror(errno));
-		rc = -errno;
+			fname, strerror(-rc));
 		goto error;
 	}
-	if (!S_ISREG(stbuf.st_mode)) {
+	if (!S_ISREG(mode)) {
 		fprintf(stderr, "%s: '%s' is not a regular file.\n", progname,
 			fname);
 		rc = -EINVAL;
@@ -15769,7 +15902,11 @@ int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
 			 * no --force-resync
 			 * Check if mirrors are consistent - if not, error
 			 */
-			rc = lfs_mirror_verify_file(fname, NULL, 0, 0, 0);
+			rc = lfs_mirror_verify_file(fname, NULL, 0, 0, 0,
+						    wait_ost);
+			/* the data was not verified, as already reported */
+			if (rc == -EAGAIN)
+				goto free_layout;
 			/* a parity of a later EC version is left as is */
 			if (rc < 0 && rc != -EOPNOTSUPP) {
 				/* mirrors inconsistent but no stale flags */
@@ -15785,7 +15922,11 @@ int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
 			/* Normal resync with no stale components and no --only
 			 * Check if mirrors are consistent - if not, error
 			 */
-			rc = lfs_mirror_verify_file(fname, NULL, 0, 0, 0);
+			rc = lfs_mirror_verify_file(fname, NULL, 0, 0, 0,
+						    wait_ost);
+			/* the data was not verified, as already reported */
+			if (rc == -EAGAIN)
+				goto free_layout;
 			/* a parity of a later EC version is left as is */
 			if (rc < 0 && rc != -EOPNOTSUPP) {
 				/* file has inconsistency but no stale flags */
@@ -15798,6 +15939,32 @@ int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
 			rc = 0;
 			goto free_layout;
 		}
+	}
+
+	/* The parity cannot be computed without its data, and the data
+	 * version flush of the resync lease would wait for the OSTs, so
+	 * check them first and leave the file as it is (LU-20958).
+	 */
+	for (idx = 0; idx < stale_comp_count; idx++) {
+		uint32_t flags;
+
+		if (!llapi_layout_comp_use_id(layout,
+					      stale_comp_array[idx].lrc_id) &&
+		    !llapi_layout_comp_flags_get(layout, &flags) &&
+		    flags & LCME_FL_PARITY)
+			ec_ids[ec_count++] = stale_comp_array[idx].lrc_id;
+	}
+	rc = lfs_mirror_wait_osts(fname, fd, layout, ec_ids, ec_count,
+				  wait_ost);
+	if (rc < 0)
+		goto free_layout;
+
+	/* the timestamps to restore, now that the OSTs answer the glimpse */
+	if (fstat(fd, &stbuf) < 0) {
+		rc = -errno;
+		fprintf(stderr, "%s: cannot stat file '%s': %s.\n", progname,
+			fname, strerror(-rc));
+		goto free_layout;
 	}
 
 	ioc->lil_mode = LL_LEASE_WRLCK;
@@ -15849,16 +16016,29 @@ int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
 		goto free_layout;
 	}
 
+resync:
 	/* on error, still clear STALE from the components that were synced */
 	rc = llapi_mirror_resync_many_params(fd, layout, stale_comp_array,
 					     stale_comp_count, start, end,
 					     stats_interval_sec,
 					     bandwidth_bytes_sec);
+	/* an OST stopped during the resync: start over once it is back */
+	if (rc < 0 && ec_count > 0 &&
+	    lfs_mirror_retry_osts(fname, fd, layout, ec_ids, ec_count,
+				  wait_ost, &rc, &retries)) {
+		if (llapi_lease_check(fd) == LL_LEASE_WRLCK) {
+			for (idx = 0; idx < stale_comp_count; idx++)
+				stale_comp_array[idx].lrc_synced = true;
+			goto resync;
+		}
+		fprintf(stderr, "%s: '%s' lost lease lock.\n", progname, fname);
+	}
 	if (rc < 0)
 		llapi_error(LLAPI_MSG_ERROR, rc, "fail to mirror resync '%s'\n",
 			    fname);
 
-	rc2 = migrate_set_timestamps(fd, &stbuf);
+	/* setting the timestamps would wait for an OST that is unavailable */
+	rc2 = rc == -EAGAIN ? 0 : migrate_set_timestamps(fd, &stbuf);
 	if (rc2 < 0) {
 		fprintf(stderr, "%s: '%s' cannot set timestamps: %s\n",
 			progname, fname, strerror(-rc2));
@@ -15909,6 +16089,17 @@ error:
 	return rc;
 }
 
+int lfs_mirror_resync_file(const char *fname, struct ll_ioc_lease *ioc,
+			   __u16 *mirror_ids, int ids_nr,
+			   long stats_interval_sec, long bandwidth_bytes_sec,
+			   bool force_resync)
+{
+	return lfs_mirror_resync_file_wait(fname, ioc, mirror_ids, ids_nr,
+					   stats_interval_sec,
+					   bandwidth_bytes_sec, force_resync,
+					   false);
+}
+
 static inline int lfs_mirror_resync(int argc, char **argv)
 {
 	struct option long_opts[] = {
@@ -15919,6 +16110,7 @@ static inline int lfs_mirror_resync(int argc, char **argv)
 	{ .val = LFS_STATS_INTERVAL_OPT,
 			.name = "stats-interval", .has_arg = required_argument},
 	{ .val = 'f',	.name = "force-resync", .has_arg = no_argument },
+	{ .val = LFS_WAIT_OPT, .name = "wait",	.has_arg = no_argument },
 	{ .name = NULL } };
 	struct ll_ioc_lease *ioc = NULL;
 	__u16 mirror_ids[128] = { 0 };
@@ -15929,6 +16121,8 @@ static inline int lfs_mirror_resync(int argc, char **argv)
 	int c;
 	int rc = 0;
 	bool force_resync = false;
+	bool wait_ost = false;
+	bool unavail = false;
 
 	while ((c = getopt_long(argc, argv, "ho:W:f", long_opts, NULL)) >= 0) {
 		char *end;
@@ -15962,6 +16156,9 @@ static inline int lfs_mirror_resync(int argc, char **argv)
 			break;
 		case 'f':
 			force_resync = true;
+			break;
+		case LFS_WAIT_OPT:
+			wait_ost = true;
 			break;
 		default:
 			fprintf(stderr, "%s: unrecognized option '%s'\n",
@@ -16003,15 +16200,21 @@ static inline int lfs_mirror_resync(int argc, char **argv)
 	}
 
 	for (; optind < argc; optind++) {
-		rc = lfs_mirror_resync_file(argv[optind], ioc,
-					    mirror_ids, ids_nr,
-					    stats_interval_sec,
-					    bandwidth_bytes_sec, force_resync);
+		rc = lfs_mirror_resync_file_wait(argv[optind], ioc,
+						 mirror_ids, ids_nr,
+						 stats_interval_sec,
+						 bandwidth_bytes_sec,
+						 force_resync, wait_ost);
+		if (rc == -EAGAIN)
+			unavail = true;
 		/* ignore previous file's error, continue with next file */
 
 		/* reset ioc */
 		memset(ioc, 0, sizeof(*ioc) + sizeof(__u32) * IOC_IDS_MAX);
 	}
+	if (unavail && !wait_ost)
+		fprintf(stderr, "%s: use --wait to wait for unavailable OSTs\n",
+			progname);
 
 	free(ioc);
 error:
@@ -16267,7 +16470,7 @@ static ssize_t mirror_dump_parity(int fd, unsigned int mirror_id,
 			return rc == -ENOENT ? result : rc;
 
 		to_read = MIN((size_t)chunk, count);
-		bytes_read = llapi_mirror_read_parity(fd, mirror_id, stripe,
+		bytes_read = llapi_mirror_read_parity(fd, mirror_id, stripe, 0,
 						      buf, to_read, ec_pos);
 		if (bytes_read < 0)
 			return bytes_read;
@@ -17935,6 +18138,7 @@ next_mirror:
  * @layout:      Mirror component list.
  * @ecs:         Output array of EC parity component ids.
  * @ecs_size:    Capacity of the @ecs array.
+ * @with_stale:  also collect STALE parity components, without an error
  *
  * Walks @layout and collects the ids of every EC parity component
  * (LCME_FL_PARITY) that is eligible for verification. NOSYNC components,
@@ -17942,13 +18146,14 @@ next_mirror:
  * computed from the stale data of a NOSYNC mirror, which resync leaves
  * stale, are skipped silently; other STALE parity components are treated
  * as an error since their on-disk parities cannot be meaningfully compared
- * against the data.
+ * against the data, unless @with_stale is set to find the OSTs that a
+ * resync or verify reads.
  *
  * Return: number of EC parity components written to @ecs on success, or a
  * negative errno on failure.
  */
 static inline int lfs_mirror_prepare_ec(struct llapi_layout *layout, __u32 *ecs,
-					size_t ecs_size)
+					size_t ecs_size, bool with_stale)
 {
 	struct llapi_resync_comp *resync_comps;
 	int resync_count;
@@ -18015,11 +18220,13 @@ static inline int lfs_mirror_prepare_ec(struct llapi_layout *layout, __u32 *ecs,
 			if (!lfs_mirror_resync_comp_has(resync_comps,
 							resync_count, id))
 				goto next;
-			rc = -ESTALE;
-			fprintf(stderr,
-				"%s: EC component 0x%x is stale.\n",
-				progname, id);
-			goto error;
+			if (!with_stale) {
+				rc = -ESTALE;
+				fprintf(stderr,
+					"%s: EC component 0x%x is stale.\n",
+					progname, id);
+				goto error;
+			}
 		}
 
 		if (i >= ecs_size) {
@@ -18056,6 +18263,8 @@ error:
  * @ids_nr: Number of specified mirror ids.
  * @verbose: Verbose mode.
  * @stale: %True if stale marking is requested
+ * @wait_ost: wait for an OST of the EC parity or its data to return,
+ *	rather than fail with -EAGAIN at once
  *
  * This function verifies that each SYNC mirror of a mirrored file
  * specified by @fname contains exactly the same data.
@@ -18071,7 +18280,7 @@ error:
  */
 static inline
 int lfs_mirror_verify_file(const char *fname, __u16 *mirror_ids, int ids_nr,
-			   int verbose, int stale)
+			   int verbose, int stale, bool wait_ost)
 {
 	struct verify_chunk chunks_array[1024] = { };
 	__u32 ec_array[1024] = { };
@@ -18085,6 +18294,8 @@ int lfs_mirror_verify_file(const char *fname, __u16 *mirror_ids, int ids_nr,
 	int rc = 0;
 	int rc1 = 0;
 	int rc2 = 0;
+	int retries = 0;
+	bool check_lease = false;
 
 	if (stat(fname, &stbuf) < 0) {
 		fprintf(stderr, "%s: cannot stat file '%s': %s.\n",
@@ -18167,6 +18378,19 @@ int lfs_mirror_verify_file(const char *fname, __u16 *mirror_ids, int ids_nr,
 
 	if (verbose > 2)
 		print_chunks(fname, chunks_array, chunk_count);
+
+	/* the parity cannot be verified without its data, nor can the data
+	 * mirror of the parity be compared with the others (LU-20958)
+	 */
+	ec_count = lfs_mirror_prepare_ec(layout, ec_array,
+					 ARRAY_SIZE(ec_array), true);
+	if (ec_count > 0) {
+		rc = lfs_mirror_wait_osts(fname, fd, layout, ec_array,
+					  ec_count, wait_ost);
+		if (rc < 0)
+			goto free_layout;
+		check_lease = rc == 1;
+	}
 
 	if (ids_nr <= 0) {
 		/* Check for and display stale mirrors */
@@ -18256,13 +18480,27 @@ int lfs_mirror_verify_file(const char *fname, __u16 *mirror_ids, int ids_nr,
 
 	/* find ec components to be verified */
 	ec_count = lfs_mirror_prepare_ec(layout, ec_array,
-					 ARRAY_SIZE(ec_array));
+					 ARRAY_SIZE(ec_array), false);
 	if (ec_count < 0) {
 		rc = ec_count;
 		goto free_layout;
 	}
 
+verify_ec:
+	/* a writer may have come while lfs waited for the OST */
+	if (check_lease && llapi_lease_check(fd) != LL_LEASE_RDLCK) {
+		fprintf(stderr, "%s: '%s' lost lease lock.\n", progname, fname);
+		rc = -EBUSY;
+		goto free_layout;
+	}
 	rc = llapi_ec_verify_comps(fd, layout, ec_array, ec_count);
+	/* an OST stopped during the verify: start over once it is back */
+	if (rc < 0 &&
+	    lfs_mirror_retry_osts(fname, fd, layout, ec_array, ec_count,
+				  wait_ost, &rc, &retries)) {
+		check_lease = true;
+		goto verify_ec;
+	}
 
 free_layout:
 	llapi_layout_free(layout);
@@ -18299,7 +18537,10 @@ static inline int lfs_mirror_verify(int argc, char **argv)
 	{ .val = 'o',	.name = "only",		.has_arg = required_argument },
 	{ .val = 's',	.name = "stale",	.has_arg = no_argument},
 	{ .val = 'v',	.name = "verbose",	.has_arg = no_argument },
+	{ .val = LFS_WAIT_OPT, .name = "wait",	.has_arg = no_argument },
 	{ .name = NULL } };
+	bool wait_ost = false;
+	bool unavail = false;
 
 	snprintf(cmd, sizeof(cmd), "%s %s", progname, argv[0]);
 	progname = cmd;
@@ -18329,6 +18570,9 @@ static inline int lfs_mirror_verify(int argc, char **argv)
 			break;
 		case 'v':
 			verbose++;
+			break;
+		case LFS_WAIT_OPT:
+			wait_ost = true;
 			break;
 		default:
 			fprintf(stderr, "%s: unrecognized option '%s'\n",
@@ -18363,10 +18607,15 @@ static inline int lfs_mirror_verify(int argc, char **argv)
 	rc = 0;
 	for (; optind < argc; optind++) {
 		rc1 = lfs_mirror_verify_file(argv[optind], mirror_ids, ids_nr,
-					     verbose, stale);
+					     verbose, stale, wait_ost);
+		if (rc1 == -EAGAIN)
+			unavail = true;
 		if (rc1 < 0)
 			rc = rc1;
 	}
+	if (unavail && !wait_ost)
+		fprintf(stderr, "%s: use --wait to wait for unavailable OSTs\n",
+			progname);
 error:
 	return rc;
 }

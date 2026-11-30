@@ -1209,7 +1209,12 @@ struct llapi_layout *llapi_layout_get_by_fd(int fd,
 	struct lov_user_md *lum;
 	struct llapi_layout *layout = NULL;
 	ssize_t bytes_read;
+	mode_t mode;
+#ifdef HAVE_STATX
+	struct statx stx;
+#else
 	struct stat st;
+#endif
 
 	lum_len = XATTR_SIZE_MAX;
 	lum = malloc(lum_len);
@@ -1228,12 +1233,21 @@ struct llapi_layout *llapi_layout_get_by_fd(int fd,
 	/* Directories may have a positive non-zero lum->lmm_stripe_count
 	 * yet have an empty lum->lmm_objects array. For non-directories the
 	 * amount of data returned from the kernel must be consistent
-	 * with the stripe count. */
+	 * with the stripe count.  Only the type is needed, which needs no
+	 * glimpse, so that this does not wait for an OST that is down.
+	 */
+#ifdef HAVE_STATX
+	if (statx(fd, "", AT_EMPTY_PATH, STATX_TYPE, &stx) < 0)
+		goto out;
+	mode = stx.stx_mode;
+#else
 	if (fstat(fd, &st) < 0)
 		goto out;
+	mode = st.st_mode;
+#endif
 
 	layout = llapi_layout_get_by_xattr(lum, bytes_read,
-			S_ISDIR(st.st_mode) ? 0 : LLAPI_LAYOUT_GET_CHECK);
+			S_ISDIR(mode) ? 0 : LLAPI_LAYOUT_GET_CHECK);
 out:
 	free(lum);
 	return layout;
@@ -4887,6 +4901,11 @@ out_unsynced:
 /* Max byte range to zero-fill when punch is unsupported (e.g. osd-zfs) */
 #define EC_PUNCH_OR_CLEAR_MAX_ZERO_LEN	(4096ULL * ONE_MB)
 
+/* EC resync and verify fail with EAGAIN rather than wait for an OST, so that
+ * the caller can report it, or wait for the OST itself (LU-20958)
+ */
+#define EC_IOS_FLAGS	LL_IO_SCOPE_FL_NDELAY
+
 /**
  * llapi_ec_compute_parities() - Compute parities for a single RAID set
  * @fd: file descriptor to read data from
@@ -4975,8 +4994,10 @@ static int llapi_ec_compute_parities(int fd, struct llapi_layout *layout,
 
 		to_read = min_t(uint64_t, end_pos, stripe_end) - data_pos;
 		while (to_read) {
-			bytes_read = llapi_mirror_read(fd, data_id, read_buf,
-						       to_read, data_pos);
+			bytes_read = llapi_mirror_read_flags(fd, data_id,
+							     EC_IOS_FLAGS,
+							     read_buf, to_read,
+							     data_pos);
 			/*
 			 * We are careful to not read beyond eof so we can treat
 			 * ==0 as an unrecoverable error.
@@ -5042,7 +5063,7 @@ static int llapi_mirror_punch_or_clear(int fd, uint32_t mirror_id, int p,
 		return 0;
 
 	/* Punch hits all p parity stripes that share @pos. */
-	rc = llapi_mirror_punch(fd, mirror_id, pos, len);
+	rc = llapi_mirror_punch_flags(fd, mirror_id, EC_IOS_FLAGS, pos, len);
 	if (rc == 0) {
 		/* One ioctl, but still tick stats so lamigo sees liveness. */
 		llapi_resync_progress_account(progress, 0, 0);
@@ -5081,7 +5102,8 @@ static int llapi_mirror_punch_or_clear(int fd, uint32_t mirror_id, int p,
 			ssize_t written;
 
 			written = llapi_mirror_write_parity(fd, mirror_id, i,
-							    buf, chunk, pos);
+							    EC_IOS_FLAGS, buf,
+							    chunk, pos);
 			if (written < 0)
 				return written;
 			if ((uint64_t)written != chunk)
@@ -5129,7 +5151,8 @@ llapi_ec_verify_zero_content(int fd, uint32_t mirror_id, int stripe,
 		ssize_t bytes_read;
 
 		bytes_read = llapi_mirror_read_parity(fd, mirror_id, stripe,
-						      buf, chunk, (off_t)pos);
+						      EC_IOS_FLAGS, buf, chunk,
+						      (off_t)pos);
 		/* SEEK_DATA found data; 0 means size changed during verify. */
 		if (bytes_read == 0)
 			bytes_read = -EBUSY;
@@ -5207,7 +5230,8 @@ llapi_ec_verify_hole_by_seek_or_zero_content(int fd, uint32_t mirror_id,
 	if (end < pos)
 		return -EOVERFLOW;
 
-	data_off = llapi_mirror_data_seek(fd, mirror_id, pos, &data_len);
+	data_off = llapi_mirror_data_seek_flags(fd, mirror_id, EC_IOS_FLAGS,
+						pos, &data_len);
 	if (data_off < 0) {
 		llapi_error(LLAPI_MSG_ERROR, data_off,
 			    "failed to SEEK_DATA parity mirror=%u at ec_pos=%llu",
@@ -5325,7 +5349,7 @@ llapi_ec_write_parities(int fd, int k, int p, uint64_t ec_pos, uint32_t skip,
 				continue;
 			len = c->pos + c->len - pos;
 			bytes_written = llapi_mirror_write_parity(fd, mirror,
-				i - k, &write_buf[pos], len, off);
+				i - k, EC_IOS_FLAGS, &write_buf[pos], len, off);
 			if (bytes_written < 0) {
 				llapi_error(LLAPI_MSG_ERROR, bytes_written,
 					    "could not write ec parities");
@@ -5394,7 +5418,8 @@ static int llapi_ec_verify_parities(int fd, int k, int p, uint64_t ec_pos,
 		uint8_t *expected = stripe_ptrs[k + i] + skip;
 		ssize_t bytes_read;
 
-		bytes_read = llapi_mirror_read_parity(fd, mirror, i, read_buf,
+		bytes_read = llapi_mirror_read_parity(fd, mirror, i,
+						      EC_IOS_FLAGS, read_buf,
 						      len, ec_pos + skip);
 		if (bytes_read < 0) {
 			llapi_error(LLAPI_MSG_ERROR, bytes_read,
@@ -5436,8 +5461,9 @@ ec_compute_parity_coverage_single(int fd, uint32_t data_mirror_id,
 	off_t data_off;
 	struct ec_parity_coverage *c;
 
-	data_off = llapi_mirror_data_seek(fd, data_mirror_id, data_pos,
-					  &data_len);
+	data_off = llapi_mirror_data_seek_flags(fd, data_mirror_id,
+						EC_IOS_FLAGS, data_pos,
+						&data_len);
 	if (data_off < 0) {
 		llapi_error(LLAPI_MSG_ERROR, data_off,
 			    "failed to SEEK_DATA");
@@ -5808,8 +5834,9 @@ llapi_ec_resync_or_verify_raidset(int fd, struct llapi_layout *layout,
 
 	/* check if data range in this raidset is covered by a hole*/
 	seek_pos = max_t(uint64_t, data_pos, start_pos);
-	data_off = llapi_mirror_data_seek(fd, data_comp->llc_mirror_id,
-					  seek_pos, &data_len);
+	data_off = llapi_mirror_data_seek_flags(fd, data_comp->llc_mirror_id,
+						EC_IOS_FLAGS, seek_pos,
+						&data_len);
 	if (data_off < 0) {
 		rc = data_off;
 		llapi_error(LLAPI_MSG_ERROR, rc, "failed to SEEK_DATA");
@@ -6046,8 +6073,9 @@ llapi_ec_resync_or_verify_comp(int fd, struct llapi_layout *layout,
 		goto stripeset_with_data;
 
 one_more_stripeset:
-	data_off = llapi_mirror_data_seek(fd, data_comp->llc_mirror_id,
-					  data_pos, &data_len);
+	data_off = llapi_mirror_data_seek_flags(fd, data_comp->llc_mirror_id,
+						EC_IOS_FLAGS, data_pos,
+						&data_len);
 	if (data_off < 0) {
 		rc = data_off;
 		llapi_error(LLAPI_MSG_ERROR, rc, "failed to SEEK_DATA");
@@ -6186,6 +6214,130 @@ static int llapi_ec_check_comp_match(struct llapi_layout_comp *data_comp,
 		llapi_error(LLAPI_MSG_ERROR, -EINVAL,
 			    "ec parity does not fit in extent");
 		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/**
+ * llapi_comp_osts_check() - Check that the OSTs of @comp can be reached
+ * @fd: open file on the filesystem
+ * @comp: layout component
+ * @ost_idx: set to the first OST that cannot be reached
+ *
+ * Ask each OST with an object of @comp for its statfs without delay, as
+ * "lfs df --lazy" does, which fails at once for an OST that is not
+ * connected or is deactivated.  A component with no objects yet has
+ * nothing to check.
+ *
+ * Return: 0 if every OST answered, -EAGAIN if one did not, or the error
+ * of a statfs that failed for another reason
+ */
+static int llapi_comp_osts_check(int fd, struct llapi_layout_comp *comp,
+				 __u32 *ost_idx)
+{
+	struct obd_statfs stat_buf;
+	struct obd_uuid uuid_buf;
+	int rc;
+	int i;
+
+	if (!(comp->llc_flags & LCME_FL_INIT) || !comp->llc_objects)
+		return 0;
+
+	for (i = 0; i < comp->llc_objects_count; i++) {
+		__u32 idx = comp->llc_objects[i].l_ost_idx;
+
+		rc = llapi_obd_fstatfs(fd, LL_STATFS_LOV | LL_STATFS_NODELAY,
+				       idx, &stat_buf, &uuid_buf);
+		if (!rc)
+			continue;
+
+		*ost_idx = idx;
+		/* not connected, deactivated, or no answer */
+		switch (rc) {
+		case -EAGAIN:
+		case -EIO:
+		case -ENODATA:
+		case -ENOTCONN:
+		case -ESHUTDOWN:
+		case -ETIMEDOUT:
+			return -EAGAIN;
+		default:
+			return rc;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Resync and verify of an EC parity component read every stripe of its
+ * data component, and write or read the parity, so check the OSTs of both
+ * first rather than wait for one that is down in the middle of the I/O.
+ */
+static int llapi_ec_comp_osts_check(int fd,
+				    struct llapi_layout_comp *data_comp,
+				    struct llapi_layout_comp *ec_comp,
+				    const char *op)
+{
+	__u32 ost_idx;
+	int rc;
+
+	rc = llapi_comp_osts_check(fd, data_comp, &ost_idx);
+	if (!rc)
+		rc = llapi_comp_osts_check(fd, ec_comp, &ost_idx);
+	if (rc == -EAGAIN)
+		llapi_error(LLAPI_MSG_ERROR, rc,
+			    "cannot %s ec comp 0x%08x: OST%04x unavailable",
+			    op, ec_comp->llc_id, ost_idx);
+	else if (rc)
+		llapi_error(LLAPI_MSG_ERROR, rc,
+			    "cannot %s ec comp 0x%08x: cannot check OST%04x",
+			    op, ec_comp->llc_id, ost_idx);
+
+	return rc;
+}
+
+/**
+ * llapi_ec_osts_check() - Check that EC resync or verify can reach its OSTs
+ * @fd: open file
+ * @layout: layout of the file
+ * @ec_ids: ids of the EC parity components to check
+ * @ec_count: number of ids in @ec_ids
+ * @ost_idx: set to the first OST that cannot be reached
+ *
+ * Check the OSTs of each parity component in @ec_ids and of its data
+ * component, as llapi_mirror_resync_many_params() and llapi_ec_verify_comps()
+ * do, without a message.  A caller can check before it takes a lease or
+ * sends anything else that waits for the OSTs, or wait for them to return.
+ *
+ * Return: 0, -EAGAIN if an OST cannot be reached, -ENOENT if a component
+ * is missing, or the error of a statfs that failed for another reason
+ */
+int llapi_ec_osts_check(int fd, struct llapi_layout *layout,
+			const __u32 *ec_ids, int ec_count, __u32 *ost_idx)
+{
+	struct llapi_layout_comp *data_comp;
+	struct llapi_layout_comp *ec_comp;
+	int rc;
+	int i;
+
+	for (i = 0; i < ec_count; i++) {
+		ec_comp = __llapi_layout_find_comp_by_id(layout, ec_ids[i]);
+		if (!ec_comp)
+			return -ENOENT;
+
+		/* skipped by resync and verify */
+		data_comp = __llapi_layout_find_data_comp_by_parity(layout,
+								    ec_comp);
+		if (!data_comp || !llapi_ec_version_known(ec_comp))
+			continue;
+
+		rc = llapi_comp_osts_check(fd, data_comp, ost_idx);
+		if (!rc)
+			rc = llapi_comp_osts_check(fd, ec_comp, ost_idx);
+		if (rc)
+			return rc;
 	}
 
 	return 0;
@@ -6481,14 +6633,20 @@ static int llapi_ec_resync_parity(int fd, struct llapi_layout *layout,
 		}
 
 		/* one parity component failing does not keep the others
-		 * from being resynced
+		 * from being resynced, but one whose OST cannot be reached
+		 * fails the resync at once
 		 */
 		rc = llapi_ec_check_comp_match(data_comp, ec_comp);
-		if (!rc)
+		if (!rc) {
+			rc = llapi_ec_comp_osts_check(fd, data_comp, ec_comp,
+						      "resync");
+			if (rc)
+				goto out;
 			rc = llapi_ec_resync_or_verify_comp(fd, layout,
 							    data_comp, ec_comp,
 							    false,
 							    progress_ptr);
+		}
 		if (rc) {
 			llapi_error(LLAPI_MSG_ERROR, rc,
 			      "failed to sync ec comp 0x%08x", ec_comp->llc_id);
@@ -6521,8 +6679,14 @@ out:
  * components in @ecs are not checked.  A parity of an EC layout version
  * this library does not know is skipped.
  *
+ * A component with an OST that cannot be reached at once is not verified,
+ * and fails with -EAGAIN rather than wait for the OST.
+ * A caller that would rather wait can check the OSTs with
+ * llapi_ec_osts_check() first, and call again once they answer.
+ *
  * Return: 0 on success, -EOPNOTSUPP if only a parity of an unknown version
- * could not be verified, other negative errno on failure.
+ * could not be verified, -EAGAIN if an OST could not be reached, other
+ * negative errno on failure.
  */
 int llapi_ec_verify_comps(int fd, struct llapi_layout *layout, __u32 *ecs,
 			  int ec_count)
@@ -6569,6 +6733,10 @@ int llapi_ec_verify_comps(int fd, struct llapi_layout *layout, __u32 *ecs,
 		if (rc)
 			goto out;
 
+		rc = llapi_ec_comp_osts_check(fd, data_comp, ec_comp, "verify");
+		if (rc)
+			goto out;
+
 		rc = llapi_ec_resync_or_verify_comp(fd, layout, data_comp,
 						    ec_comp, true, NULL);
 		if (rc) {
@@ -6608,7 +6776,14 @@ out:
  * when an error is returned: an error in one component does not undo the
  * others, so the caller can still clear LCME_FL_STALE of those synced.
  *
- * Return: 0 if every component was synced or skipped, else the first error
+ * A parity component with an OST that cannot be reached at once fails the
+ * call with -EAGAIN rather than wait for the OST, and the parity
+ * components after it are not resynced.  A caller that would rather wait
+ * can check the OSTs with llapi_ec_osts_check() first, and call again once
+ * they answer.
+ *
+ * Return: 0 if every component was synced or skipped, -EAGAIN if an OST
+ * of a parity component could not be reached, else the first error
  */
 int llapi_mirror_resync_many_params(int fd, struct llapi_layout *layout,
 				    struct llapi_resync_comp *comp_array,

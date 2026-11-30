@@ -84,6 +84,44 @@ int llapi_mirror_clear(int fd)
 	return llapi_mirror_set(fd, 0);
 }
 
+/**
+ * mirror_scope_set() - Designate mirror @id for the I/O of @fd
+ * @fd: file descriptor, opened with O_DIRECT
+ * @scope: LL_IO_SCOPE_MIRROR or LL_IO_SCOPE_STRIPE
+ * @id: mirror id
+ * @stripe_idx: parity stripe index for LL_IO_SCOPE_STRIPE, else 0
+ * @ios_flags: LL_IO_SCOPE_FL_* flags
+ *
+ * A kernel that does not know @ios_flags rejects them, so set the scope
+ * without them then, and the I/O waits for an unavailable OST as before.
+ *
+ * Return: 0 on success, negative errno on failure
+ */
+static int mirror_scope_set(int fd, __u32 scope, unsigned int id,
+			    unsigned int stripe_idx, __u32 ios_flags)
+{
+	struct ll_ioc_io_scope ios = {
+		.ios_scope = scope,
+		.ios_flags = ios_flags,
+		.ios_mirror_id = id,
+		.ios_stripe_idx = stripe_idx,
+	};
+	int rc;
+
+	if (scope == LL_IO_SCOPE_MIRROR && !ios_flags)
+		return llapi_mirror_set(fd, id);
+
+	rc = llapi_io_scope_set(fd, &ios);
+	if (rc < 0 && ios_flags) {
+		if (scope == LL_IO_SCOPE_MIRROR)
+			return llapi_mirror_set(fd, id);
+		ios.ios_flags = 0;
+		rc = llapi_io_scope_set(fd, &ios);
+	}
+
+	return rc;
+}
+
 /* pread() loop of the mirror reads; the caller has set the I/O scope */
 static ssize_t mirror_read_loop(int fd, unsigned int id, void *buf,
 				size_t count, off_t pos)
@@ -148,9 +186,31 @@ out:
 ssize_t llapi_mirror_read(int fd, unsigned int id, void *buf, size_t count,
 			  off_t pos)
 {
+	return llapi_mirror_read_flags(fd, id, 0, buf, count, pos);
+}
+
+/**
+ * llapi_mirror_read_flags() - llapi_mirror_read() with I/O scope flags
+ * @fd: file descriptor, should be opened with O_DIRECT
+ * @id: mirror id to be read from
+ * @ios_flags: LL_IO_SCOPE_FL_* flags, e.g. LL_IO_SCOPE_FL_NDELAY to fail
+ *	rather than wait for an OST
+ * @buf: read buffer
+ * @count: number of bytes to be read
+ * @pos: file position where the read starts
+ *
+ * Internal helper (lustreapi_internal.h), not part of the public ABI.
+ *
+ * Return:
+ * * %>=0 Number of bytes has been read
+ * * %negative on failure(last seen error)
+ */
+ssize_t llapi_mirror_read_flags(int fd, unsigned int id, __u32 ios_flags,
+				void *buf, size_t count, off_t pos)
+{
 	int rc;
 
-	rc = llapi_mirror_set(fd, id);
+	rc = mirror_scope_set(fd, LL_IO_SCOPE_MIRROR, id, 0, ios_flags);
 	if (rc < 0)
 		return rc;
 
@@ -163,6 +223,7 @@ ssize_t llapi_mirror_read(int fd, unsigned int id, void *buf, size_t count,
  * @id: mirror id of the parity mirror to be read from
  * @parity_idx: 0-based index among the p parity stripes sharing one
  *	file offset
+ * @ios_flags: LL_IO_SCOPE_FL_* flags
  * @buf: read buffer
  * @count: number of bytes to be read
  * @pos: file position where the read starts
@@ -178,17 +239,13 @@ ssize_t llapi_mirror_read(int fd, unsigned int id, void *buf, size_t count,
  * * %negative on failure(last seen error)
  */
 ssize_t llapi_mirror_read_parity(int fd, unsigned int id,
-				 unsigned int parity_idx, void *buf,
-				 size_t count, off_t pos)
+				 unsigned int parity_idx, __u32 ios_flags,
+				 void *buf, size_t count, off_t pos)
 {
-	struct ll_ioc_io_scope ios = {
-		.ios_scope = LL_IO_SCOPE_STRIPE,
-		.ios_mirror_id = id,
-		.ios_stripe_idx = parity_idx,
-	};
 	int rc;
 
-	rc = llapi_io_scope_set(fd, &ios);
+	rc = mirror_scope_set(fd, LL_IO_SCOPE_STRIPE, id, parity_idx,
+			      ios_flags);
 	if (rc < 0)
 		return rc;
 
@@ -255,6 +312,7 @@ ssize_t llapi_mirror_write(int fd, unsigned int id, const void *buf,
  * @id: mirror id of the parity mirror to be written to
  * @parity_idx: 0-based index among the p parity stripes sharing one
  *	file offset
+ * @ios_flags: LL_IO_SCOPE_FL_* flags
  * @buf: write buffer, must be page aligned
  * @count: number of bytes to be written
  * @pos: file position where the write starts, must be page aligned
@@ -271,17 +329,13 @@ ssize_t llapi_mirror_write(int fd, unsigned int id, const void *buf,
  * * %negative on failure(last seen error)
  */
 ssize_t llapi_mirror_write_parity(int fd, unsigned int id,
-				  unsigned int parity_idx, const void *buf,
-				  size_t count, off_t pos)
+				  unsigned int parity_idx, __u32 ios_flags,
+				  const void *buf, size_t count, off_t pos)
 {
-	struct ll_ioc_io_scope ios = {
-		.ios_scope = LL_IO_SCOPE_STRIPE,
-		.ios_mirror_id = id,
-		.ios_stripe_idx = parity_idx,
-	};
 	int rc;
 
-	rc = llapi_io_scope_set(fd, &ios);
+	rc = mirror_scope_set(fd, LL_IO_SCOPE_STRIPE, id, parity_idx,
+			      ios_flags);
 	if (rc < 0)
 		return rc;
 
@@ -353,9 +407,16 @@ int llapi_mirror_truncate_copy(int fd, unsigned int id, off_t pos)
 
 int llapi_mirror_punch(int fd, unsigned int id, off_t start, size_t length)
 {
+	return llapi_mirror_punch_flags(fd, id, 0, start, length);
+}
+
+/* llapi_mirror_punch() with LL_IO_SCOPE_FL_* @ios_flags, internal helper */
+int llapi_mirror_punch_flags(int fd, unsigned int id, __u32 ios_flags,
+			     off_t start, size_t length)
+{
 	int rc;
 
-	rc = llapi_mirror_set(fd, id);
+	rc = mirror_scope_set(fd, LL_IO_SCOPE_MIRROR, id, 0, ios_flags);
 	if (rc < 0)
 		return rc;
 
@@ -396,10 +457,17 @@ bool llapi_mirror_is_sparse(int fd, unsigned int id)
  */
 off_t llapi_mirror_data_seek(int fd, unsigned int id, off_t pos, size_t *size)
 {
+	return llapi_mirror_data_seek_flags(fd, id, 0, pos, size);
+}
+
+/* llapi_mirror_data_seek() with LL_IO_SCOPE_FL_* @ios_flags, internal helper */
+off_t llapi_mirror_data_seek_flags(int fd, unsigned int id, __u32 ios_flags,
+				   off_t pos, size_t *size)
+{
 	off_t data_off;
 	int rc;
 
-	rc = llapi_mirror_set(fd, id);
+	rc = mirror_scope_set(fd, LL_IO_SCOPE_MIRROR, id, 0, ios_flags);
 	if (rc < 0)
 		return rc;
 

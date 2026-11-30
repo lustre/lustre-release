@@ -689,13 +689,25 @@ struct ll_ioc_lease_id {
 
 /*
  * I/O scope: restrict this fd to a layout subset. SET_MIRROR is an
- * alias for {MIRROR, id}. ios_flags, ios_padding, and identity fields
- * not used by the scope must be 0. A reserved scope returns -EOPNOTSUPP.
+ * alias for {MIRROR, id}. ios_flags other than those below, ios_padding,
+ * and identity fields not used by the scope must be 0. A reserved scope
+ * returns -EOPNOTSUPP.
  *
  * The scope belongs to the open file description. Non-FILE scopes are
  * only set on an O_DIRECT fd, and read and write in them fail with
  * -EINVAL unless they are O_DIRECT; mmap fails with -EINVAL. An
  * operation in progress keeps the scope it started with.
+ *
+ * LL_IO_SCOPE_FL_NDELAY, for MIRROR and STRIPE only: an I/O that needs
+ * an OST that is not connected fails with EAGAIN at once, rather than
+ * wait for the OST to return, and its lock enqueues, reads and lseeks
+ * are not resent, even after an error that a read would resend, such as
+ * a checksum error, and a read fails with EAGAIN whatever its error. A
+ * write, truncate or punch that was sent, and the glimpse of the file
+ * size for SEEK_END or for the EOF of a parity mirror, can still wait.
+ * An lseek of an EC data stripe that cannot be locked is answered from
+ * its parity if the MDS gives the file size, as for an lseek of the
+ * whole file.
  *
  * FILE uses the file offset; ios_mirror_id, ios_layout_version, and
  * ios_stripe_idx must be 0.
@@ -730,9 +742,13 @@ enum ll_io_scope {
 	LL_IO_SCOPE_OBJECT	= 3,	/* one object, object offset */
 };
 
+enum ll_io_scope_flags {
+	LL_IO_SCOPE_FL_NDELAY	= 0x00000001,	/* do not wait for an OST */
+};
+
 struct ll_ioc_io_scope {
 	__u32		ios_scope;		/* enum ll_io_scope */
-	__u32		ios_flags;		/* reserved; must be 0 */
+	__u32		ios_flags;		/* enum ll_io_scope_flags */
 	__u32		ios_mirror_id;		/* MIRROR; STRIPE */
 	__u32		ios_comp_id;		/* OBJECT: comp; else 0 */
 	__u32		ios_stripe_idx;		/* STRIPE: rel; OBJECT: abs */

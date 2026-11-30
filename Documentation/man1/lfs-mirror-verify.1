@@ -7,6 +7,7 @@ lfs-mirror-verify \- verify mirrored file(s)
 .IR MIRROR_ID [, MIRROR_ID2 ,...]]
 .RB [ --stale | -s ]
 .RB [ --verbose | -v ]
+.RB [ --wait ]
 .IR MIRRORED_FILE " [" MIRRORED_FILE2 " ...]"
 .YS
 .SH DESCRIPTION
@@ -31,6 +32,14 @@ is later than this
 knows, and the command fails with
 .BR EOPNOTSUPP ,
 since it could not map the parity to its data.
+If an OST of the parity or of its data cannot be reached, the file is not
+verified, and the command fails at once with
+.BR EAGAIN ,
+unless
+.B --wait
+is given.
+The size of a file that is not in sync is only known from its OSTs, and the
+command waits for them to give it.
 .P
 If
 .B --only
@@ -73,6 +82,11 @@ stale based on the data consistency and intelligent heuristics.
 .BR -v ", " --verbose
 This option indicates the command will print where the differences are if the
 data do not match.
+.TP
+.B --wait
+Wait for an OST of an erasure coded mirror or of its data that cannot be
+reached to return, rather than fail with
+.BR EAGAIN .
 .SH EXAMPLES
 Verify that each mirror of /mnt/lustre/file1 contains exactly the same data:
 .RS

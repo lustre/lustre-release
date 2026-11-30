@@ -1,0 +1,90 @@
+.TH LLAPI_EC_OSTS_CHECK 3 2026-12-02 "Lustre User API" "Lustre Library Functions"
+.SH NAME
+llapi_ec_osts_check \- check that the OSTs of erasure coded components answer
+.SH SYNOPSIS
+.nf
+.B #include <lustre/lustreapi.h>
+.PP
+.BI "int llapi_ec_osts_check(int " fd ", struct llapi_layout *" layout ,
+.BI "                        const __u32 *" ec_ids ", int " ec_count ,
+.BI "                        __u32 *" ost_idx );
+.fi
+.SH DESCRIPTION
+.B llapi_ec_osts_check()
+checks that every OST of the erasure coded parity components with the ids in
+.IR ec_ids ,
+and of the data component that each of them protects, answers at once.
+.I fd
+is the file open, and
+.I layout
+its layout, as from
+.BR llapi_layout_get_by_fd (3).
+.I ec_count
+is the number of ids in
+.IR ec_ids .
+A parity component with no data component, or of an erasure code version
+that the library does not know, is skipped, as
+.BR llapi_mirror_resync_many_params ()
+and
+.BR llapi_ec_verify_comps ()
+skip it.
+.PP
+Each OST is asked for its statfs without delay, as by
+.BR "lfs df --lazy" ,
+so the call does not wait for an OST that is stopped, e.g. during an OSS
+failover, or that cannot be reached.
+.BR llapi_mirror_resync_many_params ()
+and
+.BR llapi_ec_verify_comps ()
+fail with
+.B \-EAGAIN
+for such an OST, rather than wait for it.
+A caller that would rather wait can call
+.B llapi_ec_osts_check()
+until it returns 0, before it takes a lease or starts the resync or verify.
+.SH RETURN VALUES
+.B llapi_ec_osts_check()
+returns 0 if every OST answered, or a negative errno value.
+.SH ERRORS
+.TP 15
+.B \-EAGAIN
+An OST cannot be reached now.
+Its index is set in
+.IR ost_idx .
+.TP
+.B \-ENOENT
+A component in
+.I ec_ids
+is not in
+.IR layout .
+.PP
+Other errors of the statfs of an OST are returned as they are, with
+.I ost_idx
+set to that OST.
+.SH EXAMPLES
+.nf
+__u32 ost;
+.sp
+while ((rc = llapi_ec_osts_check(fd, layout, ec_ids, ec_count,
+				 &ost)) == \-EAGAIN) {
+	fprintf(stderr, "waiting for OST%04x\en", ost);
+	sleep(5);
+}
+/* then take the resync lease, and read the layout again */
+if (rc == 0)
+	rc = llapi_mirror_resync_many_params(fd, layout, comps, ncomps,
+						     start, end, 0, 0);
+.fi
+.SH AVAILABILITY
+.B llapi_ec_osts_check()
+is part of the
+.BR lustre (7)
+user application interface library since release 2.18.0.
+.\" Added in commit v2_17_62-xxx
+.SH SEE ALSO
+.BR lfs-mirror-resync (1),
+.BR lfs-mirror-verify (1),
+.BR llapi_layout_get_by_fd (3),
+.BR llapi_mirror_resync_many (3),
+.BR lustre (7),
+.BR lustreapi (7)

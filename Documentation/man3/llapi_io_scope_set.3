@@ -39,7 +39,7 @@ structure:
 .nf
 struct ll_ioc_io_scope {
         __u32           ios_scope;           /* enum ll_io_scope */
-        __u32           ios_flags;           /* reserved; must be 0 */
+        __u32           ios_flags;           /* enum ll_io_scope_flags */
         __u32           ios_mirror_id;       /* MIRROR; STRIPE */
         __u32           ios_comp_id;         /* OBJECT: comp; else 0 */
         __u32           ios_stripe_idx;      /* STRIPE: rel; OBJECT: abs */
@@ -181,6 +181,44 @@ and
 do not check it.
 On a non-FLR file it is ignored and not sent to the OSTs.
 .PP
+.I ios_flags
+is 0 or
+.B LL_IO_SCOPE_FL_NDELAY
+for
+.B LL_IO_SCOPE_MIRROR
+and
+.BR LL_IO_SCOPE_STRIPE .
+With
+.BR LL_IO_SCOPE_FL_NDELAY ,
+an I/O that needs an OST that is not connected fails at once with
+.I errno
+set to
+.BR EAGAIN ,
+rather than wait for the OST to return.
+Its lock enqueues, reads and lseeks are not resent either, even after an
+error that a read would resend, such as a checksum error, and a read fails
+with
+.B EAGAIN
+whatever its error was, so
+.B EAGAIN
+does not always mean that an OST cannot be reached.
+A write, truncate or punch that was sent, and the glimpse of the file size
+for
+.B SEEK_END
+or for the end of a parity mirror, can still wait for the OST.
+An
+.BR lseek (2)
+with
+.B SEEK_DATA
+or
+.B SEEK_HOLE
+of an EC data stripe that cannot be locked is answered from its parity if
+the MDS gives the size of the file, as for an
+.BR lseek (2)
+of the whole file.
+A kernel without the flag rejects it with
+.BR -EINVAL .
+.PP
 The reserved scopes are rejected with
 .BR -EOPNOTSUPP .
 Any other value of
@@ -210,10 +248,11 @@ this means
 .I ios_comp_id
 and
 .IR ios_obj_fid .
-.I ios_flags
-and
 .I ios_padding
-must be 0 for every scope.
+must be 0 for every scope, and
+.I ios_flags
+for
+.BR LL_IO_SCOPE_FILE .
 .PP
 The scope is stored per open file description and is shared with the
 .B LL_IOC_FLR_SET_MIRROR

@@ -1100,13 +1100,22 @@ static inline struct timespec timespec_sub(struct timespec *before,
  * among the p parity stripes that share one file offset, not a data
  * stripe of the file. Keep out of lustreapi.h until the parity layout
  * and STRIPE scope settle (LU-20690).
+ *
+ * @ios_flags are LL_IO_SCOPE_FL_* flags of the I/O scope, as for the
+ * llapi_mirror_*_flags() variants of the mirror I/O functions.
  */
 ssize_t llapi_mirror_read_parity(int fd, unsigned int id,
-				 unsigned int parity_idx, void *buf,
-				 size_t count, off_t pos);
+				 unsigned int parity_idx, __u32 ios_flags,
+				 void *buf, size_t count, off_t pos);
 ssize_t llapi_mirror_write_parity(int fd, unsigned int id,
-				  unsigned int parity_idx, const void *buf,
-				  size_t count, off_t pos);
+				  unsigned int parity_idx, __u32 ios_flags,
+				  const void *buf, size_t count, off_t pos);
+ssize_t llapi_mirror_read_flags(int fd, unsigned int id, __u32 ios_flags,
+				void *buf, size_t count, off_t pos);
+int llapi_mirror_punch_flags(int fd, unsigned int id, __u32 ios_flags,
+			     off_t start, size_t length);
+off_t llapi_mirror_data_seek_flags(int fd, unsigned int id, __u32 ios_flags,
+				   off_t pos, size_t *size);
 /* not ready to expose as official APIs yet, but want to share code */
 void llapi_bandwidth_throttle(struct timespec *now, struct timespec *start_time,
 			      uint64_t bandwidth_bytes_sec,

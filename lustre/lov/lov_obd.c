@@ -1022,6 +1022,13 @@ static int lov_iocontrol(unsigned int cmd, struct obd_export *exp, int len,
 
 		memcpy(&flags, data->ioc_inlbuf1, sizeof(flags));
 		flags = flags & LL_STATFS_NODELAY ? OBD_STATFS_NODELAY : 0;
+		/*
+		 * Fail a no-delay statfs of an OST that cannot be reached at
+		 * once, rather than answer it from the cache, or let ptlrpc
+		 * delay it after an earlier reconnect from idle (LU-20958).
+		 */
+		if (flags & OBD_STATFS_NODELAY && imp_unreachable(imp))
+			RETURN(-EAGAIN);
 
 		/* got statfs data */
 		rc = obd_statfs(NULL, tgt->ltd_exp, &stat_buf,

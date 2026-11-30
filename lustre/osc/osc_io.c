@@ -575,6 +575,13 @@ int osc_io_iter_init(const struct lu_env *env, const struct cl_io_slice *ios)
 
 	ENTRY;
 
+	/* designated I/O with LL_IO_SCOPE_FL_NDELAY, of any type, does not
+	 * wait for an OST that is not connected (LU-20958)
+	 */
+	if (io->ci_ndelay && cl_io_top(io)->ci_designated_mirror &&
+	    imp_unreachable(imp))
+		RETURN(-EAGAIN);
+
 	spin_lock(&imp->imp_lock);
 	/**
 	 * check whether this OSC device is available for non-delay read,
@@ -1029,8 +1036,10 @@ void osc_io_setattr_end(const struct lu_env *env,
 	if (cbargs->opc_rpc_sent) {
 		wait_for_completion(&cbargs->opc_sync);
 		result = cbargs->opc_rc;
-		/* no-delay setattr from LOV (LU-20287): skip unavailable OST */
-		if (io->ci_ndelay &&
+		/* no-delay setattr from LOV (LU-20287): skip unavailable OST,
+		 * but designated I/O with LL_IO_SCOPE_FL_NDELAY must fail
+		 */
+		if (io->ci_ndelay && !cl_io_top(io)->ci_designated_mirror &&
 		    (result == -EAGAIN || result == -ENOTCONN ||
 		     result == -ESHUTDOWN || result == -ETIMEDOUT)) {
 			CDEBUG(D_INODE, DFID": ignore setattr on unavailable OST: rc = %d\n",
@@ -1598,12 +1607,14 @@ int osc_io_lseek_start(const struct lu_env *env,
 	}
 
 	/* a lockless seek of EC parity for an unavailable data stripe has
-	 * an answer without it, so fail at once rather than wait for an
-	 * OST that is not connected.  Check before allocating the request,
-	 * which reconnects an idle import, and that request still waits
-	 * for the connection it starts.
+	 * an answer without it, and designated I/O with
+	 * LL_IO_SCOPE_FL_NDELAY must not wait even with a cached lock, so
+	 * fail at once rather than wait for an OST that is not connected.
+	 * Check before allocating the request, which reconnects an idle
+	 * import, and that request still waits for the connection it starts.
 	 */
-	if (lockless && io->ci_ndelay) {
+	if (io->ci_ndelay &&
+	    (lockless || cl_io_top(io)->ci_designated_mirror)) {
 		if (imp_unreachable(class_exp2cliimp(exp)))
 			RETURN(-EAGAIN);
 		no_delay = true;

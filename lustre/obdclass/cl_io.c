@@ -952,9 +952,12 @@ int cl_io_loop(const struct lu_env *env, struct cl_io *io)
 	/* ci_ndelay is cleared once all mirrors were tried, so check that
 	 * before ci_ndelay, or an -EAGAIN of that round would reach the
 	 * caller. ci_ec_wait goes first: a CIT_EC_RD that tried all mirrors
-	 * must still restart to wait for the OSTs parity cannot replace
+	 * must still restart to wait for the OSTs parity cannot replace.
+	 * A designated mirror has no other mirror to try, so its -EAGAIN
+	 * with LL_IO_SCOPE_FL_NDELAY goes to the caller.
 	 */
-	if (result == -EAGAIN && !io->ci_iocb_nowait) {
+	if (result == -EAGAIN && !io->ci_iocb_nowait &&
+	    !io->ci_designated_mirror) {
 		if (io->ci_ec_wait) {
 			io->ci_need_restart = 1;
 			result = 0;

@@ -10421,6 +10421,39 @@ mds_osp_reactivate() {
 	wait_osc_import_state $SINGLEMDS $ost_facet FULL
 }
 
+# Start the stopped OST $1, e.g. ost1, and wait until the client can use it.
+start_ost_ready() {
+	local facet=$1
+
+	start $facet "$(ostdevname ${facet#ost})" $OST_MOUNT_OPTS ||
+		error "start $facet failed"
+	wait_recovery_complete $facet
+	wait_osc_import_ready client $facet
+}
+
+# Wait up to $1 seconds for background process $2, which must not block on
+# the stopped OST $3, and return its exit status.  If it is still running,
+# start the OST so that it can finish, and fail the test.
+wait_pid_ost_stopped() {
+	local secs=$1
+	local pid=$2
+	local facet=$3
+	local i
+
+	for ((i = 0; i < secs * 10; i++)); do
+		kill -0 $pid 2> /dev/null || break
+		sleep 0.1
+	done
+	if kill -0 $pid 2> /dev/null; then
+		local cmd="$(ps -o args= $pid)"
+
+		start_ost_ready $facet
+		wait $pid
+		error "'$cmd' blocked for ${secs}s on stopped $facet"
+	fi
+	wait $pid
+}
+
 # Stop an OST so its objects can't be reached, wait until $SINGLEMDS sees
 # its import disconnected, and restart it when the test ends.  Dirty data
 # is written and the client cache dropped first, since writes to a stopped

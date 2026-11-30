@@ -6950,6 +6950,216 @@ test_32a() {
 }
 run_test 32a "EC data and resync correct across OST restart cycles"
 
+# Sets data_osts[], parity_osts[] and safe_osts[] in the caller.
+# safe_osts = data OSTs not used as parity anywhere.
+ec_classify_osts() {
+	local tf=$1
+	local ids=($($LFS getstripe $tf | awk '/lcme_id/ { print $2 }'))
+	local id flags o
+
+	data_osts=()
+	parity_osts=()
+	safe_osts=()
+	for id in "${ids[@]}"; do
+		local osts
+
+		flags=$($LFS getstripe -I$id $tf |
+			awk '/lcme_flags:/ { print $2 }')
+		osts=($($LFS getstripe -I$id $tf |
+			awk '/l_ost_idx:/ { print $5 }'))
+		if [[ "$flags" == *parity* ]]; then
+			parity_osts+=("${osts[@]%,}")
+		else
+			data_osts+=("${osts[@]%,}")
+		fi
+	done
+
+	local safe_flag
+	for o in "${data_osts[@]}"; do
+		local p
+
+		safe_flag=true
+		for p in "${parity_osts[@]}"; do
+			[[ $o -eq $p ]] && safe_flag=false && break
+		done
+		$safe_flag && safe_osts+=($o)
+	done
+	safe_osts=($(printf '%s\n' "${safe_osts[@]}" | sort -un))
+}
+
+# Stop the OST of data stripe 0 of EC file $1, which must hold no parity of
+# the file, and set ec_stopped_ost and ec_stopped_facet.
+ec_stop_data_ost() {
+	local tf=$1
+
+	ec_classify_osts $tf
+	ec_stopped_ost=${data_osts[0]}
+	[[ " ${safe_osts[*]} " == *" $ec_stopped_ost "* ]] ||
+		skip_env "stripe 0 OST$ec_stopped_ost also holds parity"
+	ec_stopped_facet=ost$((ec_stopped_ost + 1))
+
+	cancel_lru_locks osc
+	stop $ec_stopped_facet || error "stop $ec_stopped_facet failed"
+	stack_trap "facet_up $ec_stopped_facet ||
+		start_ost_ready $ec_stopped_facet"
+	wait_osc_import_state client $ec_stopped_facet "\(DISCONN\|IDLE\)"
+}
+
+# Run "lfs $1 --wait $2" in the background, check that it waits for the
+# stopped OST, then start the OST and check that the command succeeds.
+ec_wait_ost_cmd() {
+	local cmd=$1
+	local tf=$2
+	local out=$TMP/$tfile.wait
+	local ost=$(printf "OST%04x" $ec_stopped_ost)
+	local pid
+
+	stack_trap "rm -f $out"
+	$LFS $cmd --wait $tf > $out 2>&1 &
+	pid=$!
+	sleep 5
+	kill -0 $pid 2> /dev/null ||
+		{ cat $out; error "lfs $cmd --wait did not wait for $ost"; }
+	start_ost_ready $ec_stopped_facet
+	wait $pid || { cat $out; error "lfs $cmd --wait $tf failed"; }
+	cat $out
+	grep -q "waiting for $ost" $out ||
+		error "lfs $cmd --wait did not report $ost"
+}
+
+test_33a() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local out=$TMP/$tfile.out
+	local cmd ost sum
+
+	stack_trap "rm -f $tf $out"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	sum=$(md5sum < $tf)
+
+	ec_stop_data_ost $tf
+	ost=$(printf "OST%04x" $ec_stopped_ost)
+
+	# nothing to resync, but the parity cannot be verified without the
+	# stopped data stripe, so fail at once rather than wait for it
+	for cmd in "mirror resync" "mirror verify"; do
+		$LFS $cmd $tf > $out 2>&1 &
+		wait_pid_ost_stopped 20 $! $ec_stopped_facet &&
+			{ cat $out; error "lfs $cmd $tf succeeded"; }
+		cat $out
+		grep -q "$ost unavailable" $out ||
+			error "lfs $cmd did not report $ost"
+	done
+	verify_flr_state $tf "ro"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "degraded read of $tf failed"
+
+	ec_wait_ost_cmd "mirror resync" $tf
+	ec_stop_data_ost $tf
+	ec_wait_ost_cmd "mirror verify" $tf
+	verify_flr_state $tf "ro"
+}
+run_test 33a "resync of in-sync EC file does not wait for a stopped OST"
+
+test_33b() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local out=$TMP/$tfile.out
+	local ost sum
+
+	stack_trap "rm -f $tf $out"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=8 || error "dd $tf failed"
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	# write data stripe 1, which leaves the parity stale
+	dd if=/dev/urandom of=$tf bs=1M count=1 seek=1 conv=notrunc ||
+		error "dd $tf failed"
+	verify_flr_state $tf "wp"
+	sum=$(md5sum < $tf)
+
+	ec_stop_data_ost $tf
+	ost=$(printf "OST%04x" $ec_stopped_ost)
+
+	# the parity cannot be computed without the stopped data stripe, and
+	# the size of the file is not known without it either
+	$LFS mirror resync $tf > $out 2>&1 &
+	wait_pid_ost_stopped 20 $! $ec_stopped_facet &&
+		{ cat $out; error "lfs mirror resync $tf succeeded"; }
+	cat $out
+	grep -q "$ost unavailable" $out ||
+		error "lfs mirror resync did not report $ost"
+	verify_flr_state $tf "wp"
+
+	ec_wait_ost_cmd "mirror resync" $tf
+	verify_flr_state $tf "ro"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "$tf changed by resync"
+	$LFS mirror verify $tf || error "verify $tf failed"
+}
+run_test 33b "resync of stale EC parity does not wait for a stopped OST"
+
+test_33c() {
+	(( OSTCOUNT >= 6 )) || skip_env "needs >= 6 OSTs"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local out=$TMP/$tfile.out
+	local pid sum
+
+	stack_trap "rm -f $tf $out"
+	$LFS setstripe -E eof -S 1M -c 4 --ec 4+2 $tf ||
+		error "setstripe --ec 4+2 $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=32 || error "dd $tf failed"
+	verify_flr_state $tf "wp"
+	sum=$(md5sum < $tf)
+
+	# stop the OST after the resync checked it, so its I/O must not wait
+	$LFS mirror resync --bandwidth 1M $tf > $out 2>&1 &
+	pid=$!
+	sleep 2
+	kill -0 $pid 2> /dev/null ||
+		{ cat $out; error "resync of $tf ended before the OST stop"; }
+	ec_stop_data_ost $tf
+	wait_pid_ost_stopped 20 $pid $ec_stopped_facet &&
+		{ cat $out; error "lfs mirror resync $tf succeeded"; }
+	cat $out
+	# the resync started, but did not finish
+	verify_flr_state $tf "sp"
+
+	start_ost_ready $ec_stopped_facet
+	$LFS mirror resync $tf || error "mirror resync $tf failed"
+	verify_flr_state $tf "ro"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "$tf changed by resync"
+
+	# with --wait, the resync starts over once the OST is back
+	dd if=/dev/urandom of=$tf bs=1M count=32 conv=notrunc ||
+		error "dd $tf failed"
+	verify_flr_state $tf "wp"
+	sum=$(md5sum < $tf)
+	$LFS mirror resync --wait --bandwidth 1M $tf > $out 2>&1 &
+	pid=$!
+	sleep 2
+	kill -0 $pid 2> /dev/null ||
+		{ cat $out; error "resync of $tf ended before the OST stop"; }
+	ec_stop_data_ost $tf
+	sleep 5
+	kill -0 $pid 2> /dev/null ||
+		{ cat $out; error "resync --wait of $tf did not wait"; }
+	start_ost_ready $ec_stopped_facet
+	wait $pid || { cat $out; error "resync --wait of $tf failed"; }
+	cat $out
+	verify_flr_state $tf "ro"
+	[[ "$(md5sum < $tf)" == "$sum" ]] || error "$tf changed by resync"
+	$LFS mirror verify $tf || error "verify $tf failed"
+}
+run_test 33c "EC resync does not wait for an OST stopped during it"
+
 test_34a() {
 	# a mirror resync, read or verify must not change the file size
 	enable_ec
@@ -7566,43 +7776,6 @@ ec_reactivate_ost() {
 
 	EC_FAULT_MASK=$(( EC_FAULT_MASK & ~(1 << ost) ))
 	ec_apply_fault
-}
-
-# Sets data_osts[], parity_osts[] and safe_osts[] in the caller.
-# safe_osts = data OSTs not used as parity anywhere.
-ec_classify_osts() {
-	local tf=$1
-	local ids=($($LFS getstripe $tf | awk '/lcme_id/ { print $2 }'))
-	local id flags o
-
-	data_osts=()
-	parity_osts=()
-	safe_osts=()
-	for id in "${ids[@]}"; do
-		local osts
-
-		flags=$($LFS getstripe -I$id $tf |
-			awk '/lcme_flags:/ { print $2 }')
-		osts=($($LFS getstripe -I$id $tf |
-			awk '/l_ost_idx:/ { print $5 }'))
-		if [[ "$flags" == *parity* ]]; then
-			parity_osts+=("${osts[@]%,}")
-		else
-			data_osts+=("${osts[@]%,}")
-		fi
-	done
-
-	local safe_flag
-	for o in "${data_osts[@]}"; do
-		local p
-
-		safe_flag=true
-		for p in "${parity_osts[@]}"; do
-			[[ $o -eq $p ]] && safe_flag=false && break
-		done
-		$safe_flag && safe_osts+=($o)
-	done
-	safe_osts=($(printf '%s\n' "${safe_osts[@]}" | sort -un))
 }
 
 #

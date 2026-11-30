@@ -1134,14 +1134,15 @@ static int lov_io_mirror_init(const struct lu_env *env, struct lov_io *lio,
 	parity_ok = lov_find_comp_with_ec(lio, obj, &pidx);
 	data_mirrors = lov_io_data_mirrors(lio, obj);
 
-	/* find the corresponding mirror for designated mirror IO */
+	/* find the corresponding mirror for designated mirror IO, which has
+	 * ci_ndelay only from LL_IO_SCOPE_FL_NDELAY, to fail rather than
+	 * wait for an OST
+	 */
 	if (io->ci_designated_mirror > 0) {
 		struct lov_mirror_entry *entry;
 
-		LASSERT(!io->ci_ndelay);
-
-		CDEBUG(D_LAYOUT, "designated I/O mirror state: %d\n",
-		      lov_flr_state(obj));
+		CDEBUG(D_LAYOUT, "designated I/O mirror state: %d, ndelay %d\n",
+		       lov_flr_state(obj), io->ci_ndelay);
 
 		if ((cl_io_is_trunc(io) || io->ci_type == CIT_WRITE ||
 		     cl_io_is_fallocate(io)) &&

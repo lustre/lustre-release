@@ -104,6 +104,13 @@ Insufficient memory to complete the operation.
 A parity component does not match its data component in extent or stripe
 size, or its data component is stale and not in
 .IR comp_array .
+.TP 15
+.B -EAGAIN
+An OST of a parity component or of its data component cannot be reached.
+The call fails at once rather than wait for the OST, and the parity
+components after it are not resynced.
+A caller that would rather wait can check the OSTs first with
+.BR llapi_ec_osts_check (3).
 .PP
 Errors from reading, writing, punching or truncating the mirrors, for
 example
@@ -125,6 +132,7 @@ Parity components are resynced by these functions since release 2.18.0.
 .\" Added in commit v2_17_62-xxx-gxxxxxxxxxxx
 .SH SEE ALSO
 .BR lfs-mirror-resync (1),
+.BR llapi_ec_osts_check (3),
 .BR llapi_lease_set (3),
 .BR llapi_mirror_find_stale (3),
 .BR llapi_layout (7),
