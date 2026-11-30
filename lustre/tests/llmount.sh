@@ -71,10 +71,12 @@ LUSTRE=${LUSTRE:-$(dirname "$0")/..}
 init_test_env "$@"
 
 [ -n "$LOAD" ] && load_modules && exit 0
-[ -z "$NOFORMAT" ] && formatall
+# Remove the dm-flakey devices of a mounted filesystem, as auster does,
+# since they hold the devices that formatall reformats.
+[[ -n "$NOFORMAT" ]] || CLEANUP_DM_DEV=true formatall
 
 if $setup_client; then
-	[ -z "$NOSETUP" ] && setupall
+	[[ -n "$NOSETUP" ]] || setupall
 else
-	[ -z "$NOSETUP" ] && setupall server_only
+	[[ -n "$NOSETUP" ]] || setupall server_only
 fi

@@ -6762,12 +6762,26 @@ init_facet_vars () {
 		eval export ${facet}failover_dev=$device
 	fi
 
+	# A target that another process mounted (e.g. llmount.sh) is on its
+	# dm-flakey device, but ${facet}_dev is the device under it unless
+	# that process exported the dm device to us.  Use the dm device, as
+	# mount_facet() does: the device under it has its own page cache,
+	# which writes through dm do not update, so debugfs or dumpe2fs on
+	# it can return stale data.
+	local mounts=$(do_facet $facet cat /proc/mounts)
+	local dm_dev=$(dm_facet_devpath $facet)
+
+	if [[ $(facet_fstype $facet) == ldiskfs && ${!dev} != "$dm_dev" ]] &&
+	   grep -q "^$dm_dev " <<< "$mounts"; then
+		export_dm_dev $facet $dm_dev
+	fi
+
 	# get mount point of already mounted device
 	# is facet_dev is already mounted then use the real
 	#  mount point of this facet; otherwise use $(facet_mntpt $facet)
 	# i.e. ${facet}_MOUNT if specified by user or default
-	local mntpt=$(do_facet ${facet} cat /proc/mounts | \
-			awk '"'${!dev}'" == $1 && $3 == "lustre" { print $2 }')
+	local mntpt=$(awk '"'${!dev}'" == $1 && $3 == "lustre" { print $2 }' \
+		<<< "$mounts")
 	if [ -z $mntpt ]; then
 		mntpt=$(facet_mntpt $facet)
 	fi
