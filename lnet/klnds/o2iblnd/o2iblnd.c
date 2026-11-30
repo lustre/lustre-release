@@ -2121,9 +2121,7 @@ again:
 
 		pfmr = ib_fmr_pool_map_phys(fpo->fmr.fpo_fmr_pool,
 					    pages, npages, iov);
-		if (IS_ERR(pfmr)) {
-			rc = PTR_ERR(pfmr);
-		} else {
+		if (!IS_ERR(pfmr)) {
 			fmr->fmr_key  = is_rx ? pfmr->fmr->rkey :
 						pfmr->fmr->lkey;
 			fmr->fmr_frd  = NULL;
@@ -2131,6 +2129,19 @@ again:
 			fmr->fmr_pool = fpo;
 			return 0;
 		}
+
+		rc = PTR_ERR(pfmr);
+		spin_lock(&fps->fps_lock);
+		fpo->fpo_map_count--;
+		if (rc != -EAGAIN) {
+			spin_unlock(&fps->fps_lock);
+			return rc;
+		}
+		if (version != fps->fps_version) {
+			spin_unlock(&fps->fps_lock);
+			goto again;
+		}
+		continue;
 no_fmr:
 #endif /* HAVE_OFED_FMR_POOL_API */
 		if (!list_empty(&fpo->fast_reg.fpo_pool_list)) {
