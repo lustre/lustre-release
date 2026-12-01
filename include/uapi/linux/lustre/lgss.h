@@ -338,7 +338,7 @@ static inline int gss_base64url_decode(char **src, char *dst, int destsize)
 			break;
 
 		p = strchr(base64url_table, *cp);
-		if (len > destsize || p == NULL || *cp == '\0') {
+		if (p == NULL || *cp == '\0') {
 			len = -1;
 			goto out;
 		}
@@ -347,6 +347,10 @@ static inline int gss_base64url_decode(char **src, char *dst, int destsize)
 		ac = (ac << 6) | (p - base64url_table);
 		bits += 6;
 		if (bits >= 8) {
+			if (len >= destsize) {
+				len = -1;
+				goto out;
+			}
 			bits -= 8;
 			*bp++ = (__u8)(ac >> bits);
 			len++;
