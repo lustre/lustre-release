@@ -1,0 +1,78 @@
+# ---
+# jira: LU-17635
+# description: >
+#   If the master and stripe LMV of a 1-stripe directory have no hash
+#   type, the namespace LFSCK sets the FNV_1A_64 hash type.  It also set
+#   the MIGRATION flag, but a 1-stripe directory cannot be migrating, so
+#   the repaired layout was invalid.  LFSCK now also clears the MIGRATION
+#   flag that it set on such directories before.
+# keywords: [lfsck, lod, lmv, dne, migrate]
+# duration: 30
+# requires:
+#   mdtcount: 2
+#   mds1_version: 2.17.62.63
+#   reason: LFSCK repair of a 1-stripe directory hash type
+# modifies: [fail_loc, mount]
+# observes: []
+# subtests:
+#   31i: repair the lost hash type of a 1-stripe directory
+#   31j: clear the MIGRATION flag of a 1-stripe directory
+# ...
+
+# sub_test_31i FAIL_VAL HASH: shrink a striped directory to one stripe with
+# OBD_FAIL_LFSCK_BAD_LMV_HASH and FAIL_VAL set, run the namespace LFSCK, and
+# check that the directory has hash type HASH and is usable.
+sub_test_31i() {
+	local fail_val=$1
+	local expected=$2
+	local mdts=$(mdts_nodes)
+	local dir=$DIR/$tdir/striped_dir
+
+	check_mount_and_prep
+
+	# shrinking a striped directory to one stripe keeps it striped
+	$LFS mkdir -i 0 -c 2 $dir || error "(1) mkdir $dir failed"
+	createmany -o $dir/f 10 || error "(2) createmany $dir/f failed"
+
+	# write the shrunk master and stripe LMV with a bad hash type
+	#define OBD_FAIL_LFSCK_BAD_LMV_HASH	0x1636
+	stack_trap "do_nodes $mdts $LCTL set_param fail_loc=0 fail_val=0"
+	do_nodes $mdts $LCTL set_param fail_loc=0x1636 fail_val=$fail_val
+	$LFS migrate -m 0 -c 1 $dir || error "(3) migrate $dir failed"
+	do_nodes $mdts $LCTL set_param fail_loc=0 fail_val=0
+
+	remount_client $MOUNT || error "(4) remount failed"
+	$LFS getdirstripe $dir
+
+	$START_NAMESPACE -r -A || error "(5) Fail to start LFSCK for namespace"
+	wait_all_targets_blocked namespace completed 6
+
+	local repaired=$($SHOW_NAMESPACE |
+			 awk '/^striped_dirs_repaired/ { print $2 }')
+	(( repaired == 1 )) || error "(7) striped_dirs_repaired=$repaired"
+
+	# the repaired layout must not be migrating
+	remount_client $MOUNT || error "(8) remount failed"
+	$LFS getdirstripe $dir
+
+	local count=$($LFS getdirstripe -c $dir)
+	(( count == 1 )) || error "(9) stripe count $count != 1"
+
+	local hash=$($LFS getdirstripe -H $dir)
+	[[ $hash == "$expected" ]] || error "(10) hash type '$hash'"
+
+	createmany -o $dir/g 10 || error "(11) createmany $dir/g failed"
+	count=$(ls $dir | wc -l)
+	(( count == 20 )) || error "(12) $count files in $dir != 20"
+	rm -rf $dir || error "(13) rm $dir failed"
+}
+
+test_31i() {
+	# no hash type, keeping the FIXED flag from 'lfs migrate'
+	sub_test_31i 0 "fnv_1a_64,fixed"
+}
+
+test_31j() {
+	# FNV_1A_64 and MIGRATION, as LFSCK repaired a lost hash type before
+	sub_test_31i 1 "fnv_1a_64"
+}

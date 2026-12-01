@@ -962,6 +962,12 @@ static inline bool lfsck_name_hash_match(struct lmv_mds_md_v1 *lmv,
 {
 	int idx;
 
+	/* every name of a 1-stripe dir is in stripe 0, even if LFSCK marked
+	 * the dir as migrating before (LU-17635)
+	 */
+	if (lmv->lmv_stripe_count == 1)
+		return lmv->lmv_master_mdt_index == 0;
+
 	idx = lmv_name_to_stripe_index_old(lmv, name, namelen);
 	if (idx == lmv->lmv_master_mdt_index)
 		return true;
@@ -1945,15 +1951,20 @@ int lfsck_namespace_striped_dir_rescan(const struct lu_env *env,
 		llmv->ll_lmv_updated = 1;
 	} else {
 		if (!lmv_is_known_hash_type(hash_type)) {
-			/* Unknown hash type is not correct for a striped dir,
-			 * let's mark such dirs with BAD_TYPE flag unless a
-			 * hash type can be set for dirs with only one stripe
-			 * or for 2-striped dirs in a process of migration */
-			if (lmv->lmv_stripe_count == 1 ||
-			    (lmv->lmv_stripe_count == 2 &&
-			     (hash_type & LMV_HASH_FLAG_MIGRATION) &&
-			      lmv->lmv_migrate_offset == 1)) {
-				hash_type = LMV_HASH_TYPE_FNV_1A_64 |
+			__u32 keep = hash_type & (LMV_HASH_FLAG_FIXED |
+						  LMV_HASH_FLAG_LOST_LMV);
+
+			/* Unknown hash type is not correct for a striped dir.
+			 * Any hash type works for a dir with one stripe, and
+			 * for a 2-stripe dir migrating from one stripe to the
+			 * other.  Mark other dirs with the BAD_TYPE flag.
+			 */
+			if (lmv->lmv_stripe_count == 1) {
+				hash_type = keep | LMV_HASH_TYPE_FNV_1A_64;
+			} else if (lmv->lmv_stripe_count == 2 &&
+				   (hash_type & LMV_HASH_FLAG_MIGRATION) &&
+				   lmv->lmv_migrate_offset == 1) {
+				hash_type = keep | LMV_HASH_TYPE_FNV_1A_64 |
 					    LMV_HASH_FLAG_MIGRATION;
 			} else {
 				hash_type = LMV_HASH_TYPE_UNKNOWN |
@@ -1962,6 +1973,17 @@ int lfsck_namespace_striped_dir_rescan(const struct lu_env *env,
 			lmv->lmv_hash_type = hash_type;
 			llmv->ll_lmv_updated = 1;
 		}
+	}
+
+	/* A 1-stripe dir cannot be migrating, but LFSCK marked some 1-stripe
+	 * dirs with an unknown hash type as migrating before (LU-17635).
+	 */
+	if (lmv->lmv_stripe_count == 1 && lmv_hash_is_migrating(hash_type)) {
+		hash_type &= ~LMV_HASH_FLAG_MIGRATION;
+		lmv->lmv_hash_type = hash_type;
+		lmv->lmv_migrate_offset = 0;
+		lmv->lmv_migrate_hash = 0;
+		llmv->ll_lmv_updated = 1;
 	}
 
 	if (llmv->ll_lmv_updated) {

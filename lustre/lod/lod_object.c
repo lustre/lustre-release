@@ -10624,6 +10624,17 @@ static int lod_dir_layout_shrink(const struct lu_env *env,
 	lmv->lmv_hash_type = cpu_to_le32(lo->ldo_dir_hash_type) &
 			     cpu_to_le32(LMV_HASH_TYPE_MASK |
 					 LMV_HASH_FLAG_FIXED);
+	/* write the master and stripe LMV without a hash type (fail_val=0),
+	 * or migrating as LFSCK repaired it before (fail_val=1, LU-17635)
+	 */
+	if (CFS_FAIL_CHECK(OBD_FAIL_LFSCK_BAD_LMV_HASH)) {
+		if (cfs_fail_val == 1)
+			lmv->lmv_hash_type =
+				cpu_to_le32(LMV_HASH_TYPE_FNV_1A_64 |
+					    LMV_HASH_FLAG_MIGRATION);
+		else
+			lmv->lmv_hash_type &= cpu_to_le32(~LMV_HASH_TYPE_MASK);
+	}
 	lmv->lmv_layout_version =
 			cpu_to_le32(lo->ldo_dir_layout_version + 1);
 	lmv->lmv_migrate_offset = 0;
