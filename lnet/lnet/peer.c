@@ -2857,6 +2857,26 @@ static void lnet_peer_discovery_complete(struct lnet_peer *lp, int dc_error)
 	lnet_peer_decref_locked(lp);
 }
 
+/* Validate ping info received from a peer */
+static int lnet_peer_ping_info_validate(struct lnet_ping_info *pinfo)
+{
+	int rc;
+
+	rc = lnet_ping_info_validate(pinfo);
+	if (rc)
+		return rc;
+
+	if ((pinfo->pi_features & LNET_PING_FEAT_LARGE_ADDR) &&
+	    (lnet_ping_info_size(pinfo) <
+	     offsetof(struct lnet_ping_info, pi_ni[pinfo->pi_nnis]) ||
+	     lnet_ping_info_size(pinfo) >
+	     offsetof(struct lnet_ping_info, pi_ni[lnet_interfaces_max]) +
+	     lnet_interfaces_max * sizeof(struct lnet_ni_large_status)))
+		return -ERANGE;
+
+	return 0;
+}
+
 /*
  * Handle inbound push.
  * Like any event handler, called with lnet_res_lock/CPT held.
@@ -2901,7 +2921,8 @@ void lnet_peer_push_event(struct lnet_event *ev)
 	 * A push with invalid or corrupted info. Clear the UPTODATE
 	 * flag to trigger a ping.
 	 */
-	if (lnet_ping_info_validate(&pbuf->pb_info)) {
+	if (ev->mlength < offsetof(struct lnet_ping_info, pi_ni[1]) ||
+	    lnet_peer_ping_info_validate(&pbuf->pb_info)) {
 		lp->lp_state &= ~LNET_PEER_NIDS_UPTODATE;
 		lp->lp_state |= LNET_PEER_FORCE_PING;
 		CDEBUG(D_NET, "Corrupted Push from %s\n",
@@ -2909,10 +2930,19 @@ void lnet_peer_push_event(struct lnet_event *ev)
 		goto out;
 	}
 
+	infobytes = lnet_ping_info_size(&pbuf->pb_info);
+	if (infobytes > ev->rlength) {
+		lp->lp_state &= ~LNET_PEER_NIDS_UPTODATE;
+		lp->lp_state |= LNET_PEER_FORCE_PING;
+		CDEBUG(D_NET, "Push from %s claims %d bytes in %u byte Put\n",
+		       libcfs_nidstr(&lp->lp_primary_nid), infobytes,
+		       ev->rlength);
+		goto out;
+	}
+
 	/* Make sure we'll allocate the correct size ping buffer when
 	 * pinging the peer.
 	 */
-	infobytes = lnet_ping_info_size(&pbuf->pb_info);
 	if (lp->lp_data_bytes < infobytes)
 		lp->lp_data_bytes = infobytes;
 
@@ -3261,7 +3291,7 @@ lnet_discovery_event_reply(struct lnet_peer *lp, struct lnet_event *ev)
 	 * A reply with invalid or corrupted info. Set PING_FAILED to
 	 * trigger a retry.
 	 */
-	rc = lnet_ping_info_validate(&pbuf->pb_info);
+	rc = lnet_peer_ping_info_validate(&pbuf->pb_info);
 	if (rc) {
 		lp->lp_state |= LNET_PEER_PING_FAILED;
 		lp->lp_ping_error = 0;
