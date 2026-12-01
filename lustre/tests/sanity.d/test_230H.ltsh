@@ -1,0 +1,98 @@
+# ---
+# summary: dir migrate -c -1 and -C -N make N stripes on each MDT
+# jira: LU-21256
+# description: >
+#   "lfs migrate -m" sent "-c -1" and "-C -N" to the MDS as a stripe count
+#   of N + 2, which was the internal lfs value for -N cut to 32 bits.  The
+#   directory got the wrong number of stripes, or the migration failed.
+#   lfs now asks for N stripes on each MDT, and refuses more than 5 stripes
+#   per MDT with EFBIG.  A migration with a layout longer than its ioctl
+#   buffer was not handled correctly either, and must fail.
+# keywords: [lfs, llapi, llite, dne, migrate]
+# duration: 10
+# modifies: [fail_loc]
+# observes: []
+# requires:
+#   client_version: 2.17.63.5
+#   reason: dir migrate stripe count
+# ...
+
+# sub_test_230H_migrate DIR COUNT ARGS...: create DIR on MDT0 with a file in
+# it, run "lfs migrate -m 0 ARGS DIR", and check that DIR has COUNT stripes
+sub_test_230H_migrate() {
+	local dir=$1
+	local want=$2
+
+	shift 2
+	$LFS mkdir -i 0 -c 1 $dir || error "mkdir $dir failed"
+	touch $dir/$tfile || error "touch $dir/$tfile failed"
+	$LFS migrate -m 0 "$@" $dir || error "migrate -m 0 $* $dir failed"
+
+	local lmv=$($LFS getdirstripe $dir)
+	local count=$($LFS getdirstripe -c $dir)
+
+	[[ $lmv != *migrating* ]] || error "$dir left migrating: $lmv"
+	# a 1-stripe directory is made plain
+	(( count == want || (want == 1 && count == 0) )) ||
+		error "$dir has $count stripes after $*, not $want"
+	[[ -f $dir/$tfile ]] || error "$dir/$tfile missing after $*"
+	touch $dir/$tfile.new || error "touch $dir/$tfile.new failed"
+}
+
+# sub_test_230H_efbig DIR ARGS...: check that "lfs migrate -m 0 ARGS DIR"
+# fails with EFBIG and leaves DIR as it was
+sub_test_230H_efbig() {
+	local dir=$1
+	local out
+
+	shift
+	$LFS mkdir -i 0 -c 1 $dir || error "mkdir $dir failed"
+	out=$($LFS migrate -m 0 "$@" $dir 2>&1) &&
+		error "migrate -m 0 $* $dir passed"
+	[[ $out == *"File too large"* ]] || error "migrate $*: $out"
+
+	local count=$($LFS getdirstripe -c $dir)
+
+	(( count <= 1 )) || error "$dir has $count stripes after $*"
+}
+
+# sub_test_230H_short DIR: check that "lfs migrate -m 0,1 DIR" fails with an
+# ioctl buffer too short for its layout, and works with the whole layout
+sub_test_230H_short() {
+	local dir=$1
+	local count
+
+	$LFS mkdir -i 0 -c 1 $dir || error "mkdir $dir failed"
+	touch $dir/$tfile || error "touch $dir/$tfile failed"
+
+	stack_trap "$LCTL set_param fail_loc=0"
+	$LCTL set_param fail_loc=LLITE_SHORT_MIGRATE_LUM,once
+	$LFS migrate -m 0,1 $dir && error "migrate with short lum passed"
+	$LCTL set_param fail_loc=0
+	count=$($LFS getdirstripe -c $dir)
+	(( count == 0 )) || error "$dir has $count stripes after short lum"
+
+	$LFS migrate -m 0,1 $dir || error "migrate -m 0,1 $dir failed"
+	count=$($LFS getdirstripe -c $dir)
+	(( count == 2 )) || error "$dir has $count stripes, not 2"
+	[[ -f $dir/$tfile ]] || error "$dir/$tfile missing after migrate"
+}
+
+test_230H() {
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+
+	# -c -1 is one stripe on each MDT, it was sent as 3 stripes
+	sub_test_230H_migrate $DIR/$tdir/c1 $MDSCOUNT -c -1
+	# a directory cannot have more than one stripe on a single MDT, and
+	# older MDSs do not support directory overstriping
+	(( MDSCOUNT == 1 ||
+	   MDS1_VERSION < $(version_code v2_16_50-164-g11dab05d8b) )) ||
+		sub_test_230H_migrate $DIR/$tdir/C2 $((MDSCOUNT * 2)) -C -2
+
+	# more than 5 stripes on each MDT
+	sub_test_230H_efbig $DIR/$tdir/C6 -C -6
+	sub_test_230H_efbig $DIR/$tdir/c51 -c $((MDSCOUNT * 5 + 1))
+
+	# an ioctl buffer too short for the layout it holds
+	(( MDSCOUNT < 2 )) || sub_test_230H_short $DIR/$tdir/short
+}

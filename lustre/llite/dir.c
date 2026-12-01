@@ -407,6 +407,37 @@ out:
 }
 
 /**
+ * ll_lum_size_check() - check the size of an lmv_user_md from userspace
+ * @lum: LMV_USER_MAGIC or LMV_USER_MAGIC_SPECIFIC lum, in host byte order
+ * @len: size of the buffer holding @lum
+ *
+ * The client and the MDS read lum_objects[] of a SPECIFIC lum for every
+ * stripe, so they must all be within @len.
+ *
+ * Return:
+ * * %0 - @len holds all of @lum
+ * * %-EOVERFLOW - stripe count of a SPECIFIC lum too large
+ * * %-EINVAL - @len too small, or bad stripe count of a SPECIFIC lum
+ */
+static int ll_lum_size_check(const struct lmv_user_md *lum, size_t len)
+{
+	if (len < sizeof(*lum))
+		return -EINVAL;
+
+	if (lum->lum_magic != LMV_USER_MAGIC_SPECIFIC)
+		return 0;
+
+	if (lum->lum_stripe_count > LMV_MAX_STRIPE_COUNT)
+		return -EOVERFLOW;
+
+	if (lum->lum_stripe_count <= 0 ||
+	    len < lmv_user_md_size(lum->lum_stripe_count, lum->lum_magic))
+		return -EINVAL;
+
+	return 0;
+}
+
+/**
  * ll_dir_setdirstripe() - Create striped directory with specified stripe(@lump)
  *
  * @dparent: the parent of the directory.
@@ -544,6 +575,15 @@ static int ll_dir_setdirstripe(struct dentry *dparent, struct lmv_user_md *lump,
 	op_data->op_cli_flags |= CLI_SET_MEA;
 	if (createonly)
 		op_data->op_bias |= MDS_SETSTRIPE_CREATE;
+
+	/* send a bad lum, to check that the MDS rejects it */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_BAD_LUM_MAGIC)))
+		lump->lum_magic = cpu_to_le32(cfs_fail_val);
+	/* fail_val is the top byte of the hash flags */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_BAD_LUM_HASH)))
+		lump->lum_hash_type |= cpu_to_le32(cfs_fail_val << 24);
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_SHORT_LUM)))
+		len = sizeof(*lump);
 
 	err = md_create(sbi->ll_md_exp, op_data, lump, len, mode,
 			from_kuid(&init_user_ns, current_fsuid()),
@@ -2100,13 +2140,15 @@ static long ll_dir_ioctl_lmv_setstripe(struct file *file, void __user *uarg)
 		GOTO(lmv_out_free, rc = -EINVAL);
 	}
 
-	if ((lum->lum_magic == LMV_USER_MAGIC ||
-	     lum->lum_magic == LMV_USER_MAGIC_SPECIFIC) &&
-	    lumlen < sizeof(*lum)) {
-		CERROR("%s: wrong lum size %d for magic %x : rc = %d\n",
-		       encode_fn_len(filename, namelen), lumlen,
-		       lum->lum_magic, -EINVAL);
-		GOTO(lmv_out_free, rc = -EINVAL);
+	if (lum->lum_magic == LMV_USER_MAGIC ||
+	    lum->lum_magic == LMV_USER_MAGIC_SPECIFIC) {
+		rc = ll_lum_size_check(lum, lumlen);
+		if (rc) {
+			CERROR("%s: wrong lum size %d for magic %x count %d: rc = %d\n",
+			       encode_fn_len(filename, namelen), lumlen,
+			       lum->lum_magic, lum->lum_stripe_count, rc);
+			GOTO(lmv_out_free, rc);
+		}
 	}
 
 	if (lum->lum_magic == LMV_MAGIC_FOREIGN &&
@@ -2841,6 +2883,19 @@ static long ll_dir_ioctl_migrate(struct file *file, void __user *uarg)
 		rc = -EINVAL;
 		CERROR("%s: wrong lum magic %x: rc = %d\n",
 		       encode_fn_len(filename, namelen), lum->lum_magic, rc);
+		GOTO(migrate_free, rc);
+	}
+
+	/* a caller giving too short a buffer for its lum */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LLITE_SHORT_MIGRATE_LUM)))
+		data->ioc_inllen2 = sizeof(*lum);
+
+	rc = ll_lum_size_check(lum, data->ioc_inllen2);
+	if (rc) {
+		CDEBUG(D_INFO,
+		       "%s: wrong lum size %u for magic %x count %d: rc = %d\n",
+		       encode_fn_len(filename, namelen), data->ioc_inllen2,
+		       lum->lum_magic, lum->lum_stripe_count, rc);
 		GOTO(migrate_free, rc);
 	}
 

@@ -7146,7 +7146,12 @@ create_mirror:
 			result = -ENOMEM;
 			goto error;
 		}
-		if (lsa.lsa_stripe_count != LLAPI_LAYOUT_DEFAULT)
+		/* -N stripes per MDT, resolved by llapi_migrate_mdt() */
+		if (lsa.lsa_stripe_count >= LLAPI_LAYOUT_WIDE_MIN &&
+		    lsa.lsa_stripe_count <= LLAPI_LAYOUT_WIDE_MAX)
+			lmu->lum_stripe_count = LLAPI_LAYOUT_WIDE_MIN -
+						(lsa.lsa_stripe_count + 1);
+		else if (lsa.lsa_stripe_count != LLAPI_LAYOUT_DEFAULT)
 			lmu->lum_stripe_count = lsa.lsa_stripe_count;
 		if (lsa.lsa_stripe_off == LLAPI_LAYOUT_DEFAULT) {
 			fprintf(stderr,
@@ -7175,8 +7180,8 @@ create_mirror:
 			    lsa.lsa_stripe_count != LLAPI_LAYOUT_DEFAULT &&
 			    lsa.lsa_stripe_count != lsa.lsa_nr_tgts) {
 				fprintf(stderr,
-					"error: %s: stripe count %lld doesn't match the number of MDTs: %d\n",
-					progname, lsa.lsa_stripe_count,
+					"error: %s: stripe count %d doesn't match the number of MDTs: %d\n",
+					progname, (__s32)lmu->lum_stripe_count,
 					lsa.lsa_nr_tgts);
 				free(lmu);
 				goto usage_error;

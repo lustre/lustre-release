@@ -1739,8 +1739,14 @@ static int lod_prep_lmv_md(const struct lu_env *env, struct dt_object *dt,
 	__u32			mdtidx;
 	ENTRY;
 
-	LASSERT(lo->ldo_dir_striped != 0);
-	LASSERT(lo->ldo_dir_stripe_count > 0);
+	if (unlikely(!lo->ldo_dir_striped || lo->ldo_dir_stripe_count <= 0)) {
+		rc = -EINVAL;
+		CERROR("%s: "DFID" is not striped: count %d hash %#x: rc = %d\n",
+		       dt->do_lu.lo_dev->ld_obd->obd_name,
+		       PFID(lu_object_fid(&dt->do_lu)),
+		       lo->ldo_dir_stripe_count, lo->ldo_dir_hash_type, rc);
+		RETURN(rc);
+	}
 	stripe_count = lo->ldo_dir_stripe_count;
 	/* Only store the LMV EA heahder on the disk. */
 	if (info->lti_ea_store_size < sizeof(*lmm1)) {
@@ -2204,6 +2210,32 @@ error:
 	return rc;
 }
 
+/**
+ * lod_dir_stripes_share_mdt() - Check if two directory stripes are on one MDT
+ * @stripes: stripe objects, as located on their MDT device; may hold NULLs
+ * @count: number of entries in @stripes
+ *
+ * Return: true if two of the stripes are on the same MDT
+ */
+static bool lod_dir_stripes_share_mdt(struct dt_object **stripes, int count)
+{
+	struct lu_device *dev;
+	int i;
+	int j;
+
+	for (i = 1; i < count; i++) {
+		if (!stripes[i])
+			continue;
+
+		dev = stripes[i]->do_lu.lo_dev;
+		for (j = 0; j < i; j++)
+			if (stripes[j] && stripes[j]->do_lu.lo_dev == dev)
+				return true;
+	}
+
+	return false;
+}
+
 static int lod_prep_md_striped_create(const struct lu_env *env,
 				      struct dt_object *dt,
 				      struct lu_attr *attr,
@@ -2223,18 +2255,27 @@ static int lod_prep_md_striped_create(const struct lu_env *env,
 
 	ENTRY;
 
-	/* The lum has been verifed in lod_verify_md_striping */
-	LASSERT(le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC ||
-		le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC_SPECIFIC);
+	/* the lum is checked in mdt_lmv_user_md_check() */
+	if (unlikely(le32_to_cpu(lum->lum_magic) != LMV_USER_MAGIC &&
+		     le32_to_cpu(lum->lum_magic) != LMV_USER_MAGIC_SPECIFIC)) {
+		rc = -EINVAL;
+		CERROR("%s: "DFID" bad lum magic %#x: rc = %d\n",
+		       lod2obd(lod)->obd_name, PFID(lu_object_fid(&dt->do_lu)),
+		       le32_to_cpu(lum->lum_magic), rc);
+		RETURN(rc);
+	}
 
 	stripe_count = lo->ldo_dir_stripe_count;
 	/* silently clear OVERSTRIPED flag on single MDT system */
 	if (mdt_count == 1)
 		lo->ldo_dir_hash_type &= ~LMV_HASH_FLAG_OVERSTRIPED;
 	if (lo->ldo_dir_hash_type & LMV_HASH_FLAG_OVERSTRIPED) {
-		/* silently clamp stripe count if MDTs are not specific */
+		/* silently clamp stripe count if MDTs are not specific,
+		 * but not for migration, see lod_ah_init()
+		 */
 		if (stripe_count > mdt_count * lod->lod_max_stripes_per_mdt) {
-			if (le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC)
+			if (le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC &&
+			    !lod_is_migrating(lo))
 				stripe_count = mdt_count *
 					       lod->lod_max_stripes_per_mdt;
 			else
@@ -2324,6 +2365,13 @@ out_free:
 		GOTO(out, rc);
 
 	LASSERT(rc > 0);
+
+	/* fewer stripes than asked for, e.g. if an MDT is inactive, may be on
+	 * separate MDTs, and then the layout is not overstriped
+	 */
+	if ((lo->ldo_dir_hash_type & LMV_HASH_FLAG_OVERSTRIPED) &&
+	    rc <= mdt_count && !lod_dir_stripes_share_mdt(stripes, rc))
+		lo->ldo_dir_hash_type &= ~LMV_HASH_FLAG_OVERSTRIPED;
 
 	lo->ldo_dir_striped = 1;
 	lo->ldo_stripe = stripes;
@@ -6538,8 +6586,14 @@ static void lod_ah_init(const struct lu_env *env,
 		} else if (lc->ldo_dir_hash_type & LMV_HASH_FLAG_OVERSTRIPED) {
 			max_stripe_count *= d->lod_max_stripes_per_mdt;
 		}
-		/* shrink the stripe_count to max stripe count */
+		/* shrink the stripe_count to max stripe count, except for a
+		 * migration target: an older client finishes the migration
+		 * with the stripe count it asked for, so it cannot finish a
+		 * clamped migration.  lod_prep_md_striped_create() rejects a
+		 * count that is too large (LU-21256).
+		 */
 		if (lc->ldo_dir_stripe_count > max_stripe_count &&
+		    !lod_is_migrating(lc) &&
 		    !CFS_FAIL_CHECK(OBD_FAIL_LARGE_STRIPE)) {
 			lc->ldo_dir_stripe_count = max_stripe_count;
 			if (lc->ldo_dir_stripe_count == 1)
@@ -10201,6 +10255,14 @@ static int lod_dir_declare_layout_attach(const struct lu_env *env,
 	if (!lmv_is_sane(lmv))
 		RETURN(-EINVAL);
 
+	/* lod_prep_lmv_md() needs a striped migration target */
+	if (unlikely(lod_is_migrating(lo) &&
+		     (!lo->ldo_dir_striped || lo->ldo_dir_stripe_count <= 0)))
+		RETURN(-EINVAL);
+
+	if (lo->ldo_dir_stripe_count + stripe_count > LMV_MAX_STRIPE_COUNT)
+		RETURN(-E2BIG);
+
 	if (!dt_try_as_dir(env, dt, false))
 		RETURN(-ENOTDIR);
 
@@ -10305,7 +10367,7 @@ static int lod_dir_declare_layout_attach(const struct lu_env *env,
 	lo->ldo_dir_migrate_hash = le32_to_cpu(lmv->lmv_hash_type);
 	lo->ldo_dir_stripe_count += stripe_count;
 	lo->ldo_dir_layout_version++;
-	lo->ldo_dir_stripes_allocated += stripe_count;
+	lo->ldo_dir_stripes_allocated = lo->ldo_dir_stripe_count;
 
 	/* plain directory split creates target as a plain directory, while
 	 * after source attached as the first stripe, it becomes a striped
@@ -10315,9 +10377,11 @@ static int lod_dir_declare_layout_attach(const struct lu_env *env,
 
 	RETURN(0);
 out:
-	i = lo->ldo_dir_stripe_count;
-	while (i < lo->ldo_dir_stripe_count + stripe_count && stripes[i])
-		dt_object_put(env, stripes[i++]);
+	/* stripes with a bad FID were skipped and left NULL */
+	for (i = lo->ldo_dir_stripe_count;
+	     i < lo->ldo_dir_stripe_count + stripe_count; i++)
+		if (stripes[i])
+			dt_object_put(env, stripes[i]);
 
 	OBD_FREE_PTR_ARRAY(stripes, stripe_count + lo->ldo_dir_stripe_count);
 	return rc;
@@ -10340,10 +10404,6 @@ static int lod_dir_declare_layout_detach(const struct lu_env *env,
 	if (!dt_try_as_dir(env, dt, true))
 		return -ENOTDIR;
 
-	lo->ldo_dir_layout_version++;
-	CDEBUG(D_LAYOUT, "%s: Layout version change fir "DFID" %d\n",
-	       dt->do_lu.lo_dev->ld_obd->obd_name,
-	       PFID(lu_object_fid(&dt->do_lu)), lo->ldo_dir_layout_version);
 	if (!lo->ldo_dir_stripe_count)
 		RETURN(lod_sub_declare_delete(env, next,
 					(const struct dt_key *)dotdot, th));
@@ -10516,18 +10576,39 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 	struct lmv_user_md_v1 *lum = mlc->mlc_spec->u.sp_ea.eadata;
 	struct dt_object **stripes;
 	int mdt_count = lod->lod_remote_mdt_count + 1;
-	u32 stripe_count;
-	u32 saved_count;
+	__u32 saved_hash = lo->ldo_dir_hash_type;
+	int stripe_count;
+	int saved_count;
 	int i;
 	int rc;
 
 	ENTRY;
 
-	LASSERT(le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC);
-	LASSERT(le32_to_cpu(lum->lum_stripe_offset) == LMV_OFFSET_DEFAULT);
+	/* the MDT restripes only with such a lum */
+	if (unlikely(le32_to_cpu(lum->lum_magic) != LMV_USER_MAGIC ||
+		     le32_to_cpu(lum->lum_stripe_offset) !=
+		     LMV_OFFSET_DEFAULT)) {
+		rc = -EINVAL;
+		CERROR("%s: "DFID" bad lum magic %#x offset %d for split: rc = %d\n",
+		       dt->do_lu.lo_dev->ld_obd->obd_name,
+		       PFID(lu_object_fid(&dt->do_lu)),
+		       le32_to_cpu(lum->lum_magic),
+		       (int)le32_to_cpu(lum->lum_stripe_offset), rc);
+		RETURN(rc);
+	}
 
 	saved_count = lo->ldo_dir_stripe_count;
-	stripe_count = le32_to_cpu(lum->lum_stripe_count);
+	stripe_count = (__s32)le32_to_cpu(lum->lum_stripe_count);
+	/* -N stripes per MDT, as lod_ah_init() does for mkdir */
+	if (stripe_count >= LMV_OVERSTRIPE_COUNT_MAX &&
+	    stripe_count <= LMV_OVERSTRIPE_COUNT_MIN) {
+		stripe_count = mdt_count * -stripe_count;
+		if (lod->lod_max_mdt_stripecount)
+			stripe_count = min_t(int, stripe_count,
+					     lod->lod_max_mdt_stripecount);
+	}
+	if (stripe_count <= saved_count)
+		RETURN(-EINVAL);
 
 	/* if the split target is overstriped, we need to put that flag in the
 	 * current layout so it can allocate the larger number of stripes
@@ -10539,8 +10620,9 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 	 */
 	if (le32_to_cpu(lum->lum_hash_type) & LMV_HASH_FLAG_OVERSTRIPED) {
 		/* silently clamp stripe count if it exceeds limit */
-		if (stripe_count > mdt_count * lod->lod_max_stripes_per_mdt)
-			stripe_count = mdt_count * lod->lod_max_stripes_per_mdt;
+		stripe_count = min_t(int, stripe_count,
+				     mdt_count * lod->lod_max_stripes_per_mdt);
+		stripe_count = min_t(int, stripe_count, LMV_MAX_STRIPE_COUNT);
 		if (stripe_count > mdt_count)
 			lo->ldo_dir_hash_type |= LMV_HASH_FLAG_OVERSTRIPED;
 	} else if (stripe_count > mdt_count) {
@@ -10548,13 +10630,13 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 	}
 
 	if (stripe_count <= saved_count)
-		RETURN(-EINVAL);
+		GOTO(out_hash, rc = -EINVAL);
 
 	dof->dof_type = DFT_DIR;
 
 	OBD_ALLOC(stripes, sizeof(*stripes) * stripe_count);
 	if (!stripes)
-		RETURN(-ENOMEM);
+		GOTO(out_hash, rc = -ENOMEM);
 
 	for (i = 0; i < saved_count; i++)
 		stripes[i] = lo->ldo_stripe[i];
@@ -10567,7 +10649,7 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 				      stripe_count);
 	if (rc < 0) {
 		OBD_FREE(stripes, sizeof(*stripes) * stripe_count);
-		RETURN(rc);
+		GOTO(out_hash, rc);
 	}
 
 	LASSERT(rc > saved_count);
@@ -10578,11 +10660,15 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 	lo->ldo_dir_striped = 1;
 	lo->ldo_dir_stripe_count = rc;
 	lo->ldo_dir_stripes_allocated = stripe_count;
-	lo->ldo_dir_split_hash = lo->ldo_dir_hash_type;
+	lo->ldo_dir_split_hash = saved_hash;
 	lo->ldo_dir_hash_type = le32_to_cpu(lum->lum_hash_type);
 	if (!lmv_is_known_hash_type(lo->ldo_dir_hash_type))
 		lo->ldo_dir_hash_type =
 			lod->lod_mdt_descs.ltd_lmv_desc.ld_pattern;
+	if (lod_dir_stripes_share_mdt(stripes, rc))
+		lo->ldo_dir_hash_type |= LMV_HASH_FLAG_OVERSTRIPED;
+	else
+		lo->ldo_dir_hash_type &= ~LMV_HASH_FLAG_OVERSTRIPED;
 	lo->ldo_dir_hash_type |= LMV_HASH_FLAG_SPLIT | LMV_HASH_FLAG_MIGRATION;
 	lo->ldo_dir_split_offset = saved_count;
 	lo->ldo_dir_layout_version++;
@@ -10592,6 +10678,10 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 	if (rc)
 		lod_striping_free(env, lo);
 
+	RETURN(rc);
+
+out_hash:
+	lo->ldo_dir_hash_type = saved_hash;
 	RETURN(rc);
 }
 
@@ -10627,6 +10717,12 @@ static int lod_dir_layout_detach(const struct lu_env *env,
 	int rc = 0;
 
 	ENTRY;
+
+	/* not in the declare phase, which may fail after it (LU-21256) */
+	lo->ldo_dir_layout_version++;
+	CDEBUG(D_LAYOUT, "%s: layout version change for "DFID" %d\n",
+	       dt->do_lu.lo_dev->ld_obd->obd_name,
+	       PFID(lu_object_fid(&dt->do_lu)), lo->ldo_dir_layout_version);
 
 	if (!lo->ldo_dir_stripe_count) {
 		/* plain directory delete .. */
@@ -10687,6 +10783,7 @@ static int lod_dir_layout_shrink(const struct lu_env *env,
 	struct dt_object *dto;
 	struct lu_buf *lmv_buf = &info->lti_buf;
 	struct lmv_mds_md_v1 *lmv = &info->lti_lmv.lmv_md_v1;
+	u32 hash_flags = LMV_HASH_FLAG_FIXED;
 	u32 mdtidx;
 	int type = LU_SEQ_RANGE_ANY;
 	int i;
@@ -10696,13 +10793,20 @@ static int lod_dir_layout_shrink(const struct lu_env *env,
 
 	final_stripe_count = le32_to_cpu(lmu->lum_stripe_count);
 
+	/* The stripes kept by a migration are its target layout, whose
+	 * OVERSTRIPED flag was set at create only if it is overstriped.
+	 * A merge keeps the first stripes of the old layout, which may not
+	 * be overstriped any more.
+	 */
+	if (lmv_hash_is_migrating(lo->ldo_dir_hash_type))
+		hash_flags |= LMV_HASH_FLAG_OVERSTRIPED;
+
 	lmv_buf->lb_buf = lmv;
 	lmv_buf->lb_len = sizeof(*lmv);
 	lmv->lmv_magic = cpu_to_le32(LMV_MAGIC_STRIPE);
 	lmv->lmv_stripe_count = cpu_to_le32(final_stripe_count);
-	lmv->lmv_hash_type = cpu_to_le32(lo->ldo_dir_hash_type) &
-			     cpu_to_le32(LMV_HASH_TYPE_MASK |
-					 LMV_HASH_FLAG_FIXED);
+	lmv->lmv_hash_type = cpu_to_le32(lo->ldo_dir_hash_type &
+					 (LMV_HASH_TYPE_MASK | hash_flags));
 	/* write the master and stripe LMV without a hash type (fail_val=0),
 	 * or migrating as LFSCK repaired it before (fail_val=1, LU-17635)
 	 */
@@ -10774,8 +10878,14 @@ static int lod_dir_layout_shrink(const struct lu_env *env,
 		dto = lo->ldo_stripe[i];
 		if (dto)
 			dt_object_put(env, dto);
+		lo->ldo_stripe[i] = NULL;
 	}
+	/* match the new layout on disk, as lod_dir_layout_set() does */
 	lo->ldo_dir_stripe_count = final_stripe_count;
+	lo->ldo_dir_hash_type = le32_to_cpu(lmv->lmv_hash_type);
+	lo->ldo_dir_layout_version = le32_to_cpu(lmv->lmv_layout_version);
+	lo->ldo_dir_migrate_offset = 0;
+	lo->ldo_dir_migrate_hash = 0;
 
 	RETURN(rc);
 }

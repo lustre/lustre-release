@@ -612,15 +612,21 @@ int mdt_reint_setxattr(struct mdt_thread_info *info,
 
 		/* setxattr(LMV) with lum is used to shrink dir layout */
 		if (strcmp(xattr_name, XATTR_NAME_LMV) == 0) {
-			__u32 *magic = rr->rr_eadata;
+			struct lmv_user_md *lum = rr->rr_eadata;
+			u32 magic = 0;
 
 			/* we don't let to remove LMV? */
-			if (!rr->rr_eadata)
+			if (!lum)
 				GOTO(out, rc = 0);
 
-			if (le32_to_cpu(*magic) == LMV_USER_MAGIC ||
-			    le32_to_cpu(*magic) == LMV_USER_MAGIC_SPECIFIC) {
-				rc = mdt_dir_layout_update(info);
+			if (xattr_len >= sizeof(lum->lum_magic))
+				magic = le32_to_cpu(lum->lum_magic);
+
+			if (magic == LMV_USER_MAGIC ||
+			    magic == LMV_USER_MAGIC_SPECIFIC) {
+				rc = mdt_lmv_user_md_check(lum, xattr_len);
+				if (!rc)
+					rc = mdt_dir_layout_update(info);
 				GOTO(out, rc);
 			}
 		}
@@ -640,6 +646,14 @@ int mdt_reint_setxattr(struct mdt_thread_info *info,
 		    (strcmp(xattr_name, XATTR_NAME_DEFAULT_LMV) == 0 &&
 		     !info->mti_mdt->mdt_enable_dmv_xattr))
 			GOTO(out, rc = 0);
+
+		/* LOD uses the stripe settings of a default LMV */
+		if ((valid & OBD_MD_FLXATTR) &&
+		    strcmp(xattr_name, XATTR_NAME_DEFAULT_LMV) == 0) {
+			rc = mdt_lmv_user_md_check(rr->rr_eadata, xattr_len);
+			if (rc)
+				GOTO(out, rc);
+		}
 	} else if ((valid & OBD_MD_FLXATTR) &&
 		   (strcmp(xattr_name, XATTR_NAME_ACL_ACCESS) == 0 ||
 		    strcmp(xattr_name, XATTR_NAME_ACL_DEFAULT) == 0)) {

@@ -1131,4 +1131,9 @@ int llapi_name_verify(const char *name, const char *extra_char,
 #define llint_lqa_name_verify(lqa) \
 	llapi_name_verify(lqa, "_", LQA_NAME_MAX, "LQA")
 int llapi_pcc_rw_ok(const char *cmd);
+
+/* liblustreapi_dne.c */
+__u32 migrate_mdt_fini_count(const char *path, __u32 count);
+int migrate_mdt_stripe_count(const char *path, struct lmv_user_md *lmu);
+
 #endif /* _LUSTREAPI_INTERNAL_H_ */

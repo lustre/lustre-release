@@ -1,0 +1,38 @@
+# ---
+# summary: replay a striped mkdir that used the parent default LMV
+# jira: LU-21256
+# description: >
+#   With OBD_CONNECT2_DMV_IMP_INHERIT the client sends the parent default
+#   LMV with a mkdir.  If the new directory is striped, the client saves
+#   the striped layout from the reply to replay the mkdir, and keeps the
+#   default LMV flag.  The replay must still be accepted after both MDTs
+#   fail, or the directory is lost.
+# keywords: [dne, lmv, recovery]
+# duration: 60
+# requires:
+#   mdtcount: 2
+#   reason: striped directory replay
+# modifies: [mount]
+# observes: []
+# ...
+
+test_110h() {
+	[[ $FAILURE_MODE == "HARD" &&
+	   "$(facet_host mds1)" == "$(facet_host mds2)" ]] &&
+		skip "MDTs need to be on different hosts for HARD fail mode"
+
+	# the client sends this default LMV with the mkdir
+	$LFS mkdir -i 0 $DIR/$tdir || error "mkdir $tdir failed"
+	$LFS setdirstripe -D -c $MDSCOUNT -i 0 $DIR/$tdir ||
+		error "setdirstripe -D $tdir failed"
+	cancel_lru_locks mdc
+	stat $DIR/$tdir > /dev/null || error "stat $tdir failed"
+
+	# fail both MDTs, so the client replays the mkdir itself
+	replay_barrier mds1
+	replay_barrier mds2
+	mkdir $DIR/$tdir/striped_dir || error "mkdir striped_dir failed"
+	fail mds2,mds1
+
+	check_striped_dir_110 || error "check striped_dir failed"
+}

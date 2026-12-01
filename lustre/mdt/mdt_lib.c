@@ -1897,6 +1897,11 @@ static int mdt_setattr_unpack(struct mdt_thread_info *info)
 			 * it will set LOV/LMV EA, so we have to check magic
 			 */
 			if (le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC) {
+				rc = mdt_lmv_user_md_check(rr->rr_eadata,
+							   rr->rr_eadatalen);
+				if (rc)
+					RETURN(rc);
+
 				ma->ma_valid |= MA_LMV;
 				ma->ma_lmv = (void *)rr->rr_eadata;
 				ma->ma_lmv_size = rr->rr_eadatalen;
@@ -1948,6 +1953,96 @@ int mdt_close_unpack(struct mdt_thread_info *info)
 		RETURN(rc);
 
 	RETURN(mdt_init_ucred_reint(info));
+}
+
+/**
+ * mdt_lmv_user_md_check() - check the lmv_user_md of a client request
+ * @lum: directory layout from the request
+ * @len: size of @lum in the request
+ *
+ * LOD creates directory stripes only from an LMV_USER_MAGIC or
+ * LMV_USER_MAGIC_SPECIFIC layout, and reads lum_objects[] of a SPECIFIC
+ * layout for every stripe.  Only the MDS sets the layout change flags in
+ * the hash type, e.g. MIGRATION for a migration, so clear them in @lum.
+ *
+ * Return:
+ * * %0 - @lum is a complete LMV_USER_MAGIC or LMV_USER_MAGIC_SPECIFIC layout
+ * * %-EOVERFLOW - @len too large, or stripe count out of range
+ * * %-EINVAL - other magic, or @len too small for the magic and stripe count
+ */
+int mdt_lmv_user_md_check(struct lmv_user_md *lum, u32 len)
+{
+	s32 stripe_count;
+	u32 magic;
+
+	if (len < sizeof(*lum))
+		return -EINVAL;
+
+	stripe_count = le32_to_cpu(lum->lum_stripe_count);
+	if (len > XATTR_SIZE_MAX || stripe_count > LMV_MAX_STRIPE_COUNT ||
+	    stripe_count < LMV_OVERSTRIPE_COUNT_MAX)
+		return -EOVERFLOW;
+
+	magic = le32_to_cpu(lum->lum_magic);
+	if (magic != LMV_USER_MAGIC &&
+	    (magic != LMV_USER_MAGIC_SPECIFIC || stripe_count <= 0 ||
+	     len < lmv_user_md_size(stripe_count, magic)))
+		return -EINVAL;
+
+	lum->lum_hash_type &= cpu_to_le32(~LMV_HASH_FLAG_LAYOUT_CHANGE);
+
+	return 0;
+}
+
+/**
+ * mdt_create_lmv_check() - check the directory layout of a mkdir request
+ * @info: thread info
+ * @buf: layout from the request
+ * @len: size of @buf in the request
+ *
+ * Return:
+ * * %0 - @buf is a layout that LOD can use to create the directory
+ * * %-EOVERFLOW - @len too large, or stripe count out of range
+ * * %-EINVAL - unknown magic, or @len too small for the layout
+ */
+static int mdt_create_lmv_check(struct mdt_thread_info *info, void *buf,
+				u32 len)
+{
+	const struct lmv_mds_md_v1 *lmv = buf;
+	const struct lmv_foreign_md *lfm = buf;
+	u32 magic = 0;
+	int rc = -EINVAL;
+
+	if (len >= sizeof(lmv->lmv_magic))
+		magic = le32_to_cpu(lmv->lmv_magic);
+
+	if (len > XATTR_SIZE_MAX) {
+		rc = -EOVERFLOW;
+	} else if (magic == LMV_MAGIC_V1) {
+		/* the LMV of the reply, sent to replay a striped mkdir, also
+		 * in place of the parent default LMV (MDS_OPEN_DEFAULT_LMV)
+		 */
+		if (req_is_replay(mdt_info_req(info)) && len >= sizeof(*lmv) &&
+		    lmv_is_sane(lmv) && lmv_is_sane_migrate_offset(lmv) &&
+		    len >= lmv_mds_md_size(le32_to_cpu(lmv->lmv_stripe_count),
+					   magic))
+			rc = 0;
+	} else if (info->mti_spec.sp_cr_flags & MDS_OPEN_DEFAULT_LMV) {
+		/* the parent default LMV, LOD uses only its stripe settings */
+		rc = mdt_lmv_user_md_check(buf, len);
+	} else if (magic == LMV_MAGIC_FOREIGN) {
+		if (len >= sizeof(*lfm) &&
+		    le32_to_cpu(lfm->lfm_length) <= len - sizeof(*lfm))
+			rc = 0;
+	} else {
+		rc = mdt_lmv_user_md_check(buf, len);
+	}
+
+	if (rc)
+		CDEBUG(D_INFO, "%s: bad dir layout magic %#x len %u: rc = %d\n",
+		       mdt_obd_name(info->mti_mdt), magic, len, rc);
+
+	return rc;
 }
 
 static int mdt_create_unpack(struct mdt_thread_info *info)
@@ -2054,6 +2149,14 @@ static int mdt_create_unpack(struct mdt_thread_info *info)
 					RETURN(-EPROTO);
 			} else if (sp->sp_cr_flags & MDS_OPEN_DEFAULT_LMV) {
 				RETURN(-EPROTO);
+			}
+
+			if (sp->sp_cr_flags & MDS_OPEN_HAS_EA) {
+				rc = mdt_create_lmv_check(info,
+							  sp->u.sp_ea.eadata,
+							  rr->rr_eadatalen);
+				if (rc)
+					RETURN(rc);
 			}
 		}
 	}
@@ -2312,14 +2415,18 @@ static int mdt_migrate_unpack(struct mdt_thread_info *info)
 
 		if (rr->rr_eadatalen > 0) {
 			struct lmv_user_md_v1 *lum;
-			s32 stripe_count;
 
 			lum = req_capsule_client_get(pill, &RMF_EADATA);
-			stripe_count = le32_to_cpu(lum->lum_stripe_count);
-			if (rr->rr_eadatalen > XATTR_SIZE_MAX ||
-			    stripe_count > LMV_MAX_STRIPE_COUNT ||
-			    stripe_count < LMV_OVERSTRIPE_COUNT_MAX)
-				RETURN(-EOVERFLOW);
+			rc = mdt_lmv_user_md_check(lum, rr->rr_eadatalen);
+			if (rc)
+				RETURN(rc);
+
+			/* a client finishes a migration with the stripe count
+			 * it asked for, so it cannot be -N stripes per MDT;
+			 * llapi_migrate_mdt() resolves -N before migrating
+			 */
+			if ((s32)le32_to_cpu(lum->lum_stripe_count) < 0)
+				RETURN(-EINVAL);
 
 			spec->u.sp_ea.eadatalen = rr->rr_eadatalen;
 			spec->u.sp_ea.eadata = rr->rr_eadata = lum;

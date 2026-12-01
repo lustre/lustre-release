@@ -1,0 +1,275 @@
+# ---
+# summary: dir migrate rejects too many stripes or a bad layout
+# jira: LU-21256
+# description: >
+#   "lfs migrate -m" with more stripes than the MDTs can hold was not
+#   handled correctly.  Such a migration must fail and leave the
+#   directory as it was.  A bad directory layout from the client was
+#   not handled correctly either.  An overstriped migration lost the
+#   overstriped flag of its layout when it finished, and a directory that
+#   got fewer stripes than asked for, because MDTs were inactive, kept
+#   the flag even with one stripe per MDT.  A failed migration also left
+#   the layout version of the directory raised in the MDS memory, and
+#   every create in it then failed with ESTALE.  A split with -N stripes
+#   per MDT ignored max_mdt_stripecount, and an overstriped split lost the
+#   overstriped flag.
+# keywords: [lod, mdd, dne, migrate, overstripe]
+# duration: 10
+# modifies: [fail_loc, tunables]
+# observes: []
+# requires:
+#   mds1_version: 2.17.63.5
+#   client_version: 2.17.63.5
+#   reason: dir migrate stripe count check
+# ...
+
+# sub_test_230G_reject DIR ARGS...: create DIR on MDT0 with a file in it,
+# check that "lfs migrate -m 0 ARGS DIR" fails and leaves DIR as it was,
+# and that files can still be created in DIR
+sub_test_230G_reject() {
+	local dir=$1
+
+	shift
+	$LFS mkdir -i 0 -c 1 $dir || error "mkdir $dir failed"
+	touch $dir/$tfile || error "touch $dir/$tfile failed"
+
+	$LFS migrate -m 0 "$@" $dir && error "migrate -m 0 $* $dir passed"
+
+	local lmv=$($LFS getdirstripe $dir)
+	local count=$($LFS getdirstripe -c $dir)
+
+	[[ $lmv != *migrating* ]] || error "$dir left migrating: $lmv"
+	(( count <= 1 )) || error "$dir has $count stripes after $*"
+	[[ -f $dir/$tfile ]] || error "$dir/$tfile missing after $*"
+	touch $dir/$tfile.new || error "create in $dir failed after $*"
+}
+
+# sub_test_230G_bad_lum DIR: check that a migrate, restripe, mkdir or
+# setxattr(LMV) in DIR with a bad layout from the client fails and leaves DIR
+# as it was, and that layout change flags from the client are ignored
+sub_test_230G_bad_lum() {
+	local dir=$1
+	local mdts=$(mdts_nodes)
+	local restripe=$(do_facet mds1 $LCTL get_param -n \
+			 mdt.$FSNAME-MDT0000.enable_dir_restripe)
+	local count
+	local lmv
+	local mdt
+	local out
+
+	$LFS mkdir -i 0 $dir || error "mkdir $dir failed"
+	$LFS mkdir -i 0 -c 1 $dir/plain || error "mkdir plain failed"
+	touch $dir/plain/$tfile || error "touch plain/$tfile failed"
+	$LFS mkdir -i 0 -c 2 $dir/striped || error "mkdir striped failed"
+
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+	$LCTL set_param fail_loc=LMV_BAD_LUM_MAGIC,once fail_val=$((0x0bad0cd0))
+	$LFS migrate -m 1 $dir/plain && error "migrate with bad magic passed"
+	# -1 stripes per MDT, which lfs resolves before it migrates
+	$LCTL set_param fail_loc=LMV_BAD_LUM_COUNT,once fail_val=-1
+	$LFS migrate -m 1 $dir/plain && error "migrate with count -1 passed"
+
+	stack_trap "do_nodes $mdts $LCTL set_param \
+		    mdt.*.enable_dir_restripe=$restripe"
+	do_nodes $mdts $LCTL set_param mdt.*.enable_dir_restripe=1 ||
+		error "set enable_dir_restripe=1 failed"
+	$LCTL set_param fail_loc=LMV_BAD_LUM_MAGIC,once fail_val=$((0x0bad0cd0))
+	$LFS setdirstripe -c 2 $dir/plain &&
+		error "split plain with bad magic passed"
+	# a foreign magic, LMV_MAGIC_FOREIGN
+	$LCTL set_param fail_loc=LMV_BAD_LUM_MAGIC,once fail_val=$((0x0cd50cd0))
+	$LFS setdirstripe -C 3 $dir/striped &&
+		error "split striped with foreign magic passed"
+
+	# an LMV_USER_MAGIC_SPECIFIC layout without its lum_objects[]
+	$LCTL set_param fail_loc=LMV_SHORT_LUM,once fail_val=0
+	$LFS mkdir -i 0,1 $dir/short && error "mkdir with short lum passed"
+	[[ ! -e $dir/short ]] || error "short created"
+
+	# setxattr(LMV) with a layout too short for its magic
+	out=$(setfattr -n trusted.lmv -v 0xd00cd30c $dir/plain 2>&1) &&
+		error "setxattr 4-byte lmv passed"
+	[[ $out == *"Invalid argument"* ]] || error "setxattr 4-byte lmv: $out"
+	# LMV_USER_MAGIC_SPECIFIC, 2 stripes, without its lum_objects[]
+	out=$(setfattr -n trusted.lmv \
+	      -v 0xd00cd40c02000000$(printf "%080d" 0) $dir/plain 2>&1) &&
+		error "setxattr short specific lmv passed"
+	[[ $out == *"Invalid argument"* ]] ||
+		error "setxattr short specific lmv: $out"
+
+	# layout change flags from the client, SPLIT and MIGRATION
+	$LFS mkdir -i 0 -c 1 $dir/mflags || error "mkdir mflags failed"
+	touch $dir/mflags/$tfile || error "touch mflags/$tfile failed"
+	$LCTL set_param fail_loc=LMV_BAD_LUM_HASH,once fail_val=0x88
+	$LFS mkdir -i 0 -c 2 $dir/flags || error "mkdir flags failed"
+	$LCTL set_param fail_loc=LMV_BAD_LUM_HASH,once fail_val=0x88
+	$LFS migrate -m 1 $dir/mflags || error "migrate mflags failed"
+	$LCTL set_param fail_loc=0 fail_val=0
+
+	lmv=$($LFS getdirstripe $dir/plain)
+	count=$($LFS getdirstripe -c $dir/plain)
+	[[ $lmv != *migrating* ]] || error "plain left migrating: $lmv"
+	(( count == 0 )) || error "plain has $count stripes"
+	mdt=$($LFS getdirstripe -m $dir/plain)
+	(( mdt == 0 )) || error "plain moved to MDT$mdt"
+	[[ -f $dir/plain/$tfile ]] || error "plain/$tfile missing"
+	lmv=$($LFS getdirstripe $dir/striped)
+	count=$($LFS getdirstripe -c $dir/striped)
+	[[ $lmv != *migrating* ]] || error "striped left migrating: $lmv"
+	(( count == 2 )) || error "striped has $count stripes"
+	lmv=$($LFS getdirstripe $dir/flags)
+	count=$($LFS getdirstripe -c $dir/flags)
+	[[ $lmv != *migrating* ]] || error "flags left migrating: $lmv"
+	(( count == 2 )) || error "flags has $count stripes"
+	lmv=$($LFS getdirstripe $dir/mflags)
+	mdt=$($LFS getdirstripe -m $dir/mflags)
+	[[ $lmv != *migrating* ]] || error "mflags left migrating: $lmv"
+	(( mdt == 1 )) || error "mflags on MDT$mdt, not MDT1"
+	[[ -f $dir/mflags/$tfile ]] || error "mflags/$tfile missing"
+
+	# the same mkdir works with the whole layout
+	$LFS mkdir -i 0,1 $dir/short || error "mkdir short failed"
+	count=$($LFS getdirstripe -c $dir/short)
+	(( count == 2 )) || error "short has $count stripes, not 2"
+}
+
+# sub_test_230G_flag DIR: check that the layout of DIR is flagged overstriped
+# if and only if two of its stripes are on the same MDT
+sub_test_230G_flag() {
+	local dir=$1
+	local hash=$($LFS getdirstripe -H $dir)
+	local yaml=$($LFS getdirstripe -y $dir)
+	local mdts=$(awk '/l_mdt_idx/ { printf "%s,", $3 }' <<< "$yaml")
+	local shared=$(awk '/l_mdt_idx/ && seen[$3]++ { print $3 }' <<< "$yaml")
+
+	if [[ -n $shared ]]; then
+		[[ $hash == *overstriped* ]] ||
+			error "$dir on MDTs $mdts not overstriped: $hash"
+	else
+		[[ $hash != *overstriped* ]] ||
+			error "$dir on MDTs $mdts overstriped: $hash"
+	fi
+}
+
+# sub_test_230G_migrate DIR COUNT ARGS...: create DIR on MDT0 with a file in
+# it, check that "lfs migrate ARGS DIR" makes COUNT stripes, and that the
+# overstriped flag of the layout is right
+sub_test_230G_migrate() {
+	local dir=$1
+	local want=$2
+
+	shift 2
+	$LFS mkdir -i 0 -c 1 $dir || error "mkdir $dir failed"
+	touch $dir/$tfile || error "touch $dir/$tfile failed"
+	$LFS migrate "$@" $dir || error "migrate $* $dir failed"
+
+	local lmv=$($LFS getdirstripe $dir)
+	local count=$($LFS getdirstripe -c $dir)
+
+	[[ $lmv != *migrating* ]] || error "$dir left migrating: $lmv"
+	(( count == want || (want == 1 && count == 0) )) ||
+		error "$dir has $count stripes after $*, not $want"
+	[[ -f $dir/$tfile ]] || error "$dir/$tfile missing after $*"
+	sub_test_230G_flag $dir
+}
+
+# sub_test_230G_active COUNT: refresh the statfs of the LOD of MDT0000 until
+# it sees COUNT other MDTs active
+sub_test_230G_active() {
+	local lod=lod.$FSNAME-MDT0000-mdtlov
+
+	wait_update_facet mds1 "$LCTL set_param -n $lod.statfs_refresh=1;
+		$LCTL get_param -n $lod.mdt_activeobd" $1 30
+}
+
+test_230G() {
+	local mdts=$(mdts_nodes)
+	local max=$(do_facet mds1 $LCTL get_param -n \
+		    lod.$FSNAME-MDT0000-mdtlov.max_stripes_per_mdt)
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+
+	# a layout with a bad magic, or too short for its stripe count
+	(( MDSCOUNT < 2 )) || sub_test_230G_bad_lum $DIR/$tdir/lum
+
+	# more stripes than MDTs
+	sub_test_230G_reject $DIR/$tdir/c -c $((MDSCOUNT + 1))
+
+	# more stripes than max_stripes_per_mdt allows
+	sub_test_230G_reject $DIR/$tdir/C -C $((MDSCOUNT * max + 1))
+
+	# an overstriped layout keeps its flag when the migration ends
+	if (( MDSCOUNT > 1 && max > 1 )); then
+		sub_test_230G_migrate $DIR/$tdir/C2 $((MDSCOUNT * 2)) \
+			-m 0 -C $((MDSCOUNT * 2))
+		sub_test_230G_migrate $DIR/$tdir/m00 2 -m 0,0
+	fi
+
+	# with the other MDTs inactive on MDT0000, -C gets one stripe, which
+	# is not overstriped
+	if (( MDSCOUNT > 1 && max > 1 )); then
+		local osp
+		local n
+
+		for ((n = 1; n < MDSCOUNT; n++)); do
+			osp=$FSNAME-MDT$(printf "%04x" $n)-osp-MDT0000
+			do_facet mds1 $LCTL --device %$osp deactivate ||
+				error "deactivate $osp failed"
+			stack_trap "do_facet mds1 \
+				    $LCTL --device %$osp activate || true"
+		done
+		sub_test_230G_active 0 || error "other MDTs still active"
+		$LFS mkdir -i 0 -C $((MDSCOUNT * 2)) $DIR/$tdir/inact ||
+			error "mkdir inact failed"
+		for ((n = 1; n < MDSCOUNT; n++)); do
+			osp=$FSNAME-MDT$(printf "%04x" $n)-osp-MDT0000
+			do_facet mds1 $LCTL --device %$osp activate ||
+				error "activate $osp failed"
+		done
+		sub_test_230G_active $((MDSCOUNT - 1)) ||
+			error "other MDTs not active again"
+		sub_test_230G_flag $DIR/$tdir/inact
+	fi
+
+	# a split with -N stripes per MDT is capped at max_mdt_stripecount,
+	# as a mkdir is
+	if (( MDSCOUNT > 1 && max > 1 )); then
+		local mdt_max=$(do_facet mds1 $LCTL get_param -n \
+				lod.$FSNAME-MDT0000-mdtlov.max_mdt_stripecount)
+		local restripe=$(do_facet mds1 $LCTL get_param -n \
+				 mdt.$FSNAME-MDT0000.enable_dir_restripe)
+		local count
+
+		stack_trap "do_nodes $mdts $LCTL set_param \
+			    lod.*.max_mdt_stripecount=$mdt_max"
+		do_nodes $mdts $LCTL set_param \
+			lod.*.max_mdt_stripecount=$((MDSCOUNT + 1)) ||
+			error "set max_mdt_stripecount failed"
+		stack_trap "do_nodes $mdts $LCTL set_param \
+			    mdt.*.enable_dir_restripe=$restripe"
+		do_nodes $mdts $LCTL set_param mdt.*.enable_dir_restripe=1 ||
+			error "set enable_dir_restripe=1 failed"
+		$LFS mkdir -i 0 -c 1 $DIR/$tdir/split ||
+			error "mkdir split failed"
+		touch $DIR/$tdir/split/$tfile ||
+			error "touch split/$tfile failed"
+		$LFS setdirstripe -C -2 $DIR/$tdir/split ||
+			error "split -C -2 failed"
+		wait_update $HOSTNAME "$LFS getdirstripe -H $DIR/$tdir/split |
+			grep -c migrating" 0 100 || error "split not finished"
+		count=$($LFS getdirstripe -c $DIR/$tdir/split)
+		(( count == MDSCOUNT + 1 )) ||
+			error "split has $count stripes, not $((MDSCOUNT + 1))"
+		[[ -f $DIR/$tdir/split/$tfile ]] || error "split/$tfile missing"
+		sub_test_230G_flag $DIR/$tdir/split
+	fi
+
+	stack_trap "do_nodes $mdts $LCTL set_param \
+		    lod.*.max_stripes_per_mdt=$max"
+	do_nodes $mdts $LCTL set_param lod.*.max_stripes_per_mdt=1 ||
+		error "set max_stripes_per_mdt=1 failed"
+	sub_test_230G_reject $DIR/$tdir/C1 -C $((MDSCOUNT + 1))
+
+	# a stripe count the MDTs can hold still migrates
+	sub_test_230G_migrate $DIR/$tdir/ok $MDSCOUNT -m 0 -c $MDSCOUNT
+}

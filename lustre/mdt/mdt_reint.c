@@ -600,9 +600,11 @@ static int mdt_create(struct mdt_thread_info *info, struct mdt_lock_handle *lhc)
 		}
 
 		/* restripe if later found dir exists, MDS_OPEN_CREAT means
-		 * this is create only, don't try restripe.
+		 * this is create only, don't try restripe.  Restripe takes
+		 * only an LMV_USER_MAGIC lum.
 		 */
 		if (mdt->mdt_enable_dir_restripe &&
+		    le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC &&
 		    le32_to_cpu(lum->lum_stripe_offset) == LMV_OFFSET_DEFAULT &&
 		    !(spec->sp_cr_flags & MDS_OPEN_CREAT))
 			restripe = true;

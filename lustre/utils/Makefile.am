@@ -118,6 +118,7 @@ liblustreapi_la_SOURCES = libhsm_scanner.c \
 			  libhsm_scanner.h \
 			  liblustreapi.c \
 			  liblustreapi_chlg.c \
+			  liblustreapi_dne.c \
 			  liblustreapi_fid.c \
 			  liblustreapi_heat.c \
 			  liblustreapi_hsm.c \

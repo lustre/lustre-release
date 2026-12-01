@@ -4913,7 +4913,7 @@ static int mdd_migrate_cmd_check(const struct lu_env *env, struct mdd_device *md
 				 size_t lum_len, const struct lu_name *lname)
 {
 	struct mdd_thread_info *info = mdd_env_info(env);
-	__s32 lum_stripe_count = lum->lum_stripe_count;
+	__s32 lum_stripe_count = le32_to_cpu(lum->lum_stripe_count);
 	__u32 lum_hash_type = lum->lum_hash_type &
 			      cpu_to_le32(LMV_HASH_TYPE_MASK);
 	struct md_layout_change *mlc = &info->mdi_mlc;
@@ -4930,7 +4930,7 @@ static int mdd_migrate_cmd_check(const struct lu_env *env, struct mdd_device *md
 
 	/* If stripe_count unspecified, set to 1 */
 	if (!lum_stripe_count)
-		lum_stripe_count = cpu_to_le32(1);
+		lum_stripe_count = 1;
 
 	/* Easy check for plain and single-striped dirs
 	 * if the object is on the target MDT already
@@ -4945,7 +4945,7 @@ static int mdd_migrate_cmd_check(const struct lu_env *env, struct mdd_device *md
 		if (rc)
 			RETURN(rc);
 
-		if (lum_stripe_count == cpu_to_le32(1) &&
+		if (lum_stripe_count == 1 &&
 		    le32_to_cpu(lum->lum_stripe_offset) == range.lsr_index)
 			RETURN(-EALREADY);
 		RETURN(0);
@@ -4965,7 +4965,7 @@ static int mdd_migrate_cmd_check(const struct lu_env *env, struct mdd_device *md
 			RETURN(rc);
 		}
 
-		if (lum_stripe_count != lmv->lmv_migrate_offset ||
+		if (lum_stripe_count != le32_to_cpu(lmv->lmv_migrate_offset) ||
 		    lum->lum_stripe_offset != lmv->lmv_master_mdt_index ||
 		    (lum_hash_type && lum_hash_type != lmv_hash_type)) {
 			rc = -EPERM;
@@ -4974,7 +4974,7 @@ static int mdd_migrate_cmd_check(const struct lu_env *env, struct mdd_device *md
 		/* check at top level if the target layout already applied */
 		if ((lum_hash_type && lum_hash_type != lmv_hash_type) ||
 		    lum->lum_stripe_offset != lmv->lmv_master_mdt_index ||
-		    lum_stripe_count != lmv->lmv_stripe_count)
+		    lum_stripe_count != le32_to_cpu(lmv->lmv_stripe_count))
 			RETURN(0);
 	}
 
@@ -5085,7 +5085,8 @@ retry:
 		struct lmv_user_md_v1 *lum = spec->u.sp_ea.eadata;
 		size_t lum_len = spec->u.sp_ea.eadatalen;
 
-		LASSERT(lum);
+		if (unlikely(!lum || lum_len < sizeof(*lum)))
+			GOTO(out, rc = -EINVAL);
 
 		/* if user use default value '0' for stripe_count, we need to
 		 * adjust it to '1' to create a 1-stripe directory.

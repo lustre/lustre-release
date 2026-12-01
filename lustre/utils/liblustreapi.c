@@ -3517,7 +3517,9 @@ static int cb_migrate_mdt_fini(char *path, int p, int *dp,
 {
 	struct lmv_user_md *lmu = param->fp_lmv_md;
 	int lmulen = lmv_user_md_size(lmu->lum_stripe_count, lmu->lum_magic);
+	__u32 stripe_count = lmu->lum_stripe_count;
 	__u32 hash_type = lmu->lum_hash_type;
+	__u32 magic = lmu->lum_magic;
 	int ret = 0;
 
 	if ((de && de->d_type != DT_DIR) || (!de && *dp == -1))
@@ -3541,7 +3543,23 @@ static int cb_migrate_mdt_fini(char *path, int p, int *dp,
 
 	lmu->lum_hash_type &= LMV_HASH_TYPE_MASK;
 	ret = setxattr(path, XATTR_NAME_LMV, lmu, lmulen, 0);
+	if (ret == -1 && errno == EINVAL &&
+	    (lmu->lum_magic == LMV_USER_MAGIC ||
+	     lmu->lum_magic == LMV_USER_MAGIC_SPECIFIC)) {
+		lmu->lum_stripe_count = migrate_mdt_fini_count(path,
+							       stripe_count);
+		if (lmu->lum_stripe_count != stripe_count) {
+			/* the MDT checks only the stripe count and hash */
+			lmu->lum_magic = LMV_USER_MAGIC;
+			ret = setxattr(path, XATTR_NAME_LMV, lmu,
+				       sizeof(*lmu), 0);
+		} else {
+			errno = EINVAL;
+		}
+	}
+	lmu->lum_magic = magic;
 	lmu->lum_hash_type = hash_type;
+	lmu->lum_stripe_count = stripe_count;
 	if (ret == -1) {
 		if (errno == EALREADY) {
 			ret = 0;
@@ -3560,9 +3578,24 @@ out:
 
 int llapi_migrate_mdt(char *path, struct find_param *param)
 {
+	struct lmv_user_md *lmu = param->fp_lmv_md;
+	__u32 stripe_count;
+	int rc;
+
+	if (!lmu)
+		return -EINVAL;
+
+	stripe_count = lmu->lum_stripe_count;
+	rc = migrate_mdt_stripe_count(path, lmu);
+	if (rc)
+		return rc;
+
 	param->fp_stop_on_error = 1;
-	return param_callback(path, cb_migrate_mdt_init, cb_migrate_mdt_fini,
-			      param);
+	rc = param_callback(path, cb_migrate_mdt_init, cb_migrate_mdt_fini,
+			    param);
+	lmu->lum_stripe_count = stripe_count;
+
+	return rc;
 }
 
 int llapi_mv(char *path, struct find_param *param)

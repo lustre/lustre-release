@@ -6720,6 +6720,15 @@ int ll_migrate(struct inode *parent, struct file *file, struct lmv_user_md *lum,
 		GOTO(out_data, rc);
 	}
 
+	/* send a bad lum, to check that the MDS rejects it */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_BAD_LUM_MAGIC)))
+		lum->lum_magic = cpu_to_le32(cfs_fail_val);
+	/* fail_val is the top byte of the hash flags */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_BAD_LUM_HASH)))
+		lum->lum_hash_type |= cpu_to_le32(cfs_fail_val << 24);
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_BAD_LUM_COUNT)))
+		lum->lum_stripe_count = cpu_to_le32(cfs_fail_val);
+
 	op_data->op_cli_flags |= CLI_MIGRATE | CLI_SET_MEA;
 	op_data->op_data = lum;
 	op_data->op_data_size = lumlen;

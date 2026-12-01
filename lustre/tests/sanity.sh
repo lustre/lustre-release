@@ -35218,8 +35218,8 @@ test_300ud() {
 		do_nodes $mdts "$LCTL set_param mdt.*.md_stats=clear >/dev/null"
 		$LFS setdirstripe -C $i $DIR/$tdir ||
 			error "split -C $i $tdir failed"
-		wait_update $HOSTNAME \
-			"$LFS getdirstripe -H $DIR/$tdir" "crush" $timeout ||
+		wait_update $HOSTNAME "$LFS getdirstripe -H $DIR/$tdir |
+			grep -c migrating" 0 $timeout ||
 			error "dir split not finished"
 		delta=$(do_nodes $mdts "lctl get_param -n mdt.*MDT*.md_stats" |
 			awk '/migrate/ {sum += $2} END { print sum }')
