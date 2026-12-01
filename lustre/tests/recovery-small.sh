@@ -24,6 +24,7 @@ SETUP=${SETUP:-""}
 CLEANUP=${CLEANUP:-""}
 
 check_and_setup_lustre
+set_recovery_timeout
 
 assert_DIR
 rm -rf $DIR/d[0-9]* $DIR/f.${TESTSUITE}*
@@ -4380,6 +4381,10 @@ test_200() {
 	rcli=$(echo $RCLIENTS | cut -d ' ' -f 1)
 
 	echo "Selected \"$rcli\" from \"$RCLIENTS\""
+
+	# The delayed ping must outlast several ping intervals
+	restore_obd_timeout || error "restore obd_timeout failed"
+	stack_trap set_recovery_timeout
 
 	# We want idle disconnect enabled on all targets except OST0000. Test
 	# assumes all nodes are configured the same.

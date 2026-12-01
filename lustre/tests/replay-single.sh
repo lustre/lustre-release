@@ -25,6 +25,7 @@ GRANT_CHECK_LIST=${GRANT_CHECK_LIST:-""}
 
 require_dsh_mds || exit 0
 check_and_setup_lustre
+set_recovery_timeout
 
 mkdir -p $DIR
 

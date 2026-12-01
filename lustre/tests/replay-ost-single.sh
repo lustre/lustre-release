@@ -25,6 +25,7 @@ build_test_filter
 require_dsh_ost || exit 0
 
 check_and_setup_lustre
+set_recovery_timeout
 assert_DIR
 rm -rf $DIR/[df][0-9]*
 

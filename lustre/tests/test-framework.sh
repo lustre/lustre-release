@@ -746,6 +746,8 @@ init_test_env() {
 
 	# seconds a target stays down in a SOFT failover
 	export FAILOVER_DELAY=${FAILOVER_DELAY:-0}
+	# obd_timeout in suites that call set_recovery_timeout, 0 to leave it
+	export RECOVERY_TIMEOUT=${RECOVERY_TIMEOUT:-10}
 
 	export BLCKSIZE=${BLCKSIZE:-4096}
 	export MACHINEFILE=${MACHINEFILE:-$TMP/$(basename $0 .sh).machines}
@@ -7264,6 +7266,8 @@ do_check_and_setup_lustre() {
 		set_pools_quota
 	fi
 
+	restore_obd_timeout || echo "restore obd_timeout failed"
+
 	# set tunable parameters passed to test environment
 	set_params_clients
 	set_params_mdts
@@ -7482,6 +7486,8 @@ cleanup_test_dirs() {
 do_check_and_cleanup_lustre() {
 	log "=== $TESTSUITE: start cleanup $(date +'%H:%M:%S (%s)') ==="
 
+	restore_obd_timeout || echo "restore obd_timeout failed"
+
 	if [[ "$LFSCK_ALWAYS" == "yes" && "$TESTSUITE" != "sanity-lfsck" && \
 	      "$TESTSUITE" != "sanity-scrub" ]]; then
 		run_lfsck
@@ -7518,6 +7524,70 @@ do_check_and_cleanup_lustre() {
 		TESTNAME="test_cleanup" error "Error in dmesg detected"
 
 	log "=== $TESTSUITE: finish cleanup $(date +'%H:%M:%S (%s)') ==="
+}
+
+# Set obd_timeout to $1 on every node
+set_obd_timeout() {
+	local timeout=$1
+	local nodes=${CLIENTS:-$HOSTNAME}
+	local node
+
+	# a dedicated MGS node does not apply a lowered timeout
+	[[ -n "$PDSH" && "$PDSH" != "no_dsh" ]] &&
+		nodes+=" $(tgts_nodes)"
+	nodes=$(comma_list $nodes)
+
+	do_facet mgs "$LCTL set_param -P timeout=$timeout" || return 1
+	for node in ${nodes//,/ }; do
+		wait_update $node "$LCTL get_param -n timeout" $timeout ||
+			return 1
+	done
+	export TIMEOUT=$timeout
+}
+
+# obd_timeout the filesystem was formatted with
+formatted_obd_timeout() {
+	local num
+
+	num=$(do_facet mgs "$LCTL --device MGS llog_print $FSNAME-client" |
+	      sed -n 's/.*event: set_timeout, num: \(0x[0-9a-f]*\).*/\1/p' |
+	      tail -n 1)
+	[[ -n "$num" ]] && echo $((num))
+}
+
+# The recovery window is 3 * obd_timeout, and a test that drops a client waits
+# it out.
+set_recovery_timeout() {
+	local timeout
+
+	[[ $FAILURE_MODE == SOFT ]] || return 0
+	(( RECOVERY_TIMEOUT > 0 && RECOVERY_TIMEOUT < TIMEOUT )) || return 0
+
+	timeout=$(formatted_obd_timeout)
+	if (( timeout != TIMEOUT )); then
+		echo "obd_timeout $TIMEOUT is not the formatted '$timeout'"
+		return 0
+	fi
+
+	if ! set_obd_timeout $RECOVERY_TIMEOUT; then
+		restore_obd_timeout
+		error "set obd_timeout $RECOVERY_TIMEOUT failed"
+	fi
+}
+
+# The lowered value persists in the params log, so a suite that ends without
+# its cleanup has it restored by the next suite's setup.
+restore_obd_timeout() {
+	local timeout
+
+	do_facet mgs "$LCTL --device MGS llog_print params" |
+		grep -q "parameter: timeout, value: $RECOVERY_TIMEOUT }" ||
+		return 0
+
+	timeout=$(formatted_obd_timeout)
+	[[ -n "$timeout" ]] || return 1
+	set_obd_timeout $timeout || return 1
+	do_facet mgs "$LCTL set_param -P -d timeout"
 }
 
 check_and_cleanup_lustre() {

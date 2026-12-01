@@ -155,6 +155,7 @@ clients_recover_osts() {
 }
 
 check_and_setup_lustre
+set_recovery_timeout
 
 rm -rf $TESTDIR
 mkdir -p $TESTDIR
