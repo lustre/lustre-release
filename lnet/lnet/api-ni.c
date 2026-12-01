@@ -11392,9 +11392,9 @@ EXPORT_SYMBOL(LNetGetId);
 struct ping_data {
 	int rc;
 	int replied;
-	int pd_unlinked;
 	struct lnet_handle_md mdh;
-	struct completion completion;
+	struct completion pd_completion;
+	struct completion pd_unlinked;
 };
 
 static void
@@ -11414,12 +11414,12 @@ lnet_ping_event_handler(struct lnet_event *event)
 		pd->rc = event->mlength;
 	}
 
-	if (event->unlinked)
-		pd->pd_unlinked = 1;
-
 	if (event->unlinked ||
 	    (event->type == LNET_EVENT_SEND && event->status))
-		complete(&pd->completion);
+		complete(&pd->pd_completion);
+
+	if (event->unlinked)
+		complete(&pd->pd_unlinked);
 }
 
 /* Max buffer we allow to be sent. Larger values will cause IB failures */
@@ -11580,7 +11580,8 @@ int lnet_discover_nid_metadata(struct lnet_processid *id,
 	md.umd_user_ptr = &pd;
 	md.umd_handler = lnet_ping_event_handler;
 
-	init_completion(&pd.completion);
+	init_completion(&pd.pd_completion);
+	init_completion(&pd.pd_unlinked);
 
 	rc = LNetMDBind(&md, LNET_UNLINK, &pd.mdh);
 	if (rc != 0) {
@@ -11599,11 +11600,11 @@ int lnet_discover_nid_metadata(struct lnet_processid *id,
 		/* NB must wait for the UNLINK event below... */
 	}
 
-	if (wait_for_completion_timeout(&pd.completion, timeout) == 0) {
-		/* Ensure completion in finite time... */
+	/* Ensure completion in finite time... */
+	wait_for_completion_timeout(&pd.pd_completion, timeout);
+	if (!completion_done(&pd.pd_unlinked))
 		LNetMDUnlink(pd.mdh);
-		wait_for_completion(&pd.completion);
-	}
+	wait_for_completion(&pd.pd_unlinked);
 
 	if (!pd.replied) {
 		rc = -EIO;
@@ -11725,7 +11726,8 @@ static int lnet_ping(struct lnet_processid *id, struct lnet_nid *src_nid,
 	md.umd_user_ptr = &pd;
 	md.umd_handler = lnet_ping_event_handler;
 
-	init_completion(&pd.completion);
+	init_completion(&pd.pd_completion);
+	init_completion(&pd.pd_unlinked);
 
 	rc = LNetMDBind(&md, LNET_UNLINK, &pd.mdh);
 	if (rc != 0) {
@@ -11745,11 +11747,10 @@ static int lnet_ping(struct lnet_processid *id, struct lnet_nid *src_nid,
 	}
 
 	/* Ensure completion in finite time... */
-	wait_for_completion_timeout(&pd.completion, timeout);
-	if (!pd.pd_unlinked) {
+	wait_for_completion_timeout(&pd.pd_completion, timeout);
+	if (!completion_done(&pd.pd_unlinked))
 		LNetMDUnlink(pd.mdh);
-		wait_for_completion(&pd.completion);
-	}
+	wait_for_completion(&pd.pd_unlinked);
 
 	if (!pd.replied) {
 		rc = pd.rc < 0 ? pd.rc : -EIO;
