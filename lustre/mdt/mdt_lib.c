@@ -2406,6 +2406,8 @@ static int mdt_migrate_unpack(struct mdt_thread_info *info)
 
 	/* lustre version > 2.11 migration packs lum */
 	if (req_capsule_has_field(pill, &RMF_EADATA, RCL_CLIENT)) {
+		struct lmv_user_md_v1 *lum;
+
 		if (!req_capsule_field_present(pill, &RMF_EADATA, RCL_CLIENT))
 			/* old client doesn't provide lum. */
 			RETURN(-EOPNOTSUPP);
@@ -2413,25 +2415,22 @@ static int mdt_migrate_unpack(struct mdt_thread_info *info)
 		rr->rr_eadatalen = req_capsule_get_size(pill, &RMF_EADATA,
 							RCL_CLIENT);
 
-		if (rr->rr_eadatalen > 0) {
-			struct lmv_user_md_v1 *lum;
+		/* a migration always sends its target layout */
+		lum = req_capsule_client_get(pill, &RMF_EADATA);
+		rc = mdt_lmv_user_md_check(lum, rr->rr_eadatalen);
+		if (rc)
+			RETURN(rc);
 
-			lum = req_capsule_client_get(pill, &RMF_EADATA);
-			rc = mdt_lmv_user_md_check(lum, rr->rr_eadatalen);
-			if (rc)
-				RETURN(rc);
+		/* a client finishes a migration with the stripe count it
+		 * asked for, so it cannot be -N stripes per MDT;
+		 * llapi_migrate_mdt() resolves -N before migrating
+		 */
+		if ((s32)le32_to_cpu(lum->lum_stripe_count) < 0)
+			RETURN(-EINVAL);
 
-			/* a client finishes a migration with the stripe count
-			 * it asked for, so it cannot be -N stripes per MDT;
-			 * llapi_migrate_mdt() resolves -N before migrating
-			 */
-			if ((s32)le32_to_cpu(lum->lum_stripe_count) < 0)
-				RETURN(-EINVAL);
-
-			spec->u.sp_ea.eadatalen = rr->rr_eadatalen;
-			spec->u.sp_ea.eadata = rr->rr_eadata = lum;
-			spec->sp_cr_flags |= MDS_OPEN_HAS_EA;
-		}
+		spec->u.sp_ea.eadatalen = rr->rr_eadatalen;
+		spec->u.sp_ea.eadata = rr->rr_eadata = lum;
+		spec->sp_cr_flags |= MDS_OPEN_HAS_EA;
 	}
 
 	spec->no_create = !!req_is_replay(mdt_info_req(info));

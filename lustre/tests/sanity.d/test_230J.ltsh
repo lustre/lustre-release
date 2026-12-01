@@ -1,0 +1,117 @@
+# ---
+# summary: dir migrate and restripe check MDT indices and layouts
+# jira: LU-21256
+# description: >
+#   Directory migration to MDT indices that are not configured, with too
+#   many stripes on one MDT, or with a short or empty layout must fail
+#   and leave the directory as it was.  On a single MDT, an overstriped
+#   restripe must fail the same way.  Valid specific layouts must still
+#   work.
+# keywords: [lod, mdt, dne, migrate, restripe, overstripe]
+# duration: 10
+# modifies: [fail_loc, tunables]
+# observes: []
+# requires:
+#   mds1_version: 2.17.63.6
+#   client_version: 2.17.63.6
+#   reason: dir migrate MDT index and layout checks
+# ...
+
+# sub_test_230J_new DIR: make DIR on MDT0 with a file in it
+sub_test_230J_new() {
+	$LFS mkdir -i 0 -c 1 $1 || error "mkdir $1 failed"
+	touch $1/$tfile || error "touch $1/$tfile failed"
+}
+
+# sub_test_230J_check DIR TAG [COUNT MDT]: check that DIR has COUNT stripes
+# (default 1) starting on MDT (default 0) and still works after TAG
+sub_test_230J_check() {
+	local dir=$1
+	local tag=$2
+	local want_count=${3:-1}
+	local want_mdt=${4:-0}
+	local lmv=$($LFS getdirstripe $dir)
+	local count=$($LFS getdirstripe -c $dir)
+	local mdt=$($LFS getdirstripe -m $dir)
+
+	[[ $lmv != *migrating* ]] || error "$dir migrating after $tag: $lmv"
+	(( count == want_count || (want_count == 1 && count == 0) )) ||
+		error "$dir has $count stripes after $tag, not $want_count"
+	(( mdt == want_mdt )) ||
+		error "$dir on MDT$mdt after $tag, not MDT$want_mdt"
+	[[ -f $dir/$tfile ]] || error "$dir/$tfile missing after $tag"
+	touch $dir/$tfile.new || error "create in $dir failed after $tag"
+}
+
+# sub_test_230J_fail DIR CMD ARGS...: "lfs CMD ARGS DIR" must fail
+sub_test_230J_fail() {
+	local dir=$1
+	local cmd=$2
+
+	shift 2
+	sub_test_230J_new $dir
+	$LFS $cmd "$@" $dir && error "$cmd $* $dir passed"
+	sub_test_230J_check $dir "$cmd $*"
+}
+
+test_230J() {
+	local max=$(do_facet mds1 $LCTL get_param -n \
+		    lod.$FSNAME-MDT0000-mdtlov.max_stripes_per_mdt)
+	local dir
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+
+	# an empty layout
+	dir=$DIR/$tdir/short0
+	sub_test_230J_new $dir
+	$LCTL set_param fail_loc=LMV_SHORT_LUM,once fail_val=0
+	$LFS migrate -m 0 $dir && error "migrate with empty layout passed"
+	sub_test_230J_check $dir "empty layout"
+
+	# a specific layout without its lum_objects[]
+	dir=$DIR/$tdir/short48
+	sub_test_230J_new $dir
+	$LCTL set_param fail_loc=LMV_SHORT_LUM,once fail_val=48
+	$LFS migrate -m 0,0 $dir && error "migrate with short layout passed"
+	sub_test_230J_check $dir "short layout"
+	$LCTL set_param fail_loc=0 fail_val=0
+
+	if (( MDSCOUNT == 1 )); then
+		local restripe=$(do_facet mds1 $LCTL get_param -n \
+				 mdt.$FSNAME-MDT0000.enable_dir_restripe)
+
+		stack_trap "do_facet mds1 $LCTL set_param \
+			    mdt.$FSNAME-MDT0000.enable_dir_restripe=$restripe"
+		do_facet mds1 $LCTL set_param \
+			mdt.$FSNAME-MDT0000.enable_dir_restripe=1 ||
+			error "set enable_dir_restripe=1 failed"
+		sub_test_230J_fail $DIR/$tdir/split setdirstripe -C 2
+		return 0
+	fi
+
+	# MDT indices that are not configured
+	sub_test_230J_fail $DIR/$tdir/bad1 migrate -m 0,$MDSCOUNT
+	sub_test_230J_fail $DIR/$tdir/bad2 migrate -m 0,$((MDSCOUNT + 100))
+	sub_test_230J_fail $DIR/$tdir/nostart migrate -m -1,$((MDSCOUNT + 100))
+
+	# more than max_stripes_per_mdt stripes on MDT0
+	local mdts=0
+	local i
+
+	for ((i = 0; i < max; i++)); do
+		mdts+=",0"
+	done
+	sub_test_230J_fail $DIR/$tdir/bad3 migrate -m $mdts
+
+	# valid specific layouts still work
+	dir=$DIR/$tdir/ok10
+	sub_test_230J_new $dir
+	$LFS migrate -m 1,0 $dir || error "migrate -m 1,0 $dir failed"
+	sub_test_230J_check $dir "migrate -m 1,0" 2 1
+
+	(( max > 1 )) || return 0
+	dir=$DIR/$tdir/ok00
+	sub_test_230J_new $dir
+	$LFS migrate -m 0,0 $dir || error "migrate -m 0,0 $dir failed"
+	sub_test_230J_check $dir "migrate -m 0,0" 2 0
+}

@@ -332,6 +332,7 @@ void lod_qos_statfs_refresh(const struct lu_env *env, struct lod_device *lod)
  *
  * Return:
  * * %0 on success
+ * * %-ENOSPC if @src_pool is empty
  * * %-ENOMEM fails to allocate the array
  */
 static int lod_qos_calc_rr(struct lod_device *lod, struct lu_tgt_descs *ltd,
@@ -348,6 +349,9 @@ static int lod_qos_calc_rr(struct lod_device *lod, struct lu_tgt_descs *ltd,
 	int active_gen;
 	int rc;
 	ENTRY;
+
+	if (!READ_ONCE(src_pool->op_count))
+		RETURN(-ENOSPC);
 
 	if (!test_bit(LQ_DIRTY, &lqr->lqr_flags) && lqr->lqr_rr_gen == rr_gen) {
 		LASSERT(lqr->lqr_pool.op_size);
@@ -372,7 +376,10 @@ static int lod_qos_calc_rr(struct lod_device *lod, struct lu_tgt_descs *ltd,
 		GOTO(out_unlock, rc = 0);
 	}
 
-	real_count = src_pool->op_count;
+	real_count = READ_ONCE(src_pool->op_count);
+	if (!real_count)
+		GOTO(out_unlock, rc = -ENOSPC);
+
 	OBD_ALLOC_PTR_ARRAY_LARGE(tgts, real_count);
 	if (!tgts)
 		GOTO(out_unlock, rc = -ENOMEM);

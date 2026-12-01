@@ -6749,6 +6749,8 @@ int ll_migrate(struct inode *parent, struct file *file, struct lmv_user_md *lum,
 		lum->lum_hash_type |= cpu_to_le32(cfs_fail_val << 24);
 	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_BAD_LUM_COUNT)))
 		lum->lum_stripe_count = cpu_to_le32(cfs_fail_val);
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LMV_SHORT_LUM)))
+		lumlen = min_t(unsigned int, lumlen, cfs_fail_val);
 
 	op_data->op_cli_flags |= CLI_MIGRATE | CLI_SET_MEA;
 	op_data->op_data = lum;

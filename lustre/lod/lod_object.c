@@ -2079,7 +2079,7 @@ static int lod_mdt_alloc_specific(const struct lu_env *env,
 	u32 stripe_count = lo->ldo_dir_stripe_count;
 	int stripe_idx = 1;
 	int j;
-	int idx;
+	u32 idx;
 	int rc;
 
 	master_index = lu_site2seq(lod2lu_dev(lod)->ld_site)->ss_node_id;
@@ -2097,7 +2097,7 @@ static int lod_mdt_alloc_specific(const struct lu_env *env,
 			__u32 k;
 
 			CDEBUG(D_INFO,
-			       "try idx %d, mdt cnt %u, allocated %u, specific %d count %hu offset %d hash %#X\n",
+			       "try idx %u, mdt cnt %u, allocated %u, specific %d count %hu offset %d hash %#X\n",
 			       idx, lod->lod_remote_mdt_count + 1, stripe_idx,
 			       is_specific, lo->ldo_dir_stripe_count,
 			       (int)lo->ldo_dir_stripe_offset,
@@ -2122,8 +2122,9 @@ static int lod_mdt_alloc_specific(const struct lu_env *env,
 
 			/* Sigh, this index is not in the bitmap, let's check
 			 * next available target */
-			if (!test_bit(idx, ltd->ltd_tgt_bitmap) &&
-			    idx != master_index)
+			if (idx != master_index &&
+			    (idx >= ltd->ltd_tgts_size ||
+			     !test_bit(idx, ltd->ltd_tgt_bitmap)))
 				continue;
 
 			if (idx == master_index) {
@@ -2164,7 +2165,7 @@ static int lod_mdt_alloc_specific(const struct lu_env *env,
 			break;
 		}
 
-		CDEBUG(D_INFO, "Get idx %d, for stripe %d "DFID"\n",
+		CDEBUG(D_INFO, "Get idx %u, for stripe %d "DFID"\n",
 		       idx, stripe_idx, PFID(&fid));
 		mdt_indices[stripe_idx] = idx;
 		/* Set the start index for next stripe allocation */
@@ -2265,6 +2266,11 @@ static int lod_prep_md_striped_create(const struct lu_env *env,
 		RETURN(rc);
 	}
 
+	/* a specific layout lists its MDTs, starting with this one */
+	if (le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC_SPECIFIC &&
+	    le32_to_cpu(lum->lum_stripe_offset) == LMV_OFFSET_DEFAULT)
+		RETURN(-EINVAL);
+
 	stripe_count = lo->ldo_dir_stripe_count;
 	/* silently clear OVERSTRIPED flag on single MDT system */
 	if (mdt_count == 1)
@@ -2310,26 +2316,51 @@ static int lod_prep_md_striped_create(const struct lu_env *env,
 			rc = lod_mdt_alloc_rr(env, lo, stripes, 1,
 					      stripe_count);
 	} else {
-		int *idx_array;
+		u32 *idx_array;
+		u32 master_index;
 		bool is_specific = false;
 
 		OBD_ALLOC_PTR_ARRAY(idx_array, stripe_count);
 		if (!idx_array)
 			GOTO(out, rc = -ENOMEM);
 
+		master_index =
+			lu_site2seq(lod2lu_dev(lod)->ld_site)->ss_node_id;
+		/* stripe 0 is local */
+		idx_array[0] = master_index;
 		if (le32_to_cpu(lum->lum_magic) == LMV_USER_MAGIC_SPECIFIC) {
-			int stripes_per_mdt;
-			int mdt;
+			struct lu_tgt_descs *ltd = &lod->lod_mdt_descs;
 			bool overstriped = false;
+			u32 mds;
+			int j;
 
 			is_specific = true;
 
+			/* only use MDTs that are configured */
+			lod_getref(ltd);
+			for (i = 1; i < stripe_count; i++) {
+				mds = le32_to_cpu(lum->lum_objects[i].lum_mds);
+				if (mds != master_index &&
+				    (mds >= ltd->ltd_tgts_size ||
+				     !test_bit(mds, ltd->ltd_tgt_bitmap)))
+					break;
+				idx_array[i] = mds;
+			}
+			lod_putref(lod, ltd);
+			if (i < stripe_count) {
+				CDEBUG(D_LAYOUT,
+				       "%s: "DFID" stripe %d on unknown MDT %u\n",
+				       lod2obd(lod)->obd_name,
+				       PFID(lu_object_fid(&dt->do_lu)), i, mds);
+				GOTO(out_free, rc = -EINVAL);
+			}
+
 			/* Verify we do not exceed the stripes per MDT limit */
-			for (mdt = 0; mdt < mdt_count + 1; mdt++) {
-				stripes_per_mdt = 0;
-				for (i = 0; i < stripe_count; i++) {
-					if (mdt ==
-					    le32_to_cpu(lum->lum_objects[i].lum_mds))
+			for (i = 0; i < stripe_count; i++) {
+				int stripes_per_mdt = 1;
+
+				for (j = i + 1; j < stripe_count; j++) {
+					if (idx_array[j] == idx_array[i])
 						stripes_per_mdt++;
 				}
 				if (stripes_per_mdt >
@@ -2346,15 +2377,8 @@ static int lod_prep_md_striped_create(const struct lu_env *env,
 				 !(lo->ldo_dir_hash_type &
 				   LMV_HASH_FLAG_OVERSTRIPED))
 				GOTO(out_free, rc = -EINVAL);
-
-			for (i = 0; i < stripe_count; i++)
-				idx_array[i] =
-				       le32_to_cpu(lum->lum_objects[i].lum_mds);
 		}
 
-		/* stripe 0 is local */
-		idx_array[0] =
-			lu_site2seq(lod2lu_dev(lod)->ld_site)->ss_node_id;
 		rc = lod_mdt_alloc_specific(env, lo, stripes, idx_array,
 					    is_specific);
 out_free:
@@ -10618,7 +10642,8 @@ static int lod_dir_declare_layout_split(const struct lu_env *env,
 	 * rather than after when we finalize directory setup (at the end of
 	 * this function).
 	 */
-	if (le32_to_cpu(lum->lum_hash_type) & LMV_HASH_FLAG_OVERSTRIPED) {
+	if (mdt_count > 1 &&
+	    (le32_to_cpu(lum->lum_hash_type) & LMV_HASH_FLAG_OVERSTRIPED)) {
 		/* silently clamp stripe count if it exceeds limit */
 		stripe_count = min_t(int, stripe_count,
 				     mdt_count * lod->lod_max_stripes_per_mdt);
