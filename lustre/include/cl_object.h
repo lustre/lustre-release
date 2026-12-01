@@ -1988,9 +1988,8 @@ struct cl_io {
 			loff_t ec_wait_end;
 			/* set by lov_io_ec_rd_start when recovery is
 			 * impossible (err_nr > pcount); tells
-			 * vvp_io_ec_rd_end to skip generic_file_read_iter
-			 * so we don't serve zero-filled pages from the
-			 * cache.
+			 * vvp_io_ec_rd_end to skip the copy to the user
+			 * so we don't serve zero-filled pages.
 			 */
 			bool ec_recovery_failed;
 			/* a stripe has neither a granted lock nor a
@@ -1998,6 +1997,12 @@ struct cl_io {
 			 * not kept after the read
 			 */
 			bool ec_unprotected_recovery;
+			/* O_DIRECT read: rebuild in transient pages and
+			 * copy them to the user, not via the page cache
+			 */
+			bool ec_dio;
+			/* O_CIPHERTEXT read: return the data as stored */
+			bool ec_ciphertext;
 		} ci_ec;
 		struct cl_setattr_io {
 			struct ost_lvb		 sa_attr;
@@ -2197,8 +2202,6 @@ struct cl_io {
 			     ci_p2pdma_refused:1,
 	/* Switch to CIT_EC_RD */
 			     ci_switch_ec_io:1,
-	/* cannot restart as CIT_EC_RD, see ll_file_io_generic() */
-			     ci_no_ec_switch:1,
 	/* no soft deadline: no other mirror can serve the read, or it reads
 	 * part of a raid set whose reconstruction would add to the load
 	 */

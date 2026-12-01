@@ -2420,6 +2420,7 @@ ll_file_io_generic(const struct lu_env *env, struct vvp_io_args *args,
 	bool is_aio = false;
 	bool switch_ec = false;
 	bool wait_ost = false;
+	bool ec_rd;
 	size_t max_io_bytes;
 	ssize_t result = 0;
 	int retries = RETRY_ATTEMPTS;
@@ -2476,9 +2477,13 @@ restart:
 	/*
 	 * IO block size need be aware of cached page limit, otherwise
 	 * if we have small max_cached_mb but large block IO issued, io
-	 * could not be finished and blocked whole client.
+	 * could not be finished and blocked whole client.  An EC recovery
+	 * read holds the pages of the read in memory also for DIO.
 	 */
-	if (flags & IOCB_DIRECT || bytes < max_io_bytes) {
+	/* as chosen for iot below */
+	ec_rd = ec_wait ? *ppos < ec_wait_start :
+			  iot == CIT_EC_RD || switch_ec;
+	if ((flags & IOCB_DIRECT && !ec_rd) || bytes < max_io_bytes) {
 		per_bytes = bytes;
 		partial_io = false;
 	} else {
@@ -2516,9 +2521,11 @@ restart:
 	}
 	io = vvp_env_new_io(env);
 	ll_io_init(io, file, iot, args);
-	/* buffered CIT_EC_RD would decrypt an O_CIPHERTEXT read */
-	io->ci_no_ec_switch = ll_dio_ciphertext(file) &&
-			      ll_has_encryption_key(inode);
+	if (iot == CIT_EC_RD) {
+		io->u.ci_ec.ec_dio = !!(flags & IOCB_DIRECT);
+		io->u.ci_ec.ec_ciphertext = io->u.ci_ec.ec_dio &&
+					    ll_dio_ciphertext(file);
+	}
 	/* parity cannot rebuild the data: wait for the stripes' OSTs */
 	if (ec_wait && iot == CIT_READ)
 		io->ci_ndelay = 0;
@@ -2616,42 +2623,21 @@ restart:
 		/* DIO read failed on an EC file -- the BRW error arrives
 		 * after cl_io_end, so the synchronous -EAGAIN handling in
 		 * cl_io_loop cannot catch it.  Switch to CIT_EC_RD and
-		 * restart to reconstruct from parity (buffered IO).
+		 * restart to reconstruct from parity, in pages of its own
+		 * rather than the page cache (ec_dio), so O_CIPHERTEXT data
+		 * is not decrypted or cached either.
 		 * Also reached for AIO converted to sync above.
-		 *
-		 * O_CIPHERTEXT DIO cannot be rebuilt by buffered IO, which
-		 * would decrypt the data with the key, and leave ciphertext
-		 * in the page cache without it.  Read it again and wait for
-		 * the OST instead, as for a file without parity, until
-		 * LU-20566 implements DIO read reconstruction.
 		 */
 		if (ll_dio_ec_read_retry(rc) && iot == CIT_READ &&
-		    io->ci_cross_ec && ll_dio_ciphertext(file) &&
-		    io->ci_ndelay && !io->ci_iocb_nowait) {
-			CDEBUG(D_VFSTRACE,
-			       "O_CIPHERTEXT DIO read failed, waiting for OST: rc = %d\n",
-			       rc);
-			wait_ost = true;
-			io->ci_need_restart = 1;
-			/* the wait recycled the anchor, but not its error */
-			anchor->csi_sync_rc = 0;
-			rc2 = 0;
-			iov_iter_revert(args->u.normal.via_iter, io->ci_bytes);
-			iov_iter_reexpand(args->u.normal.via_iter, bytes);
-			args->u.normal.via_iocb->ki_pos -= io->ci_bytes;
-			io->ci_bytes = 0;
-			rc = 0;
-		} else if (ll_dio_ec_read_retry(rc) && iot == CIT_READ &&
-			   io->ci_cross_ec && !io->ci_switch_ec_io &&
-			   !ll_dio_ciphertext(file)) {
+		    io->ci_cross_ec && !io->ci_switch_ec_io) {
 			CDEBUG(D_VFSTRACE,
 			       "DIO read failed rc=%d, switching to CIT_EC_RD\n",
 			       rc);
 			io->ci_switch_ec_io = 1;
 			io->ci_need_restart = 1;
 			/* The wait above drained in-flight pages.  Free the
-			 * DIO aio so the buffered EC_RD restart does not
-			 * re-attach or re-wait.
+			 * DIO aio so the EC_RD restart does not re-attach or
+			 * re-wait.
 			 */
 			cl_dio_aio_free(env, ci_dio_aio);
 			ci_dio_aio = NULL;
@@ -2721,28 +2707,22 @@ restart:
 		if (bytes > 0)
 			args->u.normal.via_iter = vio->vui_iter;
 
-		if (partial_io) {
-			/*
-			 * Reexpand iov count because it was zero
-			 * after IO finish.
-			 */
-			iov_iter_reexpand(vio->vui_iter, bytes);
-			if (per_bytes == io->ci_bytes)
-				io->ci_need_restart = 1;
-		}
+		if (partial_io && per_bytes == io->ci_bytes)
+			io->ci_need_restart = 1;
 	}
+	/*
+	 * Reexpand the iov count truncated to per_bytes, also when nothing
+	 * was moved, as the restart may take more, e.g. a DIO read waiting
+	 * for the OSTs after a CIT_EC_RD of max_io_bytes.
+	 */
+	if (partial_io)
+		iov_iter_reexpand(args->u.normal.via_iter, bytes);
 out:
 	cl_io_fini(env, io);
 
 	CDEBUG(D_VFSTRACE,
 	       DNAME": %d io complete with rc: %d, result: %zd, restart: %d\n",
 	       encode_fn_file(file), acct_iot, rc, result, io->ci_need_restart);
-
-	/* LOV may also switch to CIT_EC_RD, see lov_io_mirror_init() */
-	if (io->ci_switch_ec_io && !switch_ec && ll_dio_ciphertext(file)) {
-		io->ci_switch_ec_io = 0;
-		wait_ost = true;
-	}
 
 	if ((!rc || rc == -ENODATA || rc == -ENOLCK || rc == -EIOCBQUEUED) &&
 	    bytes > 0 && io->ci_need_restart && retries-- > 0) {

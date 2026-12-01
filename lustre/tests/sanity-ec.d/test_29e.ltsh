@@ -1,0 +1,90 @@
+# ---
+# summary: EC DIO read split by max_io_bytes waits for a raid set
+# jira: LU-20566
+# description: >
+#   A DIO read of an EC file whose rebuild is split by max_io_bytes must
+#   still wait for a raid set that parity cannot rebuild, rather than fail,
+#   and return the whole file once its OSTs are back.
+# keywords: [lov, llite, ec, dio]
+# duration: 60
+# requires:
+#   ostcount: 6
+#   reason: two 2+1 raid sets on separate OSTs
+# modifies: [tunables, mount]
+# observes: []
+# ...
+
+test_29e() {
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local exp=$TMP/$tfile.exp
+	local out=$TMP/$tfile.out
+	local cache=$($LCTL get_param -n llite.*.max_cached_mb |
+		awk '/^max_cached_mb:/ { print $2; exit }')
+	local io_mb ss_mb pid i
+
+	stack_trap "rm -f $tf $exp $out"
+	# a DIO rebuild is split by max_io_bytes, a quarter of the cache;
+	# the smallest cache gives the smallest split
+	stack_trap "$LCTL set_param -n llite.*.max_cached_mb=$cache"
+	$LCTL set_param -n llite.*.max_cached_mb=1 ||
+		error "set max_cached_mb=1 failed"
+	io_mb=$(( $($LCTL get_param -n llite.*.max_cached_mb |
+		awk '/^max_cached_mb:/ { print $2; exit }') / 4 ))
+	# a read is done one stripe at a time, so the waiting read only takes
+	# more than max_io_bytes at once with larger stripes
+	ss_mb=$((2 * io_mb))
+
+	# two 2+1 raid sets: data stripes 0,1 and 2,3, one parity stripe each
+	$LFS setstripe -E -1 -S ${ss_mb}M -c 4 --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 failed"
+	dd if=/dev/urandom of=$exp bs=1M count=$((4 * ss_mb)) ||
+		error "dd $exp failed"
+	cp $exp $tf || error "cp $exp $tf failed"
+	$LFS mirror resync $tf || error "resync failed"
+
+	# the data component is listed first, then the parity component
+	local all=($($LFS getstripe $tf | awk '/l_ost_idx:/ { print $5 }' |
+		tr -d ','))
+	local data=(${all[@]:0:4})
+
+	(( ${#all[@]} == 6 )) || error "bad layout: OSTs ${all[*]}"
+	(( $(printf '%s\n' "${all[@]}" | sort -u | wc -l) == 6 )) ||
+		skip "data and parity objects share OSTs: ${all[*]}"
+
+	# raid set 0 loses stripe 0, which its parity can rebuild, and
+	# raid set 1 loses stripes 2 and 3, which its parity cannot
+	local facets=() devs=()
+
+	for i in ${data[0]} ${data[2]} ${data[3]}; do
+		facets+=(ost$((i + 1)))
+		devs+=($(ostdevname $((i + 1))))
+	done
+	for i in 0 1 2; do
+		stop ${facets[i]} || error "stop ${facets[i]} failed"
+		stack_trap "facet_up ${facets[i]} || \
+			start ${facets[i]} ${devs[i]} $OST_MOUNT_OPTS; \
+			wait_recovery_complete ${facets[i]}; \
+			wait_osc_import_ready client ${facets[i]}"
+	done
+	for i in 0 1 2; do
+		wait_osc_import_state client ${facets[i]} "\(DISCONN\|IDLE\)"
+	done
+
+	# raid set 0 is rebuilt by max_io_bytes, then the read of raid set 1,
+	# which moved nothing, waits for its OSTs a stripe at a time
+	dd if=$tf of=$out bs=$((4 * ss_mb))M count=1 iflag=direct &
+	pid=$!
+	# let the read reach the raid set that it waits for
+	sleep 10
+
+	for i in 1 2; do
+		start ${facets[i]} ${devs[i]} $OST_MOUNT_OPTS ||
+			error "start ${facets[i]} failed"
+	done
+	wait $pid || error "DIO read failed after the OSTs returned"
+	(( $(stat -c %s $out) == 4 * ss_mb * 1048576 )) ||
+		error "short DIO read of $(stat -c %s $out) bytes"
+	cmp $exp $out || error "DIO read returned wrong data"
+}

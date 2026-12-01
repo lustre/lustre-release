@@ -23,6 +23,7 @@
 #include <linux/mm.h>
 #include <linux/memcontrol.h>
 #include <linux/falloc.h>
+#include <linux/list_sort.h>
 
 #include "llite_internal.h"
 #include "vvp_internal.h"
@@ -1568,6 +1569,107 @@ static int vvp_update_inode_size(struct inode *inode, loff_t *mdt_size)
 	RETURN(rc);
 }
 
+#ifdef HAVE_LIST_CMP_FUNC_T
+static int vvp_ec_page_cmp(void *priv, const struct list_head *a,
+			   const struct list_head *b)
+#else /* !HAVE_LIST_CMP_FUNC_T */
+static int vvp_ec_page_cmp(void *priv, struct list_head *a,
+			   struct list_head *b)
+#endif /* HAVE_LIST_CMP_FUNC_T */
+{
+	const struct cl_page *pa = list_entry(a, struct cl_page, cp_batch);
+	const struct cl_page *pb = list_entry(b, struct cl_page, cp_batch);
+
+	return pa->cp_page_index < pb->cp_page_index ? -1 :
+	       pa->cp_page_index > pb->cp_page_index;
+}
+
+/**
+ * vvp_io_ec_rd_dio_end() - copy an O_DIRECT EC read to the user buffer
+ * @env: execution environment
+ * @ios: VVP slice of the CIT_EC_RD IO
+ *
+ * lov_io_ec_rd_start() read and rebuilt the data of this read cycle in
+ * transient pages on ec_page_list.  Copy them to the user buffer in file
+ * order, as far as they are contiguous, then free them.  The page cache is
+ * not used, so O_CIPHERTEXT data is returned as stored, up to the end of the
+ * last encryption unit as for a normal O_DIRECT read.
+ */
+static void vvp_io_ec_rd_dio_end(const struct lu_env *env,
+				 const struct cl_io_slice *ios)
+{
+	struct vvp_io *vio = cl2vvp_io(env, ios);
+	struct cl_io *io = ios->cis_io;
+	struct inode *inode = vvp_object_inode(io->ci_obj);
+	struct cl_page_list *plist = &io->u.ci_ec.ec_page_list;
+	loff_t pos = io->u.ci_ec.ec_outer.crw_pos;
+	loff_t size = io->u.ci_ec.ec_inode_size;
+	struct cl_page *cl_page, *temp;
+	struct iov_iter iter;
+	loff_t end;
+	int rc = 0;
+
+	if (io->u.ci_ec.ec_recovery_failed)
+		goto out;
+
+	file_accessed(vio->vui_fd->fd_file);
+	if (io->u.ci_ec.ec_ciphertext)
+		size = round_up(size, LUSTRE_ENCRYPTION_UNIT_SIZE);
+	/* ec_inner was advanced to the end of this read cycle */
+	end = min3(pos + (loff_t)io->u.ci_ec.ec_outer.crw_bytes,
+		   io->u.ci_ec.ec_inner.crw_pos, size);
+	if (end <= pos)
+		goto out;
+
+	if (end > i_size_read(inode) &&
+	    io->u.ci_ec.ec_inode_size > i_size_read(inode)) {
+		ll_inode_size_lock(inode);
+		if (io->u.ci_ec.ec_inode_size > i_size_read(inode))
+			i_size_write(inode, io->u.ci_ec.ec_inode_size);
+		ll_inode_size_unlock(inode);
+	}
+
+	list_sort(NULL, &plist->pl_pages, vvp_ec_page_cmp);
+	iter = *vio->vui_iter;
+	cl_page_list_for_each(cl_page, plist) {
+		loff_t pg_start = (loff_t)cl_page->cp_page_index << PAGE_SHIFT;
+		size_t bytes;
+		size_t copied;
+
+		if (pg_start + PAGE_SIZE <= pos)
+			continue;
+		if (pos >= end)
+			break;
+		/* every byte of the read must have been read or rebuilt */
+		if (pg_start > pos)
+			GOTO(out, rc = -EIO);
+
+		bytes = min_t(loff_t, end, pg_start + PAGE_SIZE) - pos;
+		copied = copy_page_to_iter(cl_page_folio_page(cl_page),
+					   pos - pg_start, bytes, &iter);
+		io->ci_bytes += copied;
+		pos += copied;
+		if (copied < bytes)
+			GOTO(out, rc = -EFAULT);
+	}
+	if (pos < end)
+		rc = -EIO;
+out:
+	if (rc) {
+		/* return the data copied so far, as a short read */
+		if (pos == io->u.ci_ec.ec_outer.crw_pos)
+			io->ci_result = rc;
+		io->ci_continue = 0;
+	}
+	cl_page_list_for_each_safe(cl_page, temp, plist) {
+		struct folio *folio = cl_page->cp_folio;
+
+		cl_page_list_del(env, plist, cl_page, true);
+		folio_unlock(folio);
+		folio_put(folio);
+	}
+}
+
 static int vvp_io_ec_rd_start(const struct lu_env *env,
 			      const struct cl_io_slice *ios)
 {
@@ -1646,10 +1748,15 @@ static void vvp_io_ec_rd_end(const struct lu_env *env,
 	struct ll_inode_info *lli = ll_i2info(inode);
 	struct cl_page *cl_page, *temp;
 	struct iov_iter iter;
-	bool direct_io = iocb_ki_flags_check(vio->vui_iocb, IOCB_DIRECT);
 	ssize_t result;
 
 	ENTRY;
+	if (io->u.ci_ec.ec_dio) {
+		vvp_io_ec_rd_dio_end(env, ios);
+		trunc_sem_up_read(&lli->lli_trunc_sem);
+		RETURN_EXIT;
+	}
+
 	/* Recovery failed (too many dead stripes): skip the cache read so
 	 * we don't serve zero-filled or stale pages.  The pages stay owned
 	 * for the teardown below, and the error from cio_start propagates
@@ -1691,18 +1798,7 @@ static void vvp_io_ec_rd_end(const struct lu_env *env,
 	}
 
 	iter = *vio->vui_iter;
-	/* The user's iocb may have IOCB_DIRECT set (this is the EC
-	 * recovery path for an O_DIRECT read).  generic_file_read_iter
-	 * dispatches IOCB_DIRECT through mapping->a_ops->direct_IO,
-	 * which is ll_direct_IO and LASSERTs io->ci_dio_aio.  But the
-	 * outer DIO aio was freed before we restarted as CIT_EC_RD,
-	 * so we must take the buffered path here.
-	 */
-	if (direct_io)
-		vio->vui_iocb->ki_flags &= ~IOCB_DIRECT;
 	result = generic_file_read_iter(vio->vui_iocb, &iter);
-	if (direct_io)
-		vio->vui_iocb->ki_flags |= IOCB_DIRECT;
 	/* outer io read result */
 	if (result >= 0) {
 		CDEBUG(D_VFSTRACE, "ec read result %zd\n", result);
@@ -2200,6 +2296,12 @@ static int vvp_io_ec_rd_iter_init(const struct lu_env *env,
 	size = max_t(loff_t, size, i_size_read(inode));
 	if (io->u.ci_ec.ec_inode_size < size)
 		io->u.ci_ec.ec_inode_size = size;
+
+	if (io->u.ci_ec.ec_ciphertext &&
+	    !ll_dio_ciphertext_aligned(io->u.ci_ec.ec_outer.crw_pos,
+				       io->u.ci_ec.ec_outer.crw_bytes,
+				       io->u.ci_ec.ec_inode_size, false))
+		RETURN(-EINVAL);
 
 	RETURN(rc);
 }

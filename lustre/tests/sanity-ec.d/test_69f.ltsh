@@ -1,0 +1,92 @@
+# ---
+# summary: EC rebuild of encrypted file DIO read
+# jira: LU-20566
+# description: >
+#   With a data OST down, a DIO read of an encrypted EC file is rebuilt from
+#   the data as stored and decrypted, an O_CIPHERTEXT read gets the stored
+#   data in whole encryption units without waiting for the OST, and neither
+#   leaves pages in the page cache.
+# keywords: [lov, llite, ec, dio, encryption]
+# duration: 20
+# requires:
+#   ostcount: 3
+#   reason: 2+1 EC rebuild
+# modifies: [tunables, mount]
+# observes: []
+# ...
+
+# print the number of pages of file $1 in the page cache of this client,
+# or -1 if that cannot be read
+ec_crypt_cached_pages() {
+	local fid=$($LFS path2fid $1 | tr -d '[]')
+	local dump
+
+	dump=$($LCTL get_param -n llite.*.dump_page_cache) ||
+		{ echo -1; return; }
+	grep -c "$fid" <<< "$dump"
+}
+
+test_69f() {
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+
+	# remount with a dummy key, which encrypts every new directory
+	stack_trap "umount_client $MOUNT; mount_client $MOUNT $MOUNT_OPTS"
+	umount_client $MOUNT || error "umount $MOUNT failed"
+	mount_client $MOUNT $MOUNT_OPTS,test_dummy_encryption ||
+		error "mount with test_dummy_encryption failed"
+	enable_ec
+
+	local tf=$DIR/$tdir/$tfile
+	local exp=$TMP/$tfile.exp
+	local raw=$TMP/$tfile.raw
+
+	mkdir $DIR/$tdir || error "mkdir $tdir failed"
+	stack_trap "rm -rf $DIR/$tdir $exp $raw $raw.2 $exp.2"
+	$LFS setstripe -E eof -S 1M -c 2 --ec 2+1 $tf ||
+		error "setstripe --ec 2+1 failed"
+	dd if=/dev/urandom of=$exp bs=1M count=3 || error "dd $exp failed"
+	echo -n tail >> $exp
+	cp $exp $tf || error "cp $exp $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+	dd if=$tf of=$raw bs=1M iflag=direct,dsync,nonblock,noctty ||
+		error "O_CIPHERTEXT read of $tf failed"
+
+	ec_data_stripe_osts $tf 0
+	local ost=$((${EC_STRIPE_OSTS[0]} + 1))
+
+	# a lock cancel would wait for the stopped OST
+	cancel_lru_locks osc
+	stop ost$ost || error "stop ost$ost failed"
+	stack_trap "facet_up ost$ost || \
+		start ost$ost $(ostdevname $ost) $OST_MOUNT_OPTS; \
+		wait_recovery_complete ost$ost; \
+		wait_osc_import_ready client ost$ost"
+	wait_osc_import_state client ost$ost "\(DISCONN\|IDLE\)"
+
+	# rebuilt from parity while the OST is down: decrypted for DIO, as
+	# stored for O_CIPHERTEXT, and in neither case in the page cache
+	dd if=$tf of=$exp.2 bs=1M iflag=direct ||
+		error "DIO read with ost$ost down failed"
+	cmp $exp $exp.2 || error "DIO read returned wrong data"
+	# O_CIPHERTEXT is read in whole encryption units, also when rebuilt
+	dd if=$tf of=/dev/null bs=4096 count=1 skip=100 \
+		iflag=direct,dsync,nonblock,noctty,skip_bytes 2> /dev/null &&
+		error "unaligned O_CIPHERTEXT read with ost$ost down succeeded"
+	# a read that waits for the OST cannot be killed, so restart the OST
+	# after a while to end it
+	local begin=$SECONDS
+
+	(sleep 60 & wait $!; start ost$ost $(ostdevname $ost) $OST_MOUNT_OPTS) \
+		> /dev/null 2>&1 &
+	local helper=$!
+
+	stack_trap "pkill -P $helper sleep; wait $helper || true"
+	dd if=$tf of=$raw.2 bs=1M iflag=direct,dsync,nonblock,noctty ||
+		error "O_CIPHERTEXT read with ost$ost down failed"
+	(( SECONDS - begin < 60 )) ||
+		error "O_CIPHERTEXT read waited $((SECONDS - begin))s for OST"
+	cmp $raw $raw.2 || error "O_CIPHERTEXT read returned wrong data"
+	(( $(ec_crypt_cached_pages $tf) == 0 )) ||
+		error "DIO rebuild left $(ec_crypt_cached_pages $tf) cached pages"
+}

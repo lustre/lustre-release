@@ -1221,6 +1221,29 @@ struct ll_file_data {
 	struct ll_statahead_info	*fd_sai;
 };
 
+/**
+ * ll_dio_ciphertext_aligned() - check the range of an O_CIPHERTEXT DIO
+ * @pos: file offset of the IO
+ * @bytes: length of the IO
+ * @size: clear text size of the file
+ * @write: the IO is a write
+ *
+ * O_CIPHERTEXT is transferred in whole encryption units, but a read may end
+ * within the clear text, e.g. a reader that stops at st_size.
+ *
+ * Return: true if the range can be transferred
+ */
+static inline bool ll_dio_ciphertext_aligned(loff_t pos, size_t bytes,
+					     loff_t size, bool write)
+{
+	if (pos & ~LUSTRE_ENCRYPTION_MASK)
+		return false;
+	if ((pos + bytes) & ~LUSTRE_ENCRYPTION_MASK &&
+	    (write || pos + bytes > size))
+		return false;
+	return true;
+}
+
 /*
  * Direct IO of a file opened with O_CIPHERTEXT transfers the data as stored on
  * the OSTs, even when the key is loaded, so that tools such as migrate, mirror

@@ -13274,7 +13274,9 @@ test_69e() {
 	cancel_lru_locks osc
 	stop ost$ost || error "stop ost$ost failed"
 	stack_trap "facet_up ost$ost || \
-		start ost$ost $(ostdevname $ost) $OST_MOUNT_OPTS"
+		start ost$ost $(ostdevname $ost) $OST_MOUNT_OPTS; \
+		wait_recovery_complete ost$ost; \
+		wait_osc_import_ready client ost$ost"
 	wait_osc_import_state client ost$ost "\(DISCONN\|IDLE\)"
 
 	# O_CIPHERTEXT DIO must not fail or return clear text while the OST

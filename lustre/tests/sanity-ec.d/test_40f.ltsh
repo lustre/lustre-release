@@ -1,0 +1,67 @@
+# ---
+# summary: EC rebuild of a DIO read without the page cache
+# jira: LU-20566
+# description: >
+#   A failed O_DIRECT read of an EC file is rebuilt from parity in pages of
+#   its own and copied to the user buffer, so no data of the read is left
+#   in the page cache, also for a read not aligned to the stripes.
+# keywords: [lov, llite, ec, dio]
+# duration: 10
+# requires:
+#   ostcount: 3
+#   reason: EC rebuild
+# modifies: [fail_loc, tunables]
+# observes: []
+# ...
+
+# print the number of pages of file $1 in the page cache of this client,
+# or -1 if that cannot be read
+ec_dio_cached_pages() {
+	local fid=$($LFS path2fid $1 | tr -d '[]')
+	local dump
+
+	dump=$($LCTL get_param -n llite.*.dump_page_cache) ||
+		{ echo -1; return; }
+	grep -c "$fid" <<< "$dump"
+}
+
+test_40f() {
+	enable_ec
+
+	local k=$EC_DSTRIPE
+	local tf=$DIR/$tfile
+	local exp=$TMP/$tfile.exp
+	local out=$TMP/$tfile.out
+
+	stack_trap "rm -f $tf $exp $out"
+	$LFS setstripe -E eof -S 1M -c $k --ec $k+$EC_CSTRIPE $tf ||
+		error "setstripe --ec $k+$EC_CSTRIPE failed"
+	# two raid sets and a partial page
+	dd if=/dev/urandom of=$exp bs=1M count=$((2 * k)) || error "dd $exp"
+	echo -n tail >> $exp
+	cp $exp $tf || error "cp $exp $tf failed"
+	$LFS mirror resync $tf || error "mirror resync failed"
+
+	stack_trap "ec_stop_read_fault"
+	ec_start_read_fault $tf
+	(( $(ec_dio_cached_pages $tf) == 0 )) || error "$tf has cached pages"
+
+	# the DIO read is rebuilt in pages of its own, not the page cache
+	dd if=$tf of=$out bs=1M iflag=direct || error "DIO read failed"
+	cmp $exp $out || error "DIO read returned wrong data"
+	(( $(ec_dio_cached_pages $tf) == 0 )) ||
+		error "DIO rebuild left $(ec_dio_cached_pages $tf) cached pages"
+
+	# a read within the raid sets, not aligned to the stripes
+	local pages=$((1048576 / PAGE_SIZE))
+	local skip=$((pages + 3))
+	local count=$((pages * k + 5))
+
+	dd if=$tf of=$out bs=$((count * PAGE_SIZE)) count=1 \
+		skip=$((skip * PAGE_SIZE)) iflag=direct,skip_bytes ||
+		error "DIO read at page $skip failed"
+	cmp -n $((count * PAGE_SIZE)) -i $((skip * PAGE_SIZE)):0 $exp $out ||
+		error "DIO read at page $skip returned wrong data"
+	(( $(ec_dio_cached_pages $tf) == 0 )) ||
+		error "DIO rebuild left $(ec_dio_cached_pages $tf) cached pages"
+}

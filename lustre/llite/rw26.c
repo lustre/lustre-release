@@ -372,13 +372,9 @@ static ssize_t ll_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 	ssize_t rc2;
 
 	ENTRY;
-	/* transfer the ciphertext in whole encryption units, but let a read
-	 * end within the clear text, e.g. a reader that stops at st_size
-	 */
-	if (ciphertext && (file_offset & ~LUSTRE_ENCRYPTION_MASK ||
-			   ((file_offset + bytes) & ~LUSTRE_ENCRYPTION_MASK &&
-			    (rw == WRITE ||
-			     file_offset + bytes > i_size_read(inode)))))
+	if (ciphertext && !ll_dio_ciphertext_aligned(file_offset, bytes,
+						     i_size_read(inode),
+						     rw == WRITE))
 		RETURN(-EINVAL);
 
 	/*
