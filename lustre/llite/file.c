@@ -2298,6 +2298,7 @@ ll_hybrid_bio_dio_switch_check(struct file *file, struct kiocb *iocb,
 	struct ll_sb_info *sbi = ll_i2sbi(inode);
 	int op = LPROC_LL_HYBRID_NOSWITCH;
 	int dio_switch = false;
+	loff_t pos;
 
 	ENTRY;
 	/* it doesn't make sense to switch unless it's READ or WRITE */
@@ -2323,6 +2324,13 @@ ll_hybrid_bio_dio_switch_check(struct file *file, struct kiocb *iocb,
 
 	/* nor with a discard iterator, which has no pages to pin */
 	if (iov_iter_is_discard(iter))
+		RETURN(false);
+
+	/* ll_direct_IO() would hand this write back to buffered I/O; an
+	 * O_APPEND write starts at i_size
+	 */
+	pos = iocb->ki_flags & IOCB_APPEND ? i_size_read(inode) : iocb->ki_pos;
+	if (iot == CIT_WRITE && ll_dio_enc_partial_write(inode, pos, count))
 		RETURN(false);
 
 	/*

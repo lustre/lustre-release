@@ -9731,6 +9731,93 @@ test_66g() {
 }
 run_test 66g "encrypted read with a checksum error gets the right data"
 
+test_66h() {
+	local testfile=$DIR/$tdir/$tfile
+	local tmpfile=$TMP/$tfile
+	local data=$TMP/$tfile.data
+	local size=$((4 * 1048576 - 4000))
+	local extsize=$((4 * 1048576 - 4))
+	local switched
+	local hybrid
+	local mode
+	local i
+
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	stack_trap "cleanup_for_enc_tests $tmpfile $data" EXIT
+	setup_for_enc_tests
+
+	dd if=/dev/urandom of=$tmpfile bs=16384 count=1 ||
+		error "dd $tmpfile failed"
+	cp $tmpfile $testfile || error "cp $testfile failed"
+	for i in "100 50" "4000 200" "4096 100" "5000 4096"; do
+		set -- $i
+		dd if=/dev/urandom of=$data bs=$2 count=1 ||
+			error "dd $data failed"
+		dd if=$data of=$tmpfile bs=$2 seek=$1 oflag=seek_bytes \
+			conv=notrunc || error "dd $tmpfile at $1 failed"
+		dd if=$data of=$testfile bs=$2 seek=$1 \
+			oflag=seek_bytes,direct conv=notrunc ||
+			error "direct write of $2 bytes at $1 failed"
+		cancel_lru_locks
+		echo 3 > /proc/sys/vm/drop_caches
+		cmp $tmpfile $testfile ||
+			error "write of $2 bytes at $1 corrupted $testfile"
+	done
+
+	hybrid=$($LCTL get_param -n llite.*.hybrid_io | head -n1)
+	[[ -z "$hybrid" ]] ||
+		stack_trap "$LCTL set_param -n llite.*.hybrid_io=$hybrid" EXIT
+
+	for mode in direct hybrid; do
+		if [[ $mode == hybrid ]]; then
+			[[ -n "$hybrid" ]] || continue
+			$LCTL set_param -n llite.*.hybrid_io=1
+			$LCTL set_param -n llite.*.stats=clear
+		fi
+		for i in 1 2 3; do
+			rm -f $testfile
+			if [[ $mode == direct ]]; then
+				dd if=/dev/zero of=$testfile bs=$size count=1 \
+					oflag=direct ||
+					error "$mode write of $testfile failed"
+			else
+				dd if=/dev/zero of=$testfile bs=$size count=1 ||
+					error "$mode write of $testfile failed"
+			fi
+			$TRUNCATE $testfile $extsize ||
+				error "truncate $testfile $extsize failed"
+			cancel_lru_locks
+			echo 3 > /proc/sys/vm/drop_caches
+			cmp -n $extsize $testfile /dev/zero ||
+				error "$mode write, run $i: $testfile not zero"
+		done
+	done
+
+	if [[ -n "$hybrid" ]]; then
+		dd if=/dev/urandom of=$tmpfile bs=100 count=1 ||
+			error "dd $tmpfile failed"
+		cp $tmpfile $testfile || error "cp $testfile failed"
+		dd if=/dev/urandom of=$data bs=4M count=1 ||
+			error "dd $data failed"
+		cat $data >> $tmpfile || error "append to $tmpfile failed"
+		dd if=$data of=$testfile bs=4M oflag=append conv=notrunc ||
+			error "append to $testfile failed"
+		cancel_lru_locks
+		echo 3 > /proc/sys/vm/drop_caches
+		cmp $tmpfile $testfile || error "append corrupted $testfile"
+
+		switched=$($LCTL get_param -n llite.*.stats |
+			   awk '/hybrid_writesize_switch/ { print $2 }')
+		(( ${switched:-0} == 0 )) ||
+			error "$switched writes switched to direct IO"
+	fi
+}
+run_test 66h "unaligned direct write of encrypted file keeps the data around it"
+
 test_67() {
 	$GSS || skip "need GSS"
 

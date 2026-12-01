@@ -1234,6 +1234,14 @@ static inline bool ll_dio_ciphertext(struct file *file)
 	       lfd && lfd->lfd_ciphertext;
 }
 
+static inline bool ll_dio_enc_partial_write(struct inode *inode, loff_t pos,
+					    size_t count)
+{
+	return IS_ENCRYPTED(inode) &&
+	       ((pos & ~PAGE_MASK) ||
+		((pos + count) & ~LUSTRE_ENCRYPTION_MASK));
+}
+
 void llite_tunables_unregister(void);
 int llite_tunables_register(void);
 

@@ -381,6 +381,22 @@ static ssize_t ll_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 			     file_offset + bytes > i_size_read(inode)))))
 		RETURN(-EINVAL);
 
+	/*
+	 * OSC encrypts a page of an encrypted file from its start to the end of
+	 * the last encryption unit holding data, so a direct write that starts
+	 * within a page or ends within an encryption unit would not preserve
+	 * the file data around it, nor zero the rest of the unit past EOF.
+	 * Such a write has to go through the page cache, which reads in the
+	 * data around it, or zeroes it past EOF.
+	 */
+	if (rw == WRITE && !ciphertext &&
+	    ll_dio_enc_partial_write(inode, file_offset, bytes)) {
+		CDEBUG(D_VFSTRACE,
+		       "VFS Op:inode="DFID"(%p), size=%zd, offset=%lld: partial encryption unit, buffered\n",
+		       PFID(ll_inode2fid(inode)), inode, bytes, file_offset);
+		RETURN(0);
+	}
+
 	if (file_offset & ~PAGE_MASK)
 		unaligned = true;
 	else
