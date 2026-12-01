@@ -32,6 +32,69 @@ static void kiblnd_unmap_tx(struct kib_tx *tx);
 static void kiblnd_check_sends_locked(struct kib_conn *conn);
 static void kiblnd_bounce_copyout_worker(struct work_struct *work);
 
+/* Returns true if tx now waits for kiblnd_destroy_conn(), which calls
+ * kiblnd_tx_done() again.
+ */
+static bool
+kiblnd_tx_park(struct kib_tx *tx)
+{
+	struct kib_conn *conn = tx->tx_conn;
+
+	if (!tx->tx_part_posted || !conn)
+		return false;
+
+	spin_lock(&conn->ibc_lock);
+	tx->tx_conn = NULL;
+	list_add(&tx->tx_list, &conn->ibc_zombie_txs);
+	spin_unlock(&conn->ibc_lock);
+	kiblnd_conn_decref(conn);
+
+	return true;
+}
+
+/* Invalidate a sink MR before its pages are unmapped.
+ * Returns true if tx now belongs to the LOCAL_INV completion, which calls
+ * kiblnd_tx_done() again.
+ */
+static bool
+kiblnd_tx_inv_rkey(struct kib_tx *tx)
+{
+	struct kib_fast_reg_descriptor *frd = tx->tx_fmr.fmr_frd;
+	struct kib_conn *conn = tx->tx_conn;
+	const struct ib_send_wr *bad;
+	struct ib_send_wr wr = {0};
+	int rc = -ECONNABORTED;
+
+	if (!frd || !frd->frd_rkey_live || tx->tx_rkey_inv || !conn)
+		return false;
+
+	tx->tx_rkey_inv = 1;
+
+	wr.wr_id = kiblnd_ptr2wreqid(tx, IBLND_WID_LOCAL_INV);
+	wr.opcode = IB_WR_LOCAL_INV;
+	wr.send_flags = IB_SEND_SIGNALED;
+	wr.ex.invalidate_rkey = tx->tx_fmr.fmr_key;
+
+	/*
+	 * ibc_lock keeps the completion from consuming tx, and with it tx's
+	 * ref on conn, before I'm done with conn
+	 */
+	spin_lock(&conn->ibc_lock);
+	/* kiblnd_send_wrs() leaves room for one invalidate per credit */
+	if (conn->ibc_state == IBLND_CONN_ESTABLISHED &&
+	    conn->ibc_ninvs_posted < conn->ibc_queue_depth) {
+		conn->ibc_ninvs_posted++;
+		rc = ib_post_send(conn->ibc_cmid->qp, &wr, &bad);
+		if (rc)
+			conn->ibc_ninvs_posted--;
+		else
+			list_add_tail(&tx->tx_list, &conn->ibc_inv_txs);
+	}
+	spin_unlock(&conn->ibc_lock);
+
+	return !rc;
+}
+
 static void
 kiblnd_tx_done(struct kib_tx *tx)
 {
@@ -46,6 +109,12 @@ kiblnd_tx_done(struct kib_tx *tx)
 	LASSERT(tx->tx_sending == 0); /* mustn't be awaiting sent callback */
 	LASSERT(!tx->tx_waiting);     /* mustn't be awaiting peer_ni response */
 	LASSERT(tx->tx_pool != NULL);
+
+	if (kiblnd_tx_park(tx))
+		return;
+
+	if (kiblnd_tx_inv_rkey(tx))
+		return;
 
 	/* A bounced read's copy-out must run off the CQ poller. On the first
 	 * entry for a successful bounced tx, hand the finalize to the HCA-local
@@ -204,6 +273,8 @@ kiblnd_get_idle_tx(struct lnet_ni *ni, struct lnet_nid *target)
 	tx->tx_gaps = false;
 	tx->tx_bounce_slot = NULL;
 	tx->tx_bounce_deferred = 0;
+	tx->tx_rkey_inv = 0;
+	tx->tx_part_posted = 0;
 	/* tx_bounce_slot gates the copy-out fields, but clear them too so a
 	 * recycled tx never carries a stale app pointer or length.
 	 */
@@ -903,6 +974,26 @@ kiblnd_setup_rd_slot(struct lnet_ni *ni, struct kib_tx *tx,
 	return kiblnd_map_tx(ni, tx, rd, sg_count);
 }
 
+/* Post only the first WR of the chain, then fail as if the HCA refused
+ * the next one.
+ */
+static int
+kiblnd_post_part(struct ib_qp *qp, struct ib_send_wr *wr,
+		 const struct ib_send_wr **bad)
+{
+	struct ib_send_wr *next = wr->next;
+	int rc;
+
+	wr->next = NULL;
+	rc = ib_post_send(qp, wr, bad);
+	wr->next = next;
+	if (rc)
+		return rc;
+
+	*bad = next;
+	return -ENOMEM;
+}
+
 static int
 kiblnd_post_tx_locked(struct kib_conn *conn, struct kib_tx *tx, int credit)
 __must_hold(&conn->ibc_lock)
@@ -1030,8 +1121,14 @@ __must_hold(&conn->ibc_lock)
 		bad = NULL;
 		if (lnet_send_error_simulation(tx->tx_lntmsg[0], &tx->tx_hstatus))
 			rc = -EINVAL;
+		else if (frd && !frd->frd_posted &&
+			 CFS_FAIL_CHECK(CFS_FAIL_NAMED(O2IBLND_PART_POST)))
+			rc = kiblnd_post_part(conn->ibc_cmid->qp, wr, &bad);
 		else
 			rc = ib_post_send(conn->ibc_cmid->qp, wr, &bad);
+
+		if (rc && bad && bad != wr)
+			tx->tx_part_posted = 1;
 
 		if (frd && !frd->frd_posted) {
 			/* The local invalidate becomes invalid (has been
@@ -1040,6 +1137,16 @@ __must_hold(&conn->ibc_lock)
 			 */
 			frd->frd_valid = !(rc == 0 ||
 					   (bad && bad != &frd->frd_inv_wr.wr));
+			/* The HCA took part of the chain, so its key for the
+			 * MR is unknown. kiblnd_fmr_pool_unmap() replaces the
+			 * MR after kiblnd_destroy_conn() destroys the QP.
+			 */
+			if (rc && bad && bad != &frd->frd_inv_wr.wr)
+				frd->frd_posted = true;
+			/* the HCA has accepted the registration of a sink MR */
+			if (rc == 0 && (frd->frd_fastreg_wr.access &
+					IB_ACCESS_REMOTE_WRITE))
+				frd->frd_rkey_live = true;
 		}
 	}
 
@@ -1208,6 +1315,31 @@ kiblnd_tx_complete(struct kib_tx *tx, int status)
 		kiblnd_tx_done(tx);
 }
 
+
+/* If the invalidate failed, kiblnd_fmr_pool_unmap() replaces the MR */
+static void
+kiblnd_tx_inv_complete(struct kib_tx *tx, int status)
+{
+	struct kib_conn *conn = tx->tx_conn;
+
+	if (status == IB_WC_SUCCESS) {
+		tx->tx_fmr.fmr_frd->frd_rkey_live = false;
+	} else {
+		if (status != IB_WC_WR_FLUSH_ERR)
+			CNETERR("%s: can't invalidate rkey of sink: rc = %d\n",
+				libcfs_nidstr(&conn->ibc_peer->ibp_nid),
+				status);
+
+		kiblnd_close_conn(conn, -EIO);
+	}
+
+	spin_lock(&conn->ibc_lock);
+	conn->ibc_ninvs_posted--;
+	list_del(&tx->tx_list);
+	spin_unlock(&conn->ibc_lock);
+
+	kiblnd_tx_done(tx);
+}
 
 static void
 kiblnd_init_tx_sge(struct kib_tx *tx, u64 addr, unsigned int len, u32 lkey)
@@ -2890,6 +3022,14 @@ kiblnd_reap_conn(struct kib_conn *conn)
 			break;
 		}
 	} while (busy);
+	while (!list_empty(&conn->ibc_inv_txs)) {
+		tx = list_first_entry(&conn->ibc_inv_txs, struct kib_tx,
+				      tx_list);
+		spin_unlock(&conn->ibc_lock);
+		kiblnd_tx_inv_complete(tx, IB_WC_WR_FLUSH_ERR);
+		spin_lock(&conn->ibc_lock);
+		ntx++;
+	}
 	spin_unlock(&conn->ibc_lock);
 
 	CDEBUG(D_NET, "%s: reaped %d rx and %d tx of conn %p\n",
@@ -4570,7 +4710,8 @@ kiblnd_complete(struct ib_wc *wc)
 	 * the fail_loc set stays posted.
 	 */
 	if ((wc->status == IB_WC_WR_FLUSH_ERR ||
-	     kiblnd_wreqid2type(wc->wr_id) == IBLND_WID_TX) &&
+	     kiblnd_wreqid2type(wc->wr_id) == IBLND_WID_TX ||
+	     kiblnd_wreqid2type(wc->wr_id) == IBLND_WID_LOCAL_INV) &&
 	    CFS_FAIL_CHECK(CFS_FAIL_O2IBLND_HCA_RESET))
 		return;
 
@@ -4588,6 +4729,11 @@ kiblnd_complete(struct ib_wc *wc)
 		if (wc->status != IB_WC_SUCCESS &&
 		    wc->status != IB_WC_WR_FLUSH_ERR)
 			CNETERR("FastReg failed: %d\n", wc->status);
+		return;
+
+	case IBLND_WID_LOCAL_INV:
+		kiblnd_tx_inv_complete(kiblnd_wreqid2ptr(wc->wr_id),
+				       wc->status);
 		return;
 
 	case IBLND_WID_RDMA:
@@ -4620,7 +4766,8 @@ kiblnd_cq_completion(struct ib_cq *cq, void *arg)
 	 * reached 0.  Since fundamentally I'm racing with scheduler threads
 	 * consuming my CQ I could be called after all completions have
 	 * occurred.  But in this case, ibc_nrx == 0 && ibc_nsends_posted == 0
-	 * and this CQ is about to be destroyed so I NOOP.
+	 * && ibc_ninvs_posted == 0 and this CQ is about to be destroyed so I
+	 * NOOP.
 	 */
 	struct kib_conn	*conn = arg;
 	struct kib_sched_info *sched = conn->ibc_sched;
@@ -4634,7 +4781,8 @@ kiblnd_cq_completion(struct ib_cq *cq, void *arg)
 
 	if (!conn->ibc_scheduled && !conn->ibc_reaped &&
 	    (conn->ibc_nrx > 0 ||
-	     conn->ibc_nsends_posted > 0)) {
+	     conn->ibc_nsends_posted > 0 ||
+	     conn->ibc_ninvs_posted > 0)) {
 		kiblnd_conn_addref(conn); /* +1 ref for sched_conns */
 		kiblnd_dump_conn_dbg(conn);
 		conn->ibc_scheduled = 1;

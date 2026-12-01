@@ -405,7 +405,10 @@ struct kib_fast_reg_descriptor { /* For fast registration */
 	struct ib_reg_wr		 frd_fastreg_wr;
 	struct ib_mr			*frd_mr;
 	bool				 frd_valid;
+	/* the HCA took at least one WR of the map chain */
 	bool				 frd_posted;
+	/* a sink MR is registered and not yet invalidated */
+	bool				 frd_rkey_live;
 };
 
 struct kib_fmr_pool {
@@ -566,7 +569,13 @@ struct kib_tx {					/* transmit message */
 	 * runs the unmap, copy-out and finalize inline instead of deferring
 	 * again.
 	 */
-				tx_bounce_deferred:1;
+				tx_bounce_deferred:1,
+	/* kiblnd_tx_done() has already tried to invalidate the sink's rkey on
+	 * the QP, so it doesn't post IB_WR_LOCAL_INV again.
+	 */
+				tx_rkey_inv:1,
+	/* ib_post_send() took only part of the chain */
+				tx_part_posted:1;
 	/* LNET completion status */
 	int			tx_status;
 	/* health status of the transmit */
@@ -654,6 +663,8 @@ struct kib_conn {
 	int			ibc_nsends_posted;
 	/* # uncompleted NOOPs */
 	int			ibc_noops_posted;
+	/* # uncompleted sink rkey invalidations */
+	int			ibc_ninvs_posted;
 	/* # credits I have */
 	int			ibc_credits;
 	/* # credits to return */
@@ -697,6 +708,8 @@ struct kib_conn {
 	struct list_head	ibc_active_txs;
 	/* zombie tx awaiting done */
 	struct list_head	ibc_zombie_txs;
+	/* tx awaiting the completion of its sink rkey invalidation */
+	struct list_head	ibc_inv_txs;
 	/* serialise */
 	spinlock_t		ibc_lock;
 	/* the rx descs */
@@ -1037,6 +1050,7 @@ kiblnd_queue2str(struct kib_conn *conn, struct list_head *q)
 #define IBLND_WID_RX	2
 #define IBLND_WID_RDMA	3
 #define IBLND_WID_MR	4
+#define IBLND_WID_LOCAL_INV	5
 #define IBLND_WID_MASK	7UL
 
 /* CFS_FAIL_O2IBLND range 0xF200 - 0xF2FF. */

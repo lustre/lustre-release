@@ -1,0 +1,83 @@
+# ---
+# summary: o2iblnd replaces a FastReg MR after a partial post
+# jira: LU-21404
+# description: >
+#   ib_post_send() takes only the local invalidate of a FastReg chain.
+#   The software key of the MR then differs from the key on the HCA.
+#   o2iblnd must replace the MR before it uses the descriptor again.
+#   Otherwise the next invalidate fails and o2iblnd closes the
+#   connection.  The test runs lst reads until o2iblnd uses every
+#   descriptor again.
+# keywords: [o2iblnd, fastreg]
+# duration: 80
+# start: stopped
+# modifies: [lnet, fail_loc]
+# observes: [debug_log]
+# ...
+
+cleanup_test_318() {
+	# errexit is on again in the EXIT trap
+	set +e
+	$LCTL set_param fail_loc=0 fail_val=0
+	do_node $1 $LUSTRE_RMMOD
+	cleanup_lnet
+}
+
+test_318() {
+	[[ $NETTYPE == o2ib* ]] || skip "Need o2ib network type"
+	check_lst_tools || return $?
+
+	local rnodes=( $(remote_nodes_list | tr ',' ' ') )
+
+	(( ${#rnodes[@]} > 0 )) || skip "Need at least 1 remote node"
+
+	local rnode=${rnodes[0]}
+
+	cleanup_lnet || error "Failed to cleanup LNet"
+	do_node $rnode $LUSTRE_RMMOD ||
+		error "Failed to unload modules on $rnode"
+	stack_trap "cleanup_test_318 $rnode"
+
+	do_rpc_nodes $HOSTNAME,$rnode load_lnet ||
+		error "Failed to load LNet"
+	do_lnetctl lnet configure $LNET_CONFIG_INIT_OPT ||
+		error "Failed to configure LNet rc = $?"
+	do_node $rnode "$LNETCTL lnet configure $LNET_CONFIG_INIT_OPT" ||
+		error "Failed to configure LNet on $rnode rc = $?"
+	do_rpc_nodes $HOSTNAME,$rnode load_module \
+		../lnet/selftest/lnet_selftest ||
+			error "Failed to load lnet-selftest module"
+
+	local lnid=$($LCTL list_nids | grep "@${NETTYPE}$" | head -n 1)
+	local rnid=$(do_node $rnode "$LCTL list_nids" |
+		     grep "@${NETTYPE}$" | head -n 1)
+
+	[[ -n $lnid && -n $rnid ]] || error "Failed to find a ${NETTYPE} NID"
+
+	do_lnetctl ping $rnid || error "Failed to ping $rnid rc = $?"
+
+	$LCTL dk | grep -q "Using FastReg" || skip "Need FastReg"
+	$LCTL clear
+
+	# Post only the first WR, the local invalidate, of one FastReg chain.
+	# Skip the chains of the lst setup RPCs, which must not fail.
+	$LCTL set_param fail_loc=O2IBLND_PART_POST,once,skip fail_val=100 ||
+		error "Failed to set fail_loc O2IBLND_PART_POST"
+
+	# Each CPT has a pool of at least 256 descriptors.  A map takes the
+	# descriptor that went back to the pool first, so use the pool more
+	# than once.
+	$LSTSH -f "$lnid" -t "$rnid" -m read -n 2 -D 10
+
+	local fail_loc=$($LCTL get_param -n fail_loc)
+
+	(( fail_loc & 0x40000000 )) ||
+		error "The partial post did not occur: fail_loc=$fail_loc"
+
+	# The partial post closes one connection.  A stale key on the HCA
+	# fails the next use of the descriptor and closes another one.
+	local closes=$($LCTL dk | grep "Closing conn" |
+		       grep -vE "error -12(\(|$)")
+
+	[[ -z $closes ]] || error "Connection closed again: $closes"
+}

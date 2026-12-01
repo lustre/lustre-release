@@ -708,9 +708,12 @@ static unsigned int kiblnd_send_wrs(struct kib_conn *conn)
 	int ret;
 	int multiplier = 1 + conn->ibc_max_frags;
 
-	/* FastReg needs two extra WRs for map and invalidate */
+	/*
+	 * FastReg needs two extra WRs for map and invalidate, and one more to
+	 * invalidate a sink's rkey once the transfer is over
+	 */
 	if (IS_FAST_REG_DEV(conn->ibc_hdev->ibh_dev))
-		multiplier += 2;
+		multiplier += 3;
 
 	/* account for a maximum of ibc_queue_depth in-flight transfers */
 	ret = multiplier * conn->ibc_queue_depth;
@@ -797,6 +800,7 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 	INIT_LIST_HEAD(&conn->ibc_tx_queue_nocred);
 	INIT_LIST_HEAD(&conn->ibc_active_txs);
 	INIT_LIST_HEAD(&conn->ibc_zombie_txs);
+	INIT_LIST_HEAD(&conn->ibc_inv_txs);
 	spin_lock_init(&conn->ibc_lock);
 
 	LIBCFS_CPT_ALLOC(conn->ibc_connvars, lnet_cpt_table(), cpt,
@@ -2031,10 +2035,14 @@ kiblnd_fmr_pool_unmap(struct kib_fmr *fmr, int status)
 		if (frd) {
 			/* A flush can drop the posted invalidate and
 			 * registration, so the HCA can still hold the old key.
+			 * A sink MR that is still registered also needs a new
+			 * MR before the descriptor goes back to the pool.
 			 */
+			bool renew = (status && frd->frd_posted) ||
+				     frd->frd_rkey_live;
 			int rc = 0;
 
-			if (status && frd->frd_posted)
+			if (renew)
 				rc = kiblnd_renew_frd_mr(fpo, frd);
 
 			frd->frd_posted = false;
@@ -2044,6 +2052,10 @@ kiblnd_fmr_pool_unmap(struct kib_fmr *fmr, int status)
 				      fps->fps_net->ibn_dev->ibd_ifname, rc);
 				ib_dereg_mr(frd->frd_mr);
 				LIBCFS_FREE(frd, sizeof(*frd));
+			} else if (renew) {
+				/* the local invalidate needs to be generated */
+				frd->frd_valid = false;
+				frd->frd_rkey_live = false;
 			}
 			spin_lock(&fps->fps_lock);
 			if (rc)
@@ -2212,13 +2224,16 @@ no_fmr:
 			wr->wr.send_flags = 0;
 			wr->mr = mr;
 			wr->key = is_rx ? mr->rkey : mr->lkey;
-			wr->access = (IB_ACCESS_LOCAL_WRITE |
-				      IB_ACCESS_REMOTE_WRITE);
+			/* only a sink is the target of an RDMA write */
+			wr->access = is_rx ? (IB_ACCESS_LOCAL_WRITE |
+					      IB_ACCESS_REMOTE_WRITE) :
+					     IB_ACCESS_LOCAL_WRITE;
 
 			fmr->fmr_key = is_rx ? mr->rkey : mr->lkey;
 			fmr->fmr_frd  = frd;
 			fmr->fmr_pool = fpo;
 			frd->frd_posted = false;
+			frd->frd_rkey_live = false;
 			return 0;
 		}
 
