@@ -38,6 +38,7 @@ TBD Whamcloud
          5.14.21-150500.55.65  (SLES15 SP5)
          Ubuntu
          ------
+         7.0.0-40              (Ubuntu 26.04)
          6.10.0-15             (Ubuntu 24.04)
          6.8.0-38              (Ubuntu 24.04)
          5.4.0-48              (Ubuntu 20.04)
@@ -108,6 +109,7 @@ TBD Whamcloud
          5.3.18-24.96          (SLES15 SP2)
          Ubuntu
          ------
+         7.0.0-40              (Ubuntu 26.04)
          7.0.0-15              (Ubuntu 24.04)
          5.15.0-88             (Ubuntu 22.04)
          5.11.0-31             (Ubuntu 20.04.3 HWE)
