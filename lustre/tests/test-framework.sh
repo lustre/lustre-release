@@ -4869,6 +4869,7 @@ ost_evict_client() {
 fail() {
 	local facets=$1
 	local clients=${CLIENTS:-$HOSTNAME}
+	local facet
 
 	SK_NO_KEY_save=$SK_NO_KEY
 	if $GSS_SK; then
@@ -4880,6 +4881,10 @@ fail() {
 	clients_up
 	wait_clients_import_ready "$clients" "$facets"
 	clients_up || error "post-failover stat: $?"
+	for facet in ${facets//,/ }; do
+		wait_recovery_complete $facet ||
+			error "$facet recovery not done"
+	done
 }
 
 fail_nodf() {

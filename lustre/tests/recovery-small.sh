@@ -3933,12 +3933,7 @@ test_156()
 	fail ost1
 
 	# check that ost1 evicted the client in recovery
-	local clients
-	clients=($(do_facet ost1 \
-		$LCTL get_param -n obdfilter.$FSNAME-OST0000.recovery_status |
-		awk '/completed_clients/ { print $2 }' | tr '/' '\n'))
-	[[ $((${clients[0]} + 1)) == ${clients[1]} ]] ||
-		error "client not evicted by ost1"
+	client_evicted $HOSTNAME ost1 || error "client not evicted by ost1"
 
 	local testid=$(echo $TESTNAME | tr '_' ' ')
 	do_facet ost1 dmesg | tac | sed "/$testid/,$ d" |
