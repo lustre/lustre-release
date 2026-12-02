@@ -2396,6 +2396,15 @@ int gss_svc_accept(struct ptlrpc_sec_policy *policy, struct ptlrpc_request *req)
 		RETURN(SECSVC_DROP);
 	}
 
+	/* the gss service must be the one of the rpc flavor */
+	if (ghdr->gh_svc != SPTLRPC_FLVR_SVC(req->rq_flvr.sf_rpc)) {
+		CERROR("%s: gss svc %u, expect %u for flavor %x: rc = %d\n",
+		       libcfs_nidstr(&req->rq_peer.nid), ghdr->gh_svc,
+		       SPTLRPC_FLVR_SVC(req->rq_flvr.sf_rpc),
+		       req->rq_flvr.sf_rpc, -EPROTO);
+		RETURN(SECSVC_DROP);
+	}
+
 	req->rq_sp_from = ghdr->gh_sp;
 
 	/* alloc grctx data */
