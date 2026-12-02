@@ -2880,6 +2880,9 @@ test_27ya() {
 	# only MDT0000 is checked for the disconnect below
 	mkdir_on_mdt0 $dir || error "mkdir $dir failed"
 	stop ost1
+	# traps run in reverse: start, then wait until every MDT can use OST0
+	stack_trap "wait_osc_import_ready mds ost1" EXIT
+	stack_trap "wait_recovery_complete ost1" EXIT
 	stack_trap "start ost1 $(ostdevname 1) $OST_MOUNT_OPTS || true" EXIT
 
 	# umount only raises IMP_EVENT_DISCON, LOD must still see it as down
@@ -2897,7 +2900,7 @@ test_27ya() {
 
 	start ost1 $(ostdevname 1) $OST_MOUNT_OPTS || error "start ost1 failed"
 	wait_recovery_complete ost1
-	wait_osc_import_ready mds1 ost1
+	wait_osc_import_ready mds ost1
 	wait_update_facet mds1 "$cmd" "ACTIVE" 10 ||
 		error "OST0000 not ACTIVE after restart"
 }
@@ -2920,6 +2923,9 @@ test_27yb() {
 	$LFS setstripe -c 2 -p $TESTNAME $dir || error "setstripe $dir failed"
 
 	stop ost1
+	# traps run in reverse: start, then wait until every MDT can use OST0
+	stack_trap "wait_osc_import_ready mds ost1" EXIT
+	stack_trap "wait_recovery_complete ost1" EXIT
 	stack_trap "start ost1 $(ostdevname 1) $OST_MOUNT_OPTS || true" EXIT
 	wait_osc_import_state mds1 ost1 DISCONN
 
