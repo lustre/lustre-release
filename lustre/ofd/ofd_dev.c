@@ -1968,6 +1968,8 @@ static int ofd_sync_hdl(struct tgt_session_info *tsi)
 		fo = ofd_object_find_exists(tsi->tsi_env, ofd, &tsi->tsi_fid);
 		if (IS_ERR(fo))
 			RETURN(PTR_ERR(fo));
+	} else {
+		lu_objects_destroy_delayed();
 	}
 
 	rc = tgt_sync(tsi->tsi_env, tsi->tsi_tgt,
