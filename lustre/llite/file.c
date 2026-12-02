@@ -5819,11 +5819,12 @@ static loff_t ll_lseek(struct file *file, loff_t offset, int whence)
 	lsio = &io->u.ci_lseek;
 	lsio->ls_start = offset;
 	lsio->ls_whence = whence;
-	lsio->ls_result = -ENXIO;
 
 again:
 	io->ci_ec_unavail = 0;
 	lsio->ls_som_eof = false;
+	/* do not return the result of a previous pass */
+	lsio->ls_result = -ENXIO;
 	rc = cl_io_init(env, io, CIT_LSEEK, io->ci_obj);
 	if (!rc) {
 		struct vvp_io *vio = vvp_env_io(env);
@@ -5898,7 +5899,6 @@ again:
 		 */
 		if (retval == lsio->ls_start) {
 			lsio->ls_whence = SEEK_HOLE;
-			lsio->ls_result = -ENXIO;
 			goto again;
 		}
 		/* DATA past ls_start or -ENXIO (no more data) means ls_start
@@ -5911,7 +5911,6 @@ again:
 		/* SEEK_HOLE gave a lower bound, verify it with SEEK_DATA. */
 		lsio->ls_start = retval;
 		lsio->ls_whence = SEEK_DATA;
-		lsio->ls_result = -ENXIO;
 		goto again;
 	}
 

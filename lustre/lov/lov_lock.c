@@ -415,9 +415,12 @@ static int lov_lock_enqueue(const struct lu_env *env,
 			/* The data of an EC stripe on an unavailable OST can be
 			 * rebuilt from parity, so lseek reports it as data
 			 * rather than fail or wait for the OST (LU-20958).
+			 * Not for a designated mirror, e.g. lfs mirror verify,
+			 * which must see the lock error of that mirror only.
 			 */
 			lse = lov_lse(lov, lov_comp_entry(lls->sub_index));
 			if (io->ci_type == CIT_LSEEK &&
+			    !io->ci_designated_mirror &&
 			    lse->lsme_dstripe_count && !lsme_is_parity(lse) &&
 			    rc != -EINTR && rc != -ERESTARTSYS &&
 			    cl_object_same(io->ci_obj,

@@ -14815,6 +14815,48 @@ test_307d() {
 }
 run_test 307d "lseek of a stopped EC stripe uses the SOM size after a read"
 
+test_307e() {
+	# ZFS lseek does not report holes of dirty data, see test_12b
+	[[ "$ost1_FSTYPE" != "zfs" ]] || skip "ZFS lseek holes (LU-14217)"
+	enable_ec
+
+	local tf=$DIR/$tfile
+	local data_osts parity_osts safe_osts
+	local ec_data_id ec_parity_id ec_plain_id
+	local osc rc
+
+	# data only in stripe 1, so parity has holes in the other rows
+	$LFS setstripe -E eof -S 1M -c $EC_DSTRIPE $EC_ARG $tf ||
+		error "setstripe $EC_ARG $tf failed"
+	dd if=/dev/urandom of=$tf bs=1M count=1 seek=1 conv=notrunc ||
+		error "dd [1M, 2M) failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+
+	identify_ec_mirrors $tf
+	[[ -n "$ec_data_id" ]] || error "no EC data mirror in $tf"
+	ec_classify_osts $tf
+	(( ${#safe_osts[@]} >= 1 )) || skip_env "no data OST without parity"
+
+	# an inactive OSC fails the lock enqueue at once, even without ndelay
+	osc="osc.$(ostname_from_index ${safe_osts[0]})-osc-[^M]*.active"
+	cancel_lru_locks osc
+	$LCTL set_param $osc=0 || error "deactivate $osc failed"
+	stack_trap "$LCTL set_param $osc=1"
+
+	# plain lseek reports the stripe from parity, see test_307a
+	timeout 30 $LUSTRE/tests/lseek_test -d 0 $tf > /dev/null ||
+		error "SEEK_DATA from 0 failed"
+
+	# lfs mirror verify uses a designated mirror lseek, which must see
+	# the data mirror only, and fail rather than ask parity or wait.
+	# io_scope -l accepts ENXIO, timeout returns 124.
+	timeout 30 io_scope -s MIRROR -i $ec_data_id -l $tf
+	rc=$?
+	(( rc != 124 )) || error "designated SEEK_DATA timed out"
+	(( rc != 0 )) || error "designated SEEK_DATA did not fail"
+}
+run_test 307e "designated-mirror lseek fails on unavailable data OST"
+
 test_310() {
 	(( OSTCOUNT >= 3 )) || skip_env "needs >= 3 OSTs"
 	[[ -z "$(filefrag -l 2>&1 | grep "invalid option")" ]] ||
