@@ -709,6 +709,7 @@ static int plain_accept(struct ptlrpc_request *req)
 {
 	struct lustre_msg *msg = req->rq_reqbuf;
 	struct plain_header *phdr;
+	__u8 bulk_svc;
 	bool swabbed;
 
 	ENTRY;
@@ -744,6 +745,17 @@ static int plain_accept(struct ptlrpc_request *req)
 	if (phdr->ph_bulk_hash_alg >= BULK_HASH_ALG_MAX) {
 		CERROR("invalid hash algorithm: %u\n", phdr->ph_bulk_hash_alg);
 		RETURN(-EPROTO);
+	}
+
+	/* hash and bulk svc are derived from the same flavor string */
+	bulk_svc = SPTLRPC_FLVR_BULK_SVC(req->rq_flvr.sf_rpc);
+	if (bulk_svc != (phdr->ph_bulk_hash_alg == BULK_HASH_ALG_NULL ?
+			 SPTLRPC_BULK_SVC_NULL : SPTLRPC_BULK_SVC_INTG)) {
+		CERROR("%s: dropping req from %s: hash algorithm %u does not match flavor %x\n",
+		       ptlrpc_req2svc(req)->srv_name,
+		       libcfs_nidstr(&req->rq_peer.nid), phdr->ph_bulk_hash_alg,
+		       req->rq_flvr.sf_rpc);
+		RETURN(SECSVC_DROP);
 	}
 
 	req->rq_sp_from = phdr->ph_sp;
@@ -924,6 +936,18 @@ int plain_svc_unwrap_bulk(struct ptlrpc_request *req,
 	bsdv->bsd_type = SPTLRPC_BULK_DEFAULT;
 	bsdv->bsd_svc = bsdr->bsd_svc;
 	bsdv->bsd_flags = 0;
+
+	/* the client's bulk svc must match the flavor; checked here and not
+	 * at unpack, as the descriptor is only filled for a bulk transfer
+	 */
+	if (bsdr->bsd_svc != SPTLRPC_FLVR_BULK_SVC(req->rq_flvr.sf_rpc)) {
+		bsdv->bsd_flags |= BSD_FL_ERR;
+		CERROR("%s: bulk svc %u from %s does not match flavor %x: rc = %d\n",
+		       ptlrpc_req2svc(req)->srv_name, bsdr->bsd_svc,
+		       libcfs_nidstr(&req->rq_peer.nid), req->rq_flvr.sf_rpc,
+		       -EACCES);
+		return -EACCES;
+	}
 
 	if (bsdr->bsd_svc == SPTLRPC_BULK_SVC_NULL)
 		return 0;

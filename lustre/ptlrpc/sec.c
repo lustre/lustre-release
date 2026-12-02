@@ -2988,13 +2988,16 @@ EXPORT_SYMBOL(sptlrpc_svc_wrap_bulk);
  *
  * Return:
  * * %0 on success
- * * %ETIMEOUT on failure
+ * * %-ETIMEDOUT if the bulk is truncated
+ * * negative errno from the policy if the bulk cannot be unwrapped, the
+ *   request is then marked with rq_bulk_rejected and the reply bulk
+ *   descriptor carries the error flag
  */
 int sptlrpc_svc_unwrap_bulk(struct ptlrpc_request *req,
 			    struct ptlrpc_bulk_desc *desc)
 {
 	struct ptlrpc_svc_ctx *ctx;
-	int rc;
+	int rc = 0;
 
 	LASSERT(req->rq_bulk_write);
 
@@ -3017,12 +3020,15 @@ int sptlrpc_svc_unwrap_bulk(struct ptlrpc_request *req,
 	ctx = req->rq_svc_ctx;
 	if (ctx->sc_policy->sp_sops->unwrap_bulk) {
 		rc = ctx->sc_policy->sp_sops->unwrap_bulk(req, desc);
-		if (rc)
-			CERROR("error unwrap bulk: %d\n", rc);
+		if (rc) {
+			req->rq_bulk_rejected = 1;
+			CERROR("%s: error unwrap bulk from %s: rc = %d\n",
+			       ptlrpc_req2svc(req)->srv_name,
+			       libcfs_nidstr(&req->rq_peer.nid), rc);
+		}
 	}
 
-	/* return 0 to allow reply be sent */
-	return 0;
+	return rc;
 }
 EXPORT_SYMBOL(sptlrpc_svc_unwrap_bulk);
 

@@ -1099,7 +1099,8 @@ struct ptlrpc_request {
 				/* doesn't expect reply FIXME */
 				rq_no_reply:1,
 				rq_pill_init:1, /* pill initialized */
-				rq_srv_req:1; /* server request */
+				rq_srv_req:1, /* server request */
+				rq_bulk_rejected:1; /* srv bulk cannot unwrap */
 
 	/** various buffer pointers */
 	struct lustre_msg		*rq_reqbuf;  /**< req wrapper, vmalloc*/

@@ -2848,6 +2848,7 @@ static int __tgt_brw_write(struct tgt_session_info *tsi)
 	bool			 no_reply = false, mmap;
 	struct tgt_thread_big_cache *tbc = req->rq_svc_thread->t_data;
 	bool wait_sync = false;
+	bool bulk_rejected = false;
 	const char *obd_name = exp->exp_obd->obd_name;
 	bool memalloc = false;
 	unsigned int mpflags = 0;
@@ -3046,9 +3047,10 @@ static int __tgt_brw_write(struct tgt_session_info *tsi)
 			GOTO(skip_transfer, rc);
 
 		rc = target_bulk_io(exp, desc);
+		bulk_rejected = rc != 0 && req->rq_bulk_rejected;
 	}
 
-	no_reply = rc != 0;
+	no_reply = rc != 0 && !bulk_rejected;
 
 skip_transfer:
 	if (body->oa.o_valid & OBD_MD_FLCKSUM && rc == 0) {
@@ -3143,6 +3145,12 @@ out_commitrw:
 		}
 		LASSERT(j == npages);
 		ptlrpc_lprocfs_brw(req, nob);
+	} else if (bulk_rejected) {
+		/* nothing was written, the bulk error flag in the reply
+		 * makes the client resend
+		 */
+		memset(rcs, 0, niocount * sizeof(*rcs));
+		rc = 0;
 	}
 out_lock:
 	tgt_brw_unlock(exp, ioo, remote_nb, &lockh, LCK_PW);

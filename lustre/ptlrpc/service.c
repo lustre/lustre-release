@@ -2418,6 +2418,17 @@ static int ptlrpc_server_handle_req_in(struct ptlrpc_service_part *svcpt,
 		break;
 	}
 
+	/* clients pack a bulk sec descriptor whenever the flavor has bulk
+	 * protection, except for OUT_UPDATE which is marked bulk after packing
+	 */
+	if ((req->rq_bulk_read || (req->rq_bulk_write && opc != OUT_UPDATE)) &&
+	    sptlrpc_flavor_has_bulk(&req->rq_flvr) && !req->rq_pack_bulk) {
+		DEBUG_REQ(D_ERROR, req,
+			  "DROPPING req from %s without bulk sec descriptor, flavor %x",
+			  libcfs_idstr(&req->rq_peer), req->rq_flvr.sf_rpc);
+		goto err_req;
+	}
+
 	CDEBUG(D_RPCTRACE, "got req x%llu\n", req->rq_xid);
 
 	req->rq_export = class_conn2export(

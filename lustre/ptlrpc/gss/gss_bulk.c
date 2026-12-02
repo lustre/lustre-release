@@ -390,6 +390,18 @@ int gss_svc_unwrap_bulk(struct ptlrpc_request *req,
 	bsdv->bsd_svc = bsdr->bsd_svc;
 	bsdv->bsd_flags = 0;
 
+	/* the client's bulk svc must match the flavor; checked here and not
+	 * at unpack, as the descriptor is only filled for a bulk transfer
+	 */
+	if (bsdr->bsd_svc != SPTLRPC_FLVR_BULK_SVC(req->rq_flvr.sf_rpc)) {
+		bsdv->bsd_flags |= BSD_FL_ERR;
+		CERROR("%s: bulk svc %u from %s does not match flavor %x: rc = %d\n",
+		       ptlrpc_req2svc(req)->srv_name, bsdr->bsd_svc,
+		       libcfs_nidstr(&req->rq_peer.nid), req->rq_flvr.sf_rpc,
+		       -EACCES);
+		RETURN(-EACCES);
+	}
+
 	switch (bsdv->bsd_svc) {
 	case SPTLRPC_BULK_SVC_INTG:
 		token.data = bsdr->bsd_data;
