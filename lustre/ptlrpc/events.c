@@ -39,9 +39,13 @@ void request_out_callback(struct lnet_event *ev)
 
 	DEBUG_REQ(D_NET, req, "type %d, status %d", ev->type, ev->status);
 
-	/* Do not update imp_next_ping for connection request */
+	/* Do not update imp_next_ping for connection or security context init
+	 * requests: they are part of a new connection setup, and pushing the
+	 * next ping out would keep the pinger from trying the next NID of a
+	 * failed over target (LU-20296).
+	 */
 	if (lustre_msg_get_opc(req->rq_reqmsg) !=
-	    req->rq_import->imp_connect_op)
+	    req->rq_import->imp_connect_op && !req->rq_ctx_init)
 		ptlrpc_pinger_sending_on_import(req->rq_import);
 
 	sptlrpc_request_out_callback(req);
