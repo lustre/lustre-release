@@ -1941,6 +1941,39 @@ int gss_pack_err_notify(struct ptlrpc_request *req, __u32 major, __u32 minor)
 	RETURN(0);
 }
 
+static const char *gss_svc_type2name(__u32 lustre_svc)
+{
+	switch (lustre_svc & LUSTRE_GSS_SVC_MASK) {
+	case LUSTRE_GSS_SVC_MGS:
+		return "MGS";
+	case LUSTRE_GSS_SVC_MDS:
+		return "MDS";
+	case LUSTRE_GSS_SVC_OSS:
+		return "OSS";
+	default:
+		return "unknown";
+	}
+}
+
+/*
+ * Check that service type matches target type
+ */
+static bool gss_svc_type_matches(struct obd_device *target, __u32 lustre_svc)
+{
+	const char *type = target->obd_type->typ_name;
+
+	lustre_svc &= LUSTRE_GSS_SVC_MASK;
+
+	if (!strcmp(type, LUSTRE_MGS_NAME))
+		return lustre_svc == LUSTRE_GSS_SVC_MGS;
+	if (!strcmp(type, LUSTRE_MDT_NAME))
+		return lustre_svc == LUSTRE_GSS_SVC_MDS;
+	if (!strcmp(type, LUSTRE_OST_NAME) || !strcmp(type, LUSTRE_ECHO_NAME))
+		return lustre_svc == LUSTRE_GSS_SVC_OSS;
+
+	return false;
+}
+
 static
 int gss_svc_handle_init(struct ptlrpc_request *req, struct gss_wire_ctx *gw)
 {
@@ -1951,7 +1984,7 @@ int gss_svc_handle_init(struct ptlrpc_request *req, struct gss_wire_ctx *gw)
 	rawobj_t uuid_obj, rvs_hdl, in_token;
 	__u32 lustre_svc;
 	__u32 *secdata, seclen;
-	int swabbed, rc;
+	int swabbed, rc, rc2;
 
 	ENTRY;
 	CDEBUG(D_SEC, "processing gss init(%d) request from %s\n", gw->gw_proc,
@@ -2028,6 +2061,20 @@ int gss_svc_handle_init(struct ptlrpc_request *req, struct gss_wire_ctx *gw)
 			       (test_bit(OBDF_STOPPING, target->obd_flags) ?
 				"stopping" : "not set up") :
 			       "no target");
+		RETURN(rc);
+	}
+
+	if (!gss_svc_type_matches(target, lustre_svc)) {
+		rc2 = -EPROTO;
+		CERROR("%s: GSS context init from %s for service %s (%u) does not match target type %s: rc = %d\n",
+		       target->obd_name, libcfs_nidstr(&req->rq_peer.nid),
+		       gss_svc_type2name(lustre_svc),
+		       lustre_svc & LUSTRE_GSS_SVC_MASK,
+		       target->obd_type->typ_name, rc2);
+		if (gss_pack_err_notify(req, GSS_S_FAILURE, 0) == 0)
+			rc = SECSVC_COMPLETE;
+		else
+			rc = SECSVC_DROP;
 		RETURN(rc);
 	}
 

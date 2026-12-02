@@ -53,6 +53,19 @@ struct lgssd_ioctl_param {
 	__s64 __user *status;
 };
 
+/*
+ * Lower bits of the lustre_svc word sent at context init hold the service type
+ */
+enum lustre_gss_svc {
+	LUSTRE_GSS_SVC_MGS	= 0,
+	LUSTRE_GSS_SVC_MDS	= 1,
+	LUSTRE_GSS_SVC_OSS	= 2,
+};
+
+#define LUSTRE_GSS_SVC_MASK	0x0000FFFF
+#define LUSTRE_GSS_MECH_MASK	0xFFFF0000
+#define LUSTRE_GSS_MECH_SHIFT	16
+
 #define GSS_SOCKET_PATH	"/tmp/svcgssd.socket"
 /*
  * Old RSI_DOWNCALL_MAGIC was:

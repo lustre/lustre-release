@@ -20,6 +20,7 @@
 #include <linux/lnet/lnet_crypto.h>
 #include <lustre_sec.h>
 #include <upcall_cache.h>
+#include <uapi/linux/lustre/lgss.h>
 
 /*
  * rawobj stuff
@@ -98,12 +99,6 @@ enum ptlrpc_gss_proc {
 	PTLRPC_GSS_PROC_ERR             = 4,
 };
 
-enum ptlrpc_gss_tgt {
-	LUSTRE_GSS_TGT_MGS              = 0,
-	LUSTRE_GSS_TGT_MDS              = 1,
-	LUSTRE_GSS_TGT_OSS              = 2,
-};
-
 enum ptlrpc_gss_header_flags {
 	LUSTRE_GSS_PACK_BULK            = 1,
 	LUSTRE_GSS_PACK_USER            = 2,
@@ -120,12 +115,12 @@ __u32 import_to_gss_svc(struct obd_import *imp)
 
 	switch (cl_sp_to) {
 	case LUSTRE_SP_MDT:
-		return LUSTRE_GSS_TGT_MDS;
+		return LUSTRE_GSS_SVC_MDS;
 	case LUSTRE_SP_OST:
-		return LUSTRE_GSS_TGT_OSS;
+		return LUSTRE_GSS_SVC_OSS;
 	case LUSTRE_SP_MGC:
 	case LUSTRE_SP_MGS:
-		return LUSTRE_GSS_TGT_MGS;
+		return LUSTRE_GSS_SVC_MGS;
 	case LUSTRE_SP_CLI:
 	case LUSTRE_SP_ANY:
 	default:
