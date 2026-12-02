@@ -2414,6 +2414,7 @@ static int ptlrpc_server_handle_req_in(struct ptlrpc_service_part *svcpt,
 	case MDS_READPAGE:
 	case OST_READ:
 	case MGS_CONFIG_READ:
+	case OBD_IDX_READ:
 		req->rq_bulk_read = 1;
 		break;
 	}
