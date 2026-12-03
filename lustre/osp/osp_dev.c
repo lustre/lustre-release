@@ -1736,6 +1736,7 @@ static int osp_import_event(struct obd_device *obd, struct obd_import *imp,
 		d->opd_imp_seen_connected = 1;
 		clear_bit(OBDF_INACTIVE, d->opd_obd->obd_flags);
 		wake_up(&d->opd_pre_waitq);
+		osp_statfs_need_now(d);
 		if (d->opd_connect_mdt)
 			break;
 
