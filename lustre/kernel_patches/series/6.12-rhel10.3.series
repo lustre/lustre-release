@@ -1,2 +1,3 @@
 jbd2-revoke-rhashtable-rhel10.2.patch
+jbd2-checkpoint-shrink-bound.patch
 virtio_scsi-silence-page-allocation-failure.patch
