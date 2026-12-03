@@ -1678,6 +1678,14 @@ again:
 		}
 		if (rc) /* callback wants to break iteration */
 			break;
+
+		/* The cond_resched() above runs only for items, and a large,
+		 * mostly empty hash (an MDT namespace at umount) can take a
+		 * long time to scan (LU-18850).
+		 */
+		cfs_hash_unlock(hs, 0);
+		cond_resched();
+		cfs_hash_lock(hs, 0);
 	}
 
 	if (pstart && *pstart > 0 && rc == 0) {
