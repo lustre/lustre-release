@@ -10,8 +10,8 @@ ALWAYS_EXCEPT="$LNET_SELFTEST_EXCEPT"
 if $FORCE_LARGE_NID; then
 	# lst add_group rejects IPv6 NIDs ("Invalid nid: fd33:...@tcp"), so no
 	# test that builds a session can run here.
-	always_except LU-19364 smoke teardown brw_offset teardown_race \
-		teardown_deadpeer short
+	always_except LU-19364 smoke teardown brw_offset brw_size \
+		teardown_race teardown_deadpeer short
 fi
 
 build_test_filter
@@ -532,6 +532,40 @@ test_brw_offset () {
 	lst_cleanup_all
 }
 run_test brw_offset "lst BRW offset handling (LU-20104)"
+
+# A BRW size= that is not a multiple of 8 bytes must be rejected by
+# add_test.  brw_fill_page() works in 8-byte units and asserted on it.
+test_brw_size () {
+	(( MDS1_VERSION >= $(version_code 2.17.62) &&
+	   OST1_VERSION >= $(version_code 2.17.62) &&
+	   CLIENT_VERSION >= $(version_code 2.17.62) )) ||
+		skip "need all nodes >= 2.17.62 for brw size= checks"
+
+	lst_prepare
+
+	local servers=$lst_SERVERS
+	local clients=$lst_CLIENTS
+	local nc=$(echo ${clients//,/ } | wc -w)
+	local ns=$(echo ${servers//,/ } | wc -w)
+
+	lst_session_setup brw_size "$clients" $nc "$servers" $ns ||
+		error "session setup never completed"
+
+	for size in 100 4100; do
+		echo "=== BRW write size=$size (rejected) ==="
+		$LST add_batch b_size_$size ||
+			error "add_batch size=$size failed"
+		$LST add_test --batch b_size_$size \
+			--concurrency 2 \
+			--distribute ${nc}:${ns} --from c --to s \
+			brw write check=simple size=$size &&
+			error "size=$size should have been rejected"
+	done
+
+	$LST end_session
+	lst_cleanup_all
+}
+run_test brw_size "lst BRW size alignment"
 
 # Reproduces the LU-20104 workqueue list-corruption race: server-side
 # srpc_handle_rpc's abort/shutdown branch calls LNetMDUnlink on the bulk

@@ -99,7 +99,8 @@ brw_client_init(struct sfw_test_instance *tsi)
 	if (off % BRW_MSIZE != 0)
 		return -EINVAL;
 
-	if (len == 0 || len > LNET_MTU)
+	/* brw_fill_page() and brw_check_page() work in BRW_MSIZE units */
+	if (len == 0 || len > LNET_MTU || len % BRW_MSIZE != 0)
 		return -EINVAL;
 
 	if (off + len > LNET_MTU)
@@ -130,10 +131,6 @@ brw_client_init(struct sfw_test_instance *tsi)
 
 	return 0;
 }
-
-#define BRW_POISON      0xbeefbeefbeefbeefULL
-#define BRW_MAGIC       0xeeb0eeb1eeb2eeb3ULL
-#define BRW_MSIZE       sizeof(__u64)
 
 static int brw_inject_one_error(void)
 {
@@ -478,7 +475,8 @@ brw_server_handle(struct srpc_server_rpc *rpc)
 
 	replymsg->msg_ses_feats = reqstmsg->msg_ses_feats;
 
-	if (reqst->brw_len == 0 || reqst->brw_len > LNET_MTU) {
+	if (reqst->brw_len == 0 || reqst->brw_len > LNET_MTU ||
+	    reqst->brw_len % BRW_MSIZE != 0) {
 		reply->brw_status = EINVAL;
 		return 0;
 	}
