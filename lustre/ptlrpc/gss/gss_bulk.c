@@ -315,6 +315,18 @@ int gss_cli_prep_bulk(struct ptlrpc_request *req,
 	RETURN(rc);
 }
 
+/*
+ * the reply bulk descriptor is supposed to be set up when the reply is packed
+ */
+static struct ptlrpc_bulk_sec_desc *
+gss_svc_reply_bsd(struct ptlrpc_request *req, struct gss_svc_reqctx *grctx)
+{
+	if (unlikely(!grctx->src_repbsd))
+		DEBUG_REQ(D_ERROR, req, "no reply bulk descriptor: rc = %d",
+			  -EPROTO);
+	return grctx->src_repbsd;
+}
+
 int gss_svc_prep_bulk(struct ptlrpc_request *req,
 		      struct ptlrpc_bulk_desc *desc)
 {
@@ -330,7 +342,8 @@ int gss_svc_prep_bulk(struct ptlrpc_request *req,
 
 	grctx = gss_svc_ctx2reqctx(req->rq_svc_ctx);
 	LASSERT(grctx->src_reqbsd);
-	LASSERT(grctx->src_repbsd);
+	if (!gss_svc_reply_bsd(req, grctx))
+		RETURN(-EPROTO);
 	LASSERT(grctx->src_ctx);
 	LASSERT(grctx->src_ctx->gsc_mechctx);
 
@@ -363,12 +376,13 @@ int gss_svc_unwrap_bulk(struct ptlrpc_request *req,
 	grctx = gss_svc_ctx2reqctx(req->rq_svc_ctx);
 
 	LASSERT(grctx->src_reqbsd);
-	LASSERT(grctx->src_repbsd);
+	bsdv = gss_svc_reply_bsd(req, grctx);
+	if (!bsdv)
+		RETURN(-EPROTO);
 	LASSERT(grctx->src_ctx);
 	LASSERT(grctx->src_ctx->gsc_mechctx);
 
 	bsdr = grctx->src_reqbsd;
-	bsdv = grctx->src_repbsd;
 
 	/* bsdr has been sanity checked during unpacking */
 	bsdv->bsd_version = 0;
@@ -441,12 +455,13 @@ int gss_svc_wrap_bulk(struct ptlrpc_request *req,
 	grctx = gss_svc_ctx2reqctx(req->rq_svc_ctx);
 
 	LASSERT(grctx->src_reqbsd);
-	LASSERT(grctx->src_repbsd);
+	bsdv = gss_svc_reply_bsd(req, grctx);
+	if (!bsdv)
+		RETURN(-EPROTO);
 	LASSERT(grctx->src_ctx);
 	LASSERT(grctx->src_ctx->gsc_mechctx);
 
 	bsdr = grctx->src_reqbsd;
-	bsdv = grctx->src_repbsd;
 
 	/* bsdr has been sanity checked during unpacking */
 	bsdv->bsd_version = 0;

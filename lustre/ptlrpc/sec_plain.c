@@ -877,11 +877,35 @@ int plain_authorize(struct ptlrpc_request *req)
 	RETURN(0);
 }
 
+/*
+ * the reply bulk descriptor is supposed to be set up when the reply is packed
+ */
+static struct ptlrpc_bulk_sec_desc *
+plain_svc_reply_bsd(struct ptlrpc_request *req)
+{
+	struct ptlrpc_reply_state *rs = req->rq_reply_state;
+	struct ptlrpc_bulk_sec_desc *bsdv = NULL;
+
+	if (rs)
+		bsdv = lustre_msg_buf(rs->rs_repbuf, PLAIN_PACK_BULK_OFF,
+				      PLAIN_BSD_SIZE);
+	if (unlikely(!bsdv))
+		DEBUG_REQ(D_ERROR, req, "no reply bulk descriptor: rc = %d",
+			  -EPROTO);
+	return bsdv;
+}
+
+static
+int plain_svc_prep_bulk(struct ptlrpc_request *req,
+			struct ptlrpc_bulk_desc *desc)
+{
+	return plain_svc_reply_bsd(req) ? 0 : -EPROTO;
+}
+
 static
 int plain_svc_unwrap_bulk(struct ptlrpc_request *req,
 			  struct ptlrpc_bulk_desc *desc)
 {
-	struct ptlrpc_reply_state *rs = req->rq_reply_state;
 	struct ptlrpc_bulk_sec_desc *bsdr, *bsdv;
 	struct plain_bulk_token *tokenr;
 	int rc;
@@ -889,9 +913,12 @@ int plain_svc_unwrap_bulk(struct ptlrpc_request *req,
 	LASSERT(req->rq_bulk_write);
 	LASSERT(req->rq_pack_bulk);
 
+	bsdv = plain_svc_reply_bsd(req);
+	if (!bsdv)
+		return -EPROTO;
+
 	bsdr = lustre_msg_buf(req->rq_reqbuf, PLAIN_PACK_BULK_OFF, 0);
 	tokenr = (struct plain_bulk_token *) bsdr->bsd_data;
-	bsdv = lustre_msg_buf(rs->rs_repbuf, PLAIN_PACK_BULK_OFF, 0);
 
 	bsdv->bsd_version = 0;
 	bsdv->bsd_type = SPTLRPC_BULK_DEFAULT;
@@ -915,7 +942,6 @@ static
 int plain_svc_wrap_bulk(struct ptlrpc_request *req,
 			struct ptlrpc_bulk_desc *desc)
 {
-	struct ptlrpc_reply_state *rs = req->rq_reply_state;
 	struct ptlrpc_bulk_sec_desc *bsdr, *bsdv;
 	struct plain_bulk_token *tokenv;
 	int rc;
@@ -923,8 +949,11 @@ int plain_svc_wrap_bulk(struct ptlrpc_request *req,
 	LASSERT(req->rq_bulk_read);
 	LASSERT(req->rq_pack_bulk);
 
+	bsdv = plain_svc_reply_bsd(req);
+	if (!bsdv)
+		return -EPROTO;
+
 	bsdr = lustre_msg_buf(req->rq_reqbuf, PLAIN_PACK_BULK_OFF, 0);
-	bsdv = lustre_msg_buf(rs->rs_repbuf, PLAIN_PACK_BULK_OFF, 0);
 	tokenv = (struct plain_bulk_token *) bsdv->bsd_data;
 
 	bsdv->bsd_version = 0;
@@ -976,6 +1005,7 @@ static struct ptlrpc_sec_sops plain_sec_sops = {
 	.alloc_rs               = plain_alloc_rs,
 	.authorize              = plain_authorize,
 	.free_rs                = plain_free_rs,
+	.prep_bulk              = plain_svc_prep_bulk,
 	.unwrap_bulk            = plain_svc_unwrap_bulk,
 	.wrap_bulk              = plain_svc_wrap_bulk,
 };
