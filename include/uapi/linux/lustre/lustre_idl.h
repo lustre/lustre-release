@@ -882,6 +882,7 @@ struct ptlrpc_body_v2 {
 #define OBD_CONNECT2_MGS_TYPE	   0x40000000000000ULL /* mne_type MGS bit */
 #define OBD_CONNECT2_BATCH_DESTROY 0x80000000000000ULL /* ENOENT-ok OUT update*/
 #define OBD_CONNECT2_TMPFILE	  0x100000000000000ULL /* tmpfile support */
+#define OBD_CONNECT2_UPDATE_BULK 0x200000000000000ULL /* update bulk as BRW */
 /* XXX README XXX README XXX README XXX README XXX README XXX README XXX
  * Please DO NOT add OBD_CONNECT flags before first ensuring that this value
  * is not in use by some other branch/patch.

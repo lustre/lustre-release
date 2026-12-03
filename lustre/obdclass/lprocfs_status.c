@@ -881,6 +881,7 @@ static const char *const obd_connect_names[] = {
 	"mgs_type",		   /* 0x40000000000000 */
 	"batch_destroy",	   /* 0x80000000000000 */
 	"tmpfile",		  /* 0x100000000000000 */
+	"update_bulk",		  /* 0x200000000000000 */
 	NULL
 };
 
