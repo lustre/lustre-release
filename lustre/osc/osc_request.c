@@ -2456,6 +2456,12 @@ static int osc_brw_fini_request(struct ptlrpc_request *req, int rc)
 		rc = 0;
 	}
 
+	/* Do not decrypt data that will be read again, nor let the decryption
+	 * status override the -EAGAIN that asks for the read to be redone.
+	 */
+	if (rc < 0)
+		GOTO(out, rc);
+
 	/* get the inode from the first cl_page */
 	clpage = oap2cl_page(brw_page2oap(aa->aa_ppga[0]));
 	inode = clpage->cp_inode;

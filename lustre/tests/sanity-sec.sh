@@ -9627,6 +9627,43 @@ test_66d() {
 }
 run_test 66d "EC parity resync covers the last encryption unit"
 
+test_66g() {
+	local testfile=$DIR/$tdir/$tfile
+	local reffile=$TMP/$tfile
+	local diofile=$TMP/$tfile.dio
+	local cksum
+
+	$LCTL get_param mdc.*.import | grep -q client_encryption ||
+		skip "client encryption not supported"
+	mount.lustre --help |& grep -q "test_dummy_encryption:" ||
+		skip "need dummy encryption support"
+
+	stack_trap "cleanup_for_enc_tests $reffile $diofile" EXIT
+	setup_for_enc_tests
+
+	cksum=$($LCTL get_param -n osc.*osc-[^mM]*.checksums | head -n1)
+	stack_trap "$LCTL set_param -n osc.*osc-[^mM]*.checksums=$cksum"
+	$LCTL set_param -n osc.*osc-[^mM]*.checksums=1
+	stack_trap "$LCTL set_param fail_loc=0"
+
+	$LFS setstripe -c 1 -i 0 $testfile || error "setstripe $testfile failed"
+	dd if=/dev/urandom of=$reffile bs=4096 count=3 ||
+		error "dd $reffile failed"
+	cp $reffile $testfile || error "cp $testfile failed"
+
+	cancel_lru_locks osc
+	#define OBD_FAIL_OSC_CHECKSUM_RECEIVE	0x408
+	$LCTL set_param fail_loc=0x80000408
+	cmp $reffile $testfile || error "buffered read of $testfile corrupted"
+
+	$LCTL set_param fail_loc=0x80000408
+	dd if=$testfile of=$diofile bs=12288 count=1 iflag=direct ||
+		error "direct read of $testfile failed"
+	$LCTL set_param fail_loc=0
+	cmp $reffile $diofile || error "direct read of $testfile corrupted"
+}
+run_test 66g "encrypted read with a checksum error gets the right data"
+
 test_67() {
 	$GSS || skip "need GSS"
 
