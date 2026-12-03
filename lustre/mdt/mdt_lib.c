@@ -260,7 +260,7 @@ static int new_init_ucred(struct mdt_thread_info *info, ucred_init_type_t type,
 
 	if (!flvr_is_rootonly(req->rq_flvr.sf_rpc) &&
 	    req->rq_auth_uid != pud->pud_uid) {
-		CDEBUG(D_SEC, "local client %s: auth uid %u while client claims %u:%u/%u:%u\n",
+		CDEBUG(D_SEC, "%s: auth uid %u while client claims %u:%u/%u:%u\n",
 		       libcfs_nidstr(&peernid), req->rq_auth_uid,
 		       pud->pud_uid, pud->pud_gid,
 		       pud->pud_fsuid, pud->pud_fsgid);
@@ -463,6 +463,21 @@ bool allow_client_chgrp(struct mdt_thread_info *info, struct lu_ucred *uc)
 	return false;
 }
 
+/* Is the request signed in the GSS context of a user? */
+static bool mdt_req_from_user_ctx(struct ptlrpc_request *req)
+{
+	return req->rq_auth_gss && !req->rq_auth_usr_root &&
+	       !req->rq_auth_usr_mdt && !req->rq_auth_usr_ost &&
+	       !flvr_is_rootonly(req->rq_flvr.sf_rpc);
+}
+
+/* Should the credentials be built from the user descriptor of the request? */
+static bool mdt_req_use_user_desc(struct ptlrpc_request *req)
+{
+	return req->rq_auth_gss && !req->rq_auth_usr_mdt &&
+	       req->rq_user_desc && !mdt_req_from_user_ctx(req);
+}
+
 int mdt_check_ucred(struct mdt_thread_info *info)
 {
 	struct ptlrpc_request *req = mdt_info_req(info);
@@ -481,7 +496,7 @@ int mdt_check_ucred(struct mdt_thread_info *info)
 	if ((ucred->uc_valid == UCRED_OLD) || (ucred->uc_valid == UCRED_NEW))
 		RETURN(0);
 
-	if (!req->rq_auth_gss || req->rq_auth_usr_mdt || !req->rq_user_desc)
+	if (!mdt_req_use_user_desc(req))
 		RETURN(0);
 
 	/* sanity check: if we use strong authentication, we expect the
@@ -489,7 +504,7 @@ int mdt_check_ucred(struct mdt_thread_info *info)
 	 */
 	if (!flvr_is_rootonly(req->rq_flvr.sf_rpc) &&
 	    req->rq_auth_uid != pud->pud_uid) {
-		CDEBUG(D_SEC, "local client %s: auth uid %u while client claims %u:%u/%u:%u\n",
+		CDEBUG(D_SEC, "%s: auth uid %u while client claims %u:%u/%u:%u\n",
 		       libcfs_nidstr(&peernid), req->rq_auth_uid,
 		       pud->pud_uid, pud->pud_gid,
 		       pud->pud_fsuid, pud->pud_fsgid);
@@ -541,13 +556,94 @@ out:
 	return rc;
 }
 
+/* Bind the ids of a per-user GSS request without a user descriptor to the
+ * context uid, as new_init_ucred() does.
+ */
+static int old_init_ucred_check_auth(struct mdt_thread_info *info,
+				     struct lu_nodemap *nodemap,
+				     ucred_init_type_t type)
+{
+	struct ptlrpc_request *req = mdt_info_req(info);
+	struct lu_ucred *uc = mdt_ucred(info);
+	/* perm.conf is only read by the identity upcall, not get_cache() */
+	struct upcall_cache *cache = info->mti_mdt->mdt_identity_cache;
+	struct md_identity *identity = NULL;
+	uid_t auth_uid = req->rq_auth_uid;
+	__u32 perm;
+
+	if (!mdt_req_from_user_ctx(req))
+		return 0;
+
+	if (req->rq_auth_mapped_uid != (uid_t)-1)
+		auth_uid = req->rq_auth_mapped_uid;
+
+	/* a reint record carries no uid, uc_uid is a copy of the fsuid, so
+	 * only the fsuid can be checked below.
+	 * An id squashed by the nodemap is not checked, the request then
+	 * gets the squash id as from any other client.
+	 */
+	if (type == BODY_INIT && uc->uc_uid != auth_uid &&
+	    !nodemap_id_is_squashed(nodemap, uc->uc_o_uid, NODEMAP_UID,
+				    NODEMAP_CLIENT_TO_FS)) {
+		CDEBUG(D_SEC,
+		       "%s: auth uid %u while client claims %u:%u/%u:%u\n",
+		       libcfs_nidstr(&req->rq_peer.nid), auth_uid,
+		       uc->uc_uid, uc->uc_gid, uc->uc_fsuid, uc->uc_fsgid);
+		return -EACCES;
+	}
+
+	if (uc->uc_fsuid == auth_uid ||
+	    nodemap_id_is_squashed(nodemap, uc->uc_o_fsuid, NODEMAP_UID,
+				   NODEMAP_CLIENT_TO_FS))
+		return 0;
+
+	/* a close without intent only releases an open handle of this export,
+	 * with permission checks skipped (LU-5564), so the fsuid it carries
+	 * does not matter, e.g. after the process changed its fsuid
+	 */
+	if (type == REC_INIT &&
+	    lustre_msg_get_opc(req->rq_reqmsg) == MDS_CLOSE &&
+	    !(info->mti_attr.ma_attr_flags &
+	      (MDS_CLOSE_INTENT | MDS_PCC_ATTACH)))
+		return 0;
+
+	/* setuid attempt: needs CFS_SETUID_PERM of the authenticated uid */
+	if (!is_identity_get_disabled(cache)) {
+		identity = mdt_identity_get(cache, auth_uid, info);
+		if (IS_ERR(identity)) {
+			CDEBUG(D_SEC, "%s: no identity for uid %u: rc = %ld\n",
+			       mdt_obd_name(info->mti_mdt), auth_uid,
+			       PTR_ERR(identity));
+			identity = NULL;
+		}
+	}
+	perm = mdt_identity_get_perm(identity, &req->rq_peer.nid);
+	if (identity)
+		mdt_identity_put(cache, identity);
+
+	if (!(perm & CFS_SETUID_PERM)) {
+		CDEBUG(D_SEC, "mdt blocked setuid attempt (%u -> %u) from %s\n",
+		       auth_uid, uc->uc_fsuid,
+		       libcfs_nidstr(&req->rq_peer.nid));
+		return -EACCES;
+	}
+
+	return 0;
+}
+
 static int old_init_ucred_common(struct mdt_thread_info *info,
-				 struct lu_nodemap *nodemap)
+				 struct lu_nodemap *nodemap,
+				 ucred_init_type_t type)
 {
 	struct ptlrpc_request *req = mdt_info_req(info);
 	struct lu_ucred *uc = mdt_ucred(info);
 	struct mdt_device *mdt = info->mti_mdt;
 	struct md_identity *identity = NULL;
+	int rc;
+
+	rc = old_init_ucred_check_auth(info, nodemap, type);
+	if (rc)
+		RETURN(rc);
 
 	if (nodemap && nodemap->nmf_deny_unknown &&
 	    nodemap_id_is_squashed(nodemap, uc->uc_o_uid, NODEMAP_UID,
@@ -562,8 +658,9 @@ static int old_init_ucred_common(struct mdt_thread_info *info,
 					    uc->uc_fsuid, info);
 		if (IS_ERR(identity)) {
 			if (unlikely(PTR_ERR(identity) == -EREMCHG ||
-				     cap_raised(uc->uc_cap,
-						CAP_DAC_READ_SEARCH))) {
+				     (cap_raised(uc->uc_cap,
+						 CAP_DAC_READ_SEARCH) &&
+				      !mdt_req_from_user_ctx(req)))) {
 				identity = NULL;
 			} else {
 				CDEBUG(D_SEC, "Deny access without identity: uid %u\n",
@@ -679,7 +776,7 @@ static int old_init_ucred(struct mdt_thread_info *info,
 	uc->uc_cap = CAP_EMPTY_SET;
 	compat_set_capability_u32(&uc->uc_cap, body->mbo_capability);
 
-	rc = old_init_ucred_common(info, nodemap);
+	rc = old_init_ucred_common(info, nodemap, BODY_INIT);
 	nodemap_putref(nodemap);
 
 	RETURN(rc);
@@ -712,7 +809,7 @@ static int old_init_ucred_reint(struct mdt_thread_info *info)
 	uc->uc_gid = uc->uc_fsgid;
 	uc->uc_ginfo = NULL;
 
-	rc = old_init_ucred_common(info, nodemap);
+	rc = old_init_ucred_common(info, nodemap, REC_INIT);
 	nodemap_putref(nodemap);
 
 	RETURN(rc);
@@ -729,7 +826,7 @@ int mdt_init_ucred(struct mdt_thread_info *info, struct mdt_body *body)
 
 	mdt_exit_ucred(info);
 
-	if (!req->rq_auth_gss || req->rq_auth_usr_mdt || !req->rq_user_desc)
+	if (!mdt_req_use_user_desc(req))
 		return old_init_ucred(info, body);
 	else
 		return new_init_ucred(info, BODY_INIT, body);
@@ -754,7 +851,7 @@ int mdt_init_ucred_reint(struct mdt_thread_info *info)
 
 	mdt_exit_ucred(info);
 
-	if (!req->rq_auth_gss || req->rq_auth_usr_mdt || !req->rq_user_desc)
+	if (!mdt_req_use_user_desc(req))
 		return old_init_ucred_reint(info);
 	else
 		return new_init_ucred(info, REC_INIT, NULL);

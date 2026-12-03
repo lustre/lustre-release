@@ -2967,11 +2967,15 @@ static int mdt_rmfid(struct tgt_session_info *tsi)
 	rfids = req_capsule_server_get(tsi->tsi_pill, &RMF_FID_ARRAY);
 	LASSERT(rfids);
 
-	mdt_init_ucred(mti, reqbody);
+	rc = mdt_init_ucred(mti, reqbody);
+	if (rc)
+		GOTO(out_ucred, rc);
+
 	for (i = 0; i < nr; i++) {
 		rfids[i] = fids[i];
 		rcs[i] = mdt_rmfid_one(mti, fids + i, reqbody->mbo_ctime);
 	}
+out_ucred:
 	mdt_exit_ucred(mti);
 
 out:
