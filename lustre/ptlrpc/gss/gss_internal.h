@@ -418,7 +418,13 @@ int gssiam_handle_init(struct ptlrpc_request *req, struct gss_svc_reqctx *grctx,
 		       struct obd_device *target, rawobj_t *in_token,
 		       __u32 **secdata, __u32 *seclen);
 int gssiam_install_ctx(struct obd_export *exp, struct ptlrpc_request *req);
+bool gssiam_svc_ctx_is_iam(struct ptlrpc_svc_ctx *ctx);
 #else
+static inline bool gssiam_svc_ctx_is_iam(struct ptlrpc_svc_ctx *ctx)
+{
+	return false;
+}
+
 static inline int gssiam_handle_init(struct ptlrpc_request *req,
 				     struct gss_svc_reqctx *grctx,
 				     struct obd_device *target,

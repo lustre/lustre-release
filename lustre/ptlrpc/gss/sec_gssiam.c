@@ -1182,8 +1182,17 @@ static int gssiam_accept(struct ptlrpc_request *req)
 			}
 
 			rc = gss_svc_accept(&sptlrpc_gssiam_policy, req);
-			if (rc == SECSVC_OK && req->rq_svc_ctx)
-				rc = gssiam_check_nodemap(req);
+			if (rc != SECSVC_OK || !req->rq_svc_ctx)
+				return rc;
+
+			if (!gssiam_svc_ctx_is_iam(req->rq_svc_ctx)) {
+				CERROR("%s: no GSSIAM context: rc = %d\n",
+				       libcfs_nidstr(&req->rq_peer.nid),
+				       -EACCES);
+				return SECSVC_DROP;
+			}
+
+			rc = gssiam_check_nodemap(req);
 
 			return rc;
 		}

@@ -251,6 +251,34 @@ static void gssiam_ctx_install_nodemap(struct gss_svc_reqctx *grctx,
 	nodemap_putref(nodemap);
 }
 
+/**
+ * gssiam_svc_ctx_is_iam() - Check that a service context is a GSSIAM one
+ * @ctx: service context of an incoming request
+ *
+ * The server context cache is shared by all GSS mechanisms, so a context
+ * found by handle is not necessarily one set up by gssiam_handle_init().
+ *
+ * Return: true if @ctx is a GSS context created by the GSSIAM mechanism
+ * and bound to a nodemap, false otherwise (including for the static
+ * Null-framed &gssiam_svc_ctx).
+ */
+bool gssiam_svc_ctx_is_iam(struct ptlrpc_svc_ctx *ctx)
+{
+	struct gss_svc_ctx *gctx;
+
+	/*
+	 * Calling gss_svc_ctx2reqctx() on the 24-byte shared gssiam_svc_ctx
+	 * would calculate an invalid container_of() pointer.
+	 */
+	if (!ctx || gssiam_is_null_svc_ctx(ctx))
+		return false;
+
+	gctx = gss_svc_ctx2reqctx(ctx)->src_ctx;
+
+	return gctx && gctx->gsc_mechctx &&
+	       gctx->gsc_mechctx->mech_type == &gssiam_mech && ctx->sc_nodemap;
+}
+
 /* Install the security context to the export */
 int gssiam_install_ctx(struct obd_export *exp, struct ptlrpc_request *req)
 {
@@ -258,6 +286,9 @@ int gssiam_install_ctx(struct obd_export *exp, struct ptlrpc_request *req)
 	struct gss_rsc *rscp;
 
 	ENTRY;
+
+	if (!req->rq_svc_ctx)
+		RETURN(0);
 
 	/*
 	 * In GSSIAM's Hybrid RPC Model, only handshake (SEC_CTX_INIT) and
@@ -268,18 +299,15 @@ int gssiam_install_ctx(struct obd_export *exp, struct ptlrpc_request *req)
 	 * "Null-framed" here refers to unframed GSSIAM Data/Metadata RPCs (i.e.
 	 * RPCs other than SEC_CTX_INIT & Connect), not the Null security
 	 * flavor.
-	 *
-	 * Calling gss_svc_ctx2reqctx() on the 24-byte shared gssiam_svc_ctx
-	 * would calculate an invalid container_of() pointer and dereference
-	 * random memory in .data when inspecting grctx->src_ctx.
 	 */
-	if (!req->rq_svc_ctx || gssiam_is_null_svc_ctx(req->rq_svc_ctx))
-		RETURN(0);
+	if (!gssiam_svc_ctx_is_iam(req->rq_svc_ctx)) {
+		CERROR("%s: connect from %s without GSSIAM context: rc = %d\n",
+		       exp->exp_obd->obd_name,
+		       libcfs_nidstr(&req->rq_peer.nid), -EACCES);
+		RETURN(-EACCES);
+	}
 
 	grctx = gss_svc_ctx2reqctx(req->rq_svc_ctx);
-	if (!grctx->src_ctx)
-		RETURN(0);
-
 	if (!grctx->src_ctx->gsc_gssiam_nodemap)
 		RETURN(0);
 
