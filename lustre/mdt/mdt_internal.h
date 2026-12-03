@@ -1247,13 +1247,15 @@ extern struct lu_context_key       mdt_thread_key;
 
 /* debug issues helper starts here*/
 static inline int mdt_fail_write(const struct lu_env *env,
-				 struct dt_device *dd, int id)
+				 struct dt_device *dd, u64 id)
 {
 	if (CFS_FAIL_CHECK_ORSET(id, CFS_FAIL_ONCE)) {
-		CERROR(LUSTRE_MDT_NAME": cfs_fail_loc=%x, fail write ops\n",
-		       id);
-		return dt_ro(env, dd);
 		/* We set FAIL_ONCE because we never "un-fail" a device */
+		int rc = dt_ro(env, dd);
+
+		CERROR("%s: cfs_fail_loc=%llx, fail write ops: rc = %d\n",
+		       LUSTRE_MDT_NAME, id, rc);
+		return rc;
 	}
 
 	return 0;

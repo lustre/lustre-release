@@ -1809,7 +1809,7 @@ static int mdd_changelog_user_register(const struct lu_env *env,
 
 	rec->cur_time = (__u32)ktime_get_real_seconds();
 	if (CFS_FAIL_PRECHECK(OBD_FAIL_TIME_IN_CHLOG_USER)) {
-		rec->cur_time -= min(cfs_fail_val, rec->cur_time);
+		rec->cur_time -= min_t(u64, cfs_fail_val, rec->cur_time);
 		spin_lock(&mdd->mdd_cl.mc_user_lock);
 		mdd->mdd_cl.mc_mintime = rec->cur_time;
 		spin_unlock(&mdd->mdd_cl.mc_user_lock);

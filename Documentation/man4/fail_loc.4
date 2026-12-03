@@ -1,4 +1,4 @@
-.TH FAIL_LOC 4 2026-11-29 "Lustre" "Lustre Kernel Interfaces"
+.TH FAIL_LOC 4 2026-12-03 "Lustre" "Lustre Kernel Interfaces"
 .SH NAME
 fail_loc, fail_val, fail_err \- inject failures for debugging and testing
 .SH SYNOPSIS
@@ -87,6 +87,10 @@ some, rand, usr1, fault) or as numbers, for example
 or
 .BR fail_loc=LIBCFS_FAIL_LOC_READ,0x80000000 .
 Only one name, or one number with location bits, can be given.
+The ID read back from
+.B fail_loc
+can also be written as a number, with or without flags, but not
+together with a numbered location.
 Reading
 .B fail_loc
 returns the number, and the console message of a location that fails
@@ -147,6 +151,7 @@ parameter is the argument of the failure location.
 Its meaning depends on the location, for example a delay in seconds,
 a target index, or a value to substitute, and it is the count used by
 the SKIP, SOME and RAND flags.
+A value of \-1 matches any value at a location that compares it.
 The
 .B fail_err
 parameter is the error returned at some specific

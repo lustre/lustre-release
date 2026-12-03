@@ -25,7 +25,7 @@
 unsigned long cfs_fail_loc;
 EXPORT_SYMBOL(cfs_fail_loc);
 
-unsigned int cfs_fail_val;
+u64 cfs_fail_val;
 EXPORT_SYMBOL(cfs_fail_val);
 
 int cfs_fail_err;
@@ -139,7 +139,8 @@ int __cfs_fail_check_set(u64 id, u64 value, int set)
 
 	/* Fail 1/cfs_fail_val times */
 	if (cfs_fail_loc & CFS_FAIL_RAND) {
-		if (cfs_fail_val < 2 || get_random_u32_below(cfs_fail_val) > 0)
+		if (cfs_fail_val < 2 || cfs_fail_val > U32_MAX ||
+		    get_random_u32_below(cfs_fail_val) > 0)
 			return 0;
 	}
 
@@ -151,7 +152,7 @@ int __cfs_fail_check_set(u64 id, u64 value, int set)
 
 	/* check cfs_fail_val... */
 	if (set == CFS_FAIL_LOC_VALUE) {
-		if (cfs_fail_val != -1 && cfs_fail_val != (u32)value)
+		if (cfs_fail_val != -1 && cfs_fail_val != value)
 			return 0;
 	}
 

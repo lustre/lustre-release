@@ -3677,7 +3677,7 @@ int target_pack_pool_reply(struct ptlrpc_request *req)
 }
 
 static int target_send_reply_msg(struct ptlrpc_request *req,
-				 int rc, int fail_id)
+				 int rc, u64 fail_id)
 {
 	if (CFS_FAIL_CHECK_ORSET(fail_id & ~CFS_FAIL_ONCE, CFS_FAIL_ONCE)) {
 		DEBUG_REQ(D_ERROR, req, "dropping reply");
@@ -3702,7 +3702,7 @@ static int target_send_reply_msg(struct ptlrpc_request *req,
 	return ptlrpc_send_reply(req, PTLRPC_REPLY_MAYBE_DIFFICULT);
 }
 
-void target_send_reply(struct ptlrpc_request *req, int rc, int fail_id)
+void target_send_reply(struct ptlrpc_request *req, int rc, u64 fail_id)
 {
 	struct ptlrpc_service_part *svcpt;
 	int netrc;

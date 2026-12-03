@@ -68,7 +68,7 @@ int do_set_info_async(struct obd_import *imp,
 		      size_t vallen, void *val,
 		      struct ptlrpc_request_set *set);
 
-void target_send_reply(struct ptlrpc_request *req, int rc, int fail_id);
+void target_send_reply(struct ptlrpc_request *req, int rc, u64 fail_id);
 
 #define LL_CDEBUG_FOLIO(mask, folio, fmt, arg...)                              \
 	CDEBUG(mask, "folio %p map %p index %lu flags %lx count %u priv %px: " \

@@ -339,7 +339,7 @@ int tgt_statfs_internal(const struct lu_env *env, struct lu_target *lut,
 			int bits = cfs_fail_val;
 
 			if (bits < 9 || bits > 24) {
-				CWARN("%s: ignoring fail_val %u, not a block size shift in [9, 24]: rc = %d\n",
+				CWARN("%s: ignoring fail_val %llu, not a block size shift in [9, 24]: rc = %d\n",
 				      tgt_name(lut), cfs_fail_val, -EINVAL);
 			} else {
 				osfs->os_bsize = 1U << bits;

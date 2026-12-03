@@ -6879,7 +6879,7 @@ static int lod_declare_create(const struct lu_env *env, struct dt_object *dt,
 		ss = lu_site2seq(dt->do_lu.lo_dev->ld_site);
 		if (cfs_fail_index(cfs_fail_val, ss->ss_node_id)) {
 			rc = -EDQUOT;
-			CERROR("%s: Injecting -EDQUOT for directory create on MDT%04x (fail_val=%x): rc = %d\n",
+			CERROR("%s: Injecting -EDQUOT for directory create on MDT%04x (fail_val=%llx): rc = %d\n",
 			       dt->do_lu.lo_dev->ld_obd->obd_name,
 			       ss->ss_node_id, cfs_fail_val, rc);
 			GOTO(out, rc);

@@ -592,7 +592,7 @@ static int tgt_filter_recovery_request(struct ptlrpc_request *req,
  *       -ve: abort immediately with the given error code;
  *         0: send reply with error code in req->rq_status;
  */
-static int tgt_handle_recovery(struct ptlrpc_request *req, int reply_fail_id)
+static int tgt_handle_recovery(struct ptlrpc_request *req, u64 reply_fail_id)
 {
 	int rc;
 
@@ -833,7 +833,7 @@ int tgt_request_handle(struct ptlrpc_request *req)
 	struct lustre_msg	*msg = req->rq_reqmsg;
 	struct tgt_handler	*h;
 	struct lu_target	*tgt;
-	int			 request_fail_id = 0;
+	u64			 request_fail_id = 0;
 	__u32			 opc = lustre_msg_get_opc(msg);
 	struct obd_device	*obd;
 	int			 rc;
@@ -2874,7 +2874,7 @@ static int __tgt_brw_write(struct tgt_session_info *tsi)
 		char fail_ost_name[MAX_OBD_NAME];
 
 		if (cfs_fail_val > 0) {
-			snprintf(fail_ost_name, MAX_OBD_NAME, "OST%04X",
+			snprintf(fail_ost_name, MAX_OBD_NAME, "OST%04llX",
 				 cfs_fail_val - 1);
 
 			if (strstr(obd_name, fail_ost_name))

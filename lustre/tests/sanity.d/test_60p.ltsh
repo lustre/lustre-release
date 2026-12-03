@@ -5,8 +5,9 @@
 #   proc_fail_loc() fails reads of fail_loc with -EIO when the
 #   LIBCFS_FAIL_LOC_READ location is set.  Set it by name, with and
 #   without flags, and check that the ID read back matches fail_loc_id(),
-#   that the console message gives the name, and that malformed values
-#   are rejected.
+#   that the console message gives the name, that malformed values are
+#   rejected, that the ID can be written as a number, and that fail_val
+#   holds a 64-bit value.
 # keywords: [libcfs, fail_loc]
 # duration: 2
 # modifies: [fail_loc]
@@ -50,17 +51,37 @@ test_60p() {
 	((loc == (id | once_failed))) ||
 		error "obd_fail_${name,,}: fail_loc=$loc != $id|once|failed"
 
-	# two names, a name with a numbered location, two numbered locations,
-	# bad characters, an empty token and a name over 64 characters are
-	# all rejected
+	# the ID read back can be written as a number, with flags
+	local num=$(printf "0x%x" $((id | 0x80000000)))
+
+	$LCTL set_param fail_loc=$num || error "set fail_loc=$num failed"
+	$LCTL get_param -n fail_loc && error "read 1 of $num"
+	loc=$($LCTL get_param -n fail_loc) || error "read 2 of $num"
+	((loc == (id | once_failed))) ||
+		error "$num: fail_loc=$loc != $id|once|failed"
+
+	# two names, a name with a numbered location (also in one number),
+	# two numbered locations, bit 63, bad characters, an empty token and
+	# a name over 64 characters are all rejected
 	local long=$(printf "%065d" 0)
+	local both=$(printf "0x%x" $((id | 0x119)))
 	local bad
 
-	for bad in "$name,$name" "$name,0x119" 0x119,0x120 "$name-1" "$name," \
-		   "X$long"; do
+	for bad in "$name,$name" "$name,0x119" $both 0x119,0x120 \
+		   0x8000000000000000 "$name-1" "$name," "X$long"; do
 		$LCTL set_param fail_loc="$bad" &&
 			error "fail_loc=$bad was accepted"
 	done
+
+	# fail_val holds a 64-bit value such as a named ID, and -1 still works
+	local val
+
+	$LCTL set_param fail_val=$id || error "set fail_val=$id failed"
+	val=$($LCTL get_param -n fail_val) || error "read fail_val=$id"
+	((val == id)) || error "fail_val=$val != $id"
+	$LCTL set_param fail_val=-1 || error "set fail_val=-1 failed"
+	val=$($LCTL get_param -n fail_val) || error "read fail_val=-1"
+	((val == -1)) || error "fail_val=$val != -1"
 
 	# numbered locations work as before (0x3fff is not used)
 	$LCTL set_param fail_loc=0x80003fff || error "set fail_loc=0x80003fff"

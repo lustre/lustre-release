@@ -173,8 +173,8 @@ struct lu_target {
 
 	/* supported opcodes and handlers for this target */
 	struct tgt_opc_slice	*lut_slice;
-	__u32			 lut_reply_fail_id;
-	__u32			 lut_request_fail_id;
+	u64			 lut_reply_fail_id;
+	u64			 lut_request_fail_id;
 
 	/* sptlrpc rules */
 	rwlock_t		 lut_sptlrpc_lock;
@@ -349,7 +349,7 @@ struct tgt_session_info {
 	/*
 	 * Additional fail id that can be set by handler.
 	 */
-	int			 tsi_reply_fail_id;
+	u64			 tsi_reply_fail_id;
 	bool			 tsi_preprocessed;
 	/* request JobID */
 	char                    *tsi_jobid;
@@ -460,7 +460,7 @@ struct tgt_handler {
 	/* The name of this handler. */
 	const char		*th_name;
 	/* Fail id, check at the beginning */
-	int			 th_fail_id;
+	u64			 th_fail_id;
 	/* Operation code */
 	__u32			 th_opc;
 	/* Flags in enum tgt_handler_flags */
@@ -589,7 +589,7 @@ void tgt_discard_slc_lock(struct lu_target *lut, struct ldlm_lock *lock);
 int tgt_init(const struct lu_env *env, struct lu_target *lut,
 	     struct obd_device *obd, struct dt_device *dt,
 	     struct tgt_opc_slice *slice,
-	     int request_fail_id, int reply_fail_id);
+	     u64 request_fail_id, u64 reply_fail_id);
 int tgt_failure_domain_read(const struct lu_env *env, struct dt_device *dt,
 			    __u32 *domain);
 int tgt_failure_domain_write(const struct lu_env *env, struct dt_device *dt,

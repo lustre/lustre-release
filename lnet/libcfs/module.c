@@ -182,7 +182,9 @@ static unsigned long cfs_fail_flag(const char *name)
  * Each token is a number, a flag name from cfs_fail_flags[], or the name
  * of a CFS_FAIL_NAMED() location, and the tokens are ORed together, e.g.
  * "0x80000119", "NAME" or "NAME,once".  Only one token may select the
- * location: a name, or a number with CFS_FAIL_MASK_LOC bits.
+ * location: a name, or a number with CFS_FAIL_MASK_LOC bits.  A number
+ * may hold a named ID, as read back from fail_loc, but not together with
+ * a numbered location.
  *
  * Return: 0 on success, -EINVAL for a malformed value, or -EOPNOTSUPP for
  * a name on a 32-bit kernel, whose fail_loc cannot hold a named ID
@@ -205,6 +207,13 @@ static int cfs_fail_loc_parse(char *buf, unsigned long *fail_loc,
 			rc = kstrtoul(tok, 0, &val);
 			if (rc)
 				return rc;
+			/* a number may give a named ID read back from fail_loc,
+			 * but not with a numbered location, nor set bit 63
+			 */
+			if ((val & CFS_FAIL_MASK_NAMED &&
+			     val & CFS_FAIL_MASK_LOC & ~CFS_FAIL_MASK_NAMED) ||
+			    val > (CFS_FAIL_MASK_NAMED | U32_MAX))
+				return -EINVAL;
 		} else {
 			val = cfs_fail_flag(tok);
 			if (val) {
@@ -373,13 +382,17 @@ static int debugfs_dou64(const struct lnet_debugfs_table *table, int write,
 		unsigned long long val;
 		char kbuf[sizeof(val) * 4] = { '\0' };
 
-		if (*lenp > sizeof(kbuf))
+		if (*lenp >= sizeof(kbuf))
 			return -E2BIG;
 
 		if (copy_from_user(kbuf, buffer, *lenp))
 			return -EFAULT;
 
-		rc = kstrtoull(kbuf, 0, &val);
+		/* accept a negative value such as fail_val=-1 (any value) */
+		if (kbuf[0] == '-')
+			rc = kstrtoll(kbuf, 0, (long long *)&val);
+		else
+			rc = kstrtoull(kbuf, 0, &val);
 		if (!rc)
 			*(u64 *)table->data = val;
 		*ppos += *lenp;
@@ -525,9 +538,9 @@ static struct lnet_debugfs_table lnet_table[] = {
 	{
 		.procname	= "fail_val",
 		.data		= &cfs_fail_val,
-		.maxlen		= sizeof(int),
+		.maxlen		= sizeof(cfs_fail_val),
 		.mode		= 0644,
-		.proc_handler	= &debugfs_doint
+		.proc_handler	= &debugfs_dou64
 	},
 	{
 		.procname	= "fail_err",

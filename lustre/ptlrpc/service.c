@@ -2393,7 +2393,7 @@ static int ptlrpc_server_handle_req_in(struct ptlrpc_service_part *svcpt,
 	if (CFS_FAIL_CHECK(OBD_FAIL_PTLRPC_DROP_REQ_OPC) &&
 	    opc == cfs_fail_val) {
 		CERROR("drop incoming rpc opc %u, x%llu\n",
-		       cfs_fail_val, req->rq_xid);
+		       opc, req->rq_xid);
 		goto err_req;
 	}
 
@@ -2659,7 +2659,7 @@ static int ptlrpc_server_handle_request(struct ptlrpc_service_part *svcpt,
 	s64 timediff_usecs;
 	s64 arrived_usecs;
 	__u32 op;
-	int fail_opc = 0;
+	u64 fail_opc = 0;
 	struct obd_device *obd = NULL;
 
 	ENTRY;

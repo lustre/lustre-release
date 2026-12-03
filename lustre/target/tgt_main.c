@@ -396,8 +396,8 @@ EXPORT_SYMBOL(tgt_failure_domain_store);
 
 int tgt_init(const struct lu_env *env, struct lu_target *lut,
 	     struct obd_device *obd, struct dt_device *dt,
-	     struct tgt_opc_slice *slice, int request_fail_id,
-	     int reply_fail_id)
+	     struct tgt_opc_slice *slice, u64 request_fail_id,
+	     u64 reply_fail_id)
 {
 	struct dt_object_format	 dof;
 	struct lu_attr		 attr;

@@ -21,7 +21,7 @@
 #include <linux/libcfs/libcfs_private.h>
 
 extern unsigned long cfs_fail_loc;
-extern unsigned int cfs_fail_val;
+extern u64 cfs_fail_val;
 extern int cfs_fail_err;
 
 extern wait_queue_head_t cfs_race_waitq;
@@ -100,15 +100,18 @@ static inline u64 cfs_fail_named_cached(u64 *cache, const char *name)
  * CFS_FAIL_NAMED() - fail_loc ID of a named failure location
  * @name: location name, a bare token such as LIBCFS_FAIL_LOC_READ
  *
- * Usable as the @id of every CFS_FAIL_* and CFS_RACE* macro, or as the
- * new fail_loc @value of the _RESET macros.  Tests set it with
- * "lctl set_param fail_loc=NAME[,once]".  The ID is a hash of the name,
- * so it needs no central list, and is the same on every node and in every
- * build.  It is computed the first time the site runs with fail_loc set,
- * then cached there.  It is not a constant expression, so it cannot be
- * used in a static initializer or a case label, and it must not be saved
- * for later use, since it is CFS_FAIL_NAMED_NONE until computed.  The ID
- * is above 32 bits, so never pass it through an int or u32.
+ * Usable as the @id of every CFS_FAIL_* and CFS_RACE* macro, as the
+ * @value of CFS_FAIL_CHECK_VALUE(), or as the new fail_loc @value of the
+ * _RESET macros.  The @value of the _ORSET macros holds flags, not a
+ * location.  Tests set it with "lctl set_param fail_loc=NAME[,once]".
+ * The ID is a hash of the name, so it needs no central list, and is the
+ * same on every node and in every build.  It is computed the first time
+ * the site runs with fail_loc set, then cached there.  It is not a
+ * constant expression, so it cannot be used in a static initializer or a
+ * case label.  It is CFS_FAIL_NAMED_NONE until computed, so a copy kept
+ * for longer than the current operation may never match.  The ID is above
+ * 32 bits, so keep it in a u64, as are cfs_fail_val and the fail ID
+ * arguments and fields of the Lustre target code.
  *
  * Return: the fail_loc ID for @name, or CFS_FAIL_NAMED_NONE if not
  * computed yet
@@ -165,7 +168,7 @@ static inline int cfs_fail_check_set_loc(const char *file, const char *func,
  *
  * Returns true if the given index should fail, false otherwise.
  */
-static inline bool cfs_fail_index(unsigned int fail_val, unsigned int index)
+static inline bool cfs_fail_index(u64 fail_val, unsigned int index)
 {
 	if (fail_val == 0)
 		return true; /* fail all */
