@@ -1855,6 +1855,7 @@ int lod_verify_ec_parity_comps(struct lod_object *lo, bool strict)
  * @data_comp: the current data comp.
  * @stripe: striping created
  * @ost_indices: ost indices of striping created
+ * @overstriped: set (never cleared) if an OST was reused for @data_comp
  *
  * This function is used to fill the remaining OSTs for an ec protected
  * data component, data_comp, by reusing OSTs already selected earlier in
@@ -1872,7 +1873,7 @@ static __u32 lod_ec_add_data(const struct lu_env *env, struct lod_object *lo,
 			     __u32 nfound, struct ec_split_comp *sc,
 			     struct lod_layout_component *data_comp,
 			     struct dt_object **stripe,
-			     __u32 *ost_indices)
+			     __u32 *ost_indices, bool *overstriped)
 {
 	int pos, tries;
 	int start, num, i;
@@ -1920,6 +1921,7 @@ static __u32 lod_ec_add_data(const struct lu_env *env, struct lod_object *lo,
 		ost_indices[nfound] = ost_indices[pos];
 		nfound++;
 		tries = 0;
+		*overstriped = true;
 	}
 	return nfound;
 }
@@ -2222,12 +2224,6 @@ repeat_find:
 		atomic_read(&m->lod_ost_descs.ltd_qos.lq_active_gen);
 	up_read(&m->lod_ost_descs.ltd_qos.lq_rw_sem);
 
-	/* If there are enough OSTs, a component with overstriping requested
-	 * will not actually end up overstriped.  The comp should reflect this.
-	 */
-	if (!overstriped)
-		lod_comp->llc_pattern &= ~LOV_PATTERN_OVERSTRIPING;
-
 	/* the only shrink of a -c EC layout, keeping 3/4 of the stripes */
 	if (lod_comp->llc_cstripe_count &&
 	    !(lod_comp->llc_flags & LCME_FL_PARITY) &&
@@ -2294,7 +2290,8 @@ repeat_find:
 		    stripe_idx >= stripe_count_min && want_overstriping)
 			stripe_idx = lod_ec_add_data(env, lo, th, stripe_idx,
 						     sc, lod_comp, stripe,
-						     ost_indices);
+						     ost_indices,
+						     &overstriped);
 
 		if (stripe_idx == stripe_count) {
 			lod_comp->llc_stripe_count = stripe_idx;
@@ -2311,6 +2308,13 @@ repeat_find:
 	     (lod_comp->llc_flags & LCME_FL_PARITY &&
 	      stripe_idx < stripe_count)))
 		rc = -ENOSPC;
+
+	/* If there are enough OSTs, a component with overstriping requested
+	 * will not actually end up overstriped.  The comp should reflect this.
+	 * A failed allocation keeps the flag for the retry, as for QoS.
+	 */
+	if (rc == 0 && !overstriped)
+		lod_comp->llc_pattern &= ~LOV_PATTERN_OVERSTRIPING;
 
 out_pool:
 	if (pool != NULL) {
@@ -3376,7 +3380,8 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 			 * sets until the requested stripe count is met.
 			 */
 			nfound = lod_ec_add_data(env, lo, th, nfound, sc,
-						 lod_comp, stripe, ost_indices);
+						 lod_comp, stripe, ost_indices,
+						 &overstriped);
 		} else {
 			/*
 			 * No overstriping (-c): shrink the EC geometry to

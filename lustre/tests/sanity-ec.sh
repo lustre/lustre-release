@@ -5696,6 +5696,33 @@ verify_raidset_allocation() {
 	return 0
 }
 
+#
+# A component is marked overstriped if and only if an OST holds two of its
+# stripes, so its layout can be copied or recreated from "lfs getstripe".
+#
+verify_comp_overstriped() {
+	local tf=$1
+	local comp_id=$2
+	local nstripes osts nuniq pattern
+
+	# older MDSs dropped the flag of EC data that reused an OST
+	(( MDS1_VERSION >= $(version_code 2.17.62) )) || return 0
+
+	nstripes=$($LFS getstripe -I$comp_id -c $tf) && [[ -n $nstripes ]] ||
+		error "getstripe -I$comp_id -c $tf failed"
+	osts=$(get_osts_by_comp $tf $comp_id 0 $nstripes)
+	nuniq=$(echo $osts | tr ' ' '\n' | sort -u | wc -l)
+	pattern=$($LFS getstripe -I$comp_id -L $tf)
+
+	if (( nuniq < nstripes )); then
+		[[ $pattern =~ overstriped ]] && return 0
+	else
+		[[ ! $pattern =~ overstriped ]] && return 0
+	fi
+	$LFS getstripe -I$comp_id $tf
+	error "$tf comp $comp_id '$pattern': $nstripes stripes, $nuniq OSTs"
+}
+
 test_27d() {
 	(( OSTCOUNT >= 6 )) || skip "needs >= 6 OSTs"
 	enable_ec
@@ -5714,6 +5741,9 @@ test_27d() {
 	# Second raidset are data stripes 4-7 and parity stripes 2-3
 	verify_raidset_allocation $tf 1 4 4 2 2 ||
 	    error "Failed. OST reused within a single raidset"
+
+	verify_comp_overstriped $tf 65537
+	verify_comp_overstriped $tf 131074
 }
 run_test 27d "test raidset OSTs allocations are valid for -C 8 --ec 4+2"
 
@@ -5739,6 +5769,9 @@ test_27e() {
 	# Third raidset are data stripes 5-8 and parity stripes 2-3
 	verify_raidset_allocation $tf 2 9 4 4 2 ||
 	    error "Failed. OST reused within a single raidset"
+
+	verify_comp_overstriped $tf 65537
+	verify_comp_overstriped $tf 131074
 }
 run_test 27e "test raidset OSTs allocations are valid for -C 13 --ec 5+2"
 
@@ -5768,6 +5801,9 @@ test_27f() {
 	# Fourth raidset are data stripes 15-19 and parity stripes 7-8
 	verify_raidset_allocation $tf 3 15 5 6 2 ||
 	    error "Failed. OST reused within a single raidset"
+
+	verify_comp_overstriped $tf 65537
+	verify_comp_overstriped $tf 131074
 }
 run_test 27f "test raidset OSTs allocations are valid for -C 20 --ec 5+2"
 
@@ -5830,6 +5866,16 @@ test_27h() {
 			$LFS getstripe $tf.k1$rr
 			error "rr=$rr: parity of $tf.k1$rr not overstriped"
 		}
+		# a -C data component that reuses OSTs is marked overstriped
+		$LFS setstripe -E -1 -S 1M -C $((nost * 2)) -p $pool \
+			--ec 4+1 $tf.C$rr ||
+			error "setstripe -C $((nost * 2)) --ec 4+1 failed"
+		(( $($LFS getstripe -I65537 -c $tf.C$rr) == nost * 2 )) || {
+			$LFS getstripe $tf.C$rr
+			error "rr=$rr: not $((nost * 2)) data stripes"
+		}
+		verify_comp_overstriped $tf.C$rr 65537
+		verify_comp_overstriped $tf.C$rr 131074
 		# but fail if there are no more OSTs than P
 		$LFS setstripe -E -1 -S 1M -c 2 -p $pool --ec-expert 2+$nost \
 			$tf.p$rr 2>&1 | grep "No space left" ||
