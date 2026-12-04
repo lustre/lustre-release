@@ -56,10 +56,14 @@ Raising
 .B threads_max
 starts no threads; it lets the service add more under load.
 .PP
-Lowering it below the number of threads running makes the threads with
-the highest numbers in each CPU partition stop, each after it has
-handled its current request, so the remaining threads keep contiguous
-numbers.
+Lowering it below the number of threads running does not stop them at
+once.
+In each CPU partition, the thread with the highest number stops the next
+time it wakes up, e.g. to handle a request, then the next highest, so
+the remaining threads keep contiguous numbers.
+On a service with little load, more than
+.B threads_max
+threads may keep running for a long time.
 .SH EXAMPLES
 Let an OSS run up to 512 threads for bulk RPCs:
 .EX

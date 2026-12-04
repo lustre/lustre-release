@@ -863,11 +863,8 @@ struct ptlrpc_service *ptlrpc_register_service(struct ptlrpc_service_conf *conf,
 	       service->srv_name, service->srv_req_portal);
 
 	rc = ptlrpc_start_threads(service);
-	if (rc != 0) {
-		CERROR("Failed to start threads for service %s: %d\n",
-		       service->srv_name, rc);
+	if (rc != 0)
 		GOTO(failed, rc);
-	}
 
 	RETURN(service);
 failed:
@@ -3700,11 +3697,13 @@ static int ptlrpc_start_threads(struct ptlrpc_service *svc)
 
 	ptlrpc_service_for_each_part(svcpt, i, svc) {
 		rc = ptlrpc_svcpt_start_threads(svcpt);
+		/* the caller stops the threads already started, through
+		 * ptlrpc_unregister_service(), once the threads_min file is
+		 * gone and a write to it can no longer start one
+		 */
 		if (rc) {
-			CERROR("%s: cannot start thread %02d_%03d: rc = %d\n",
-			       svc->srv_thread_name, i,
-			       svcpt->scp_nthrs_running, rc);
-			ptlrpc_stop_all_threads(svc);
+			CERROR("%s: cannot start threads on CPT %d: rc = %d\n",
+			       svc->srv_name, svcpt->scp_cpt, rc);
 			RETURN(rc);
 		}
 	}
@@ -3770,8 +3769,8 @@ static int ptlrpc_start_thread(struct ptlrpc_service_part *svcpt, int wait)
 		RETURN(-EAGAIN);
 	}
 
-	/* a thread started from outside the service, e.g. threads_min,
-	 * must not join a partition its threads were already stopped in
+	/* srv_is_stopping is set before the threads are stopped, so a
+	 * thread started now would only exit again
 	 */
 	if (unlikely(svc->srv_is_stopping)) {
 		spin_unlock(&svcpt->scp_lock);

@@ -3433,10 +3433,12 @@ thread_sanity() {
 	lassert 25 "$msg" '(($tmin2 == ($tmin + $nthrs) &&
 			    $tmax2 == ($tmax - $nthrs)))' || return $?
 
-	# a threads_min raised above the running threads starts them at once
+	# a threads_min raised above the running threads starts them at once.
+	# Each CPU partition gets threads_min / ncpts, so round it to a
+	# multiple of ncpts, as a busy partition may run more than another
 	tstarted=$(do_facet $facet \
 		   "$LCTL get_param -n ${paramp}.threads_started")
-	tmin2=$((tstarted + ncpts))
+	tmin2=$(((tstarted / ncpts + 1) * ncpts))
 	if (( $(lustre_version_code $facet) >= $(version_code 2.17.62) &&
 	      tmin2 <= tmax2 )); then
 		do_facet $facet "$LCTL set_param ${paramp}.threads_min=$tmin2"
