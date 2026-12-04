@@ -43118,16 +43118,25 @@ test_901() {
 	local newc
 	local olds
 	local news
+	local srv
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 
-	# some get_param have a bug to handle dot in param name
-	cancel_lru_locks MGC
 	old=$(mount -t lustre | wc -l)
 	# 1 config+sptlrpc
 	# 2 params
 	# 3 nodemap
 	# 4 IR
 	old=$((old * 4))
+	# Servers on this node share the client's MGC and hold their own
+	# locks, so wait for the count held before the cancel instead.
+	srv=$($LCTL dl | awk '$3 ~ /^(mgs|mdt|obdfilter)$/' | wc -l)
+	if (( srv > 0 )); then
+		old=$($LCTL get_param -n 'ldlm.namespaces.MGC*.lock_count')
+		echo "servers share the MGC, wait for $old locks"
+	fi
+
+	# some get_param have a bug to handle dot in param name
+	cancel_lru_locks MGC
 	oldc=0
 	count=0
 	while [ $old -ne $oldc ]; do
