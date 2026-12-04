@@ -11923,7 +11923,8 @@ test_158() {
 		error "MGC dropped the group after the group $wide leads"
 
 	umount_client $MOUNT || error "umount client failed"
-	cleanup || error "cleanup failed"
+	# cleanup() stops only ost1, and setupall started every target
+	stopall || error "stopall failed"
 }
 run_test 158 "MGC keeps a failover NID too wide for a text UUID"
 
