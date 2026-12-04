@@ -2934,7 +2934,9 @@ int nodemap_index_read(struct lu_env *env, struct nm_config_file *ncf,
 
 	dt_read_lock(env, nodemap_idx, 0);
 	version = dt_version_get(env, nodemap_idx);
-	if (rdpg->rp_hash != 0 && ii->ii_version != version) {
+	/* only the first read of a transfer may start at hash 0 unchecked */
+	if ((rdpg->rp_hash != 0 || ii->ii_attrs != NM_READ_CLUSTERS) &&
+	    ii->ii_version != version) {
 		CDEBUG(D_INFO, "nodemap config changed inflight, old %llu, new %llu\n",
 		       ii->ii_version,
 		       version);
@@ -3015,12 +3017,19 @@ int nodemap_get_config_req(struct obd_device *mgs_obd,
 	nodemap_ii.ii_version = rqexp_ted->ted_nodemap_version;
 	nodemap_ii.ii_attrs = body->mcb_nm_cur_pass;
 	nodemap_ii.ii_count = 0;
+	nodemap_ii.ii_hash_end = 0;
 
 	bytes = nodemap_index_read(req->rq_svc_thread->t_env,
 				   obd2obt(mgs_obd)->obt_nodemap_config_file,
 				   &nodemap_ii, &rdpg);
 	if (bytes < 0)
 		GOTO(out, rc = bytes);
+
+	/* claim the end of the config with nothing sent */
+	if (CFS_FAIL_CHECK(OBD_FAIL_MGS_NODEMAP_READ_EMPTY)) {
+		bytes = 0;
+		nodemap_ii.ii_hash_end = II_END_OFF;
+	}
 
 	rqexp_ted->ted_nodemap_version = nodemap_ii.ii_version;
 

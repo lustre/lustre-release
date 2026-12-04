@@ -13535,6 +13535,31 @@ test_93() {
 }
 run_test 93 "incremental RBAC role modifications"
 
+test_94() {
+	nodemap_version_check || return 0
+	(( MGS_VERSION >= $(version_code 2.17.62.63) &&
+	   MDS1_VERSION >= $(version_code 2.17.62.63) &&
+	   OST1_VERSION >= $(version_code 2.17.62.63) )) ||
+		skip "Need servers >= 2.17.62.63 for incomplete nodemap retry"
+	[[ $(facet_active_host mgs) != $(facet_active_host ost1) ]] ||
+		skip "Need OST on a node other than the MGS"
+
+	local nm=nm94
+
+	stack_trap "do_facet mgs $LCTL nodemap_del $nm"
+	#define OBD_FAIL_MGS_NODEMAP_READ_EMPTY	0x912
+	do_facet mgs $LCTL set_param fail_loc=0x80000912
+	stack_trap "do_facet mgs $LCTL set_param fail_loc=0"
+	do_facet mgs $LCTL nodemap_add $nm || error "nodemap_add $nm failed"
+	wait_nm_sync $nm id '' inactive
+
+	local fail_loc=$(do_facet mgs $LCTL get_param -n fail_loc)
+
+	(( fail_loc == 0xc0000912 )) ||
+		error "empty nodemap read not injected, fail_loc=$fail_loc"
+}
+run_test 94 "server retries a nodemap transfer that ends with no default"
+
 clear_client_keyring() {
 	keyctl show | grep lustre | cut -c1-11 | sed -e 's/ //g;' |
 		xargs -IX keyctl unlink X 2>/dev/null || true

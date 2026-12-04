@@ -519,15 +519,14 @@ int mgc_process_nodemap_log(struct obd_device *obd,
 		}
 	}
 
-again:
-	if (config_read_offset == 0) {
-		new_config = nodemap_config_alloc();
-		if (IS_ERR(new_config)) {
-			rc = PTR_ERR(new_config);
-			new_config = NULL;
-			GOTO(out, rc);
-		}
+	new_config = nodemap_config_alloc();
+	if (IS_ERR(new_config)) {
+		rc = PTR_ERR(new_config);
+		new_config = NULL;
+		GOTO(out, rc);
 	}
+
+again:
 	LASSERT(mutex_is_locked(&cld->cld_lock));
 	req = ptlrpc_request_alloc(class_exp2cliimp(cld->cld_mgcexp),
 				   &RQF_MGS_CONFIG_READ);
@@ -637,6 +636,14 @@ out:
 		goto again;
 
 	if (new_config) {
+		/* the MGS always has a default nodemap, so without one the
+		 * transfer was incomplete
+		 */
+		if (rc == 0 && !new_config->nmc_default_nodemap) {
+			rc = -EAGAIN;
+			CWARN("%s: nodemap config from MGS has no default nodemap, retrying: rc = %d\n",
+			      obd->obd_name, rc);
+		}
 		/* recent_nodemap cannot be used after set_active/dealloc */
 		if (rc == 0)
 			nodemap_config_set_active_mgc(new_config);

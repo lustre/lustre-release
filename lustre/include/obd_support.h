@@ -585,6 +585,7 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_MGS_WRITE_TARGET_DELAY	 0x90e
 #define OBD_FAIL_MGC_REG_BEFORE_CONN	 0x90f
 #define OBD_FAIL_MGS_NODEMAP_CLEAR_DELAY 0x911
+#define OBD_FAIL_MGS_NODEMAP_READ_EMPTY	 0x912
 
 #define OBD_FAIL_QUOTA_DQACQ_NET         0xA01
 #define OBD_FAIL_QUOTA_EDQUOT            0xA02
