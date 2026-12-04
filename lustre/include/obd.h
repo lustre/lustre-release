@@ -372,6 +372,8 @@ struct client_obd {
 	 * the transaction has NOT yet committed.
 	 */
 	atomic_long_t		cl_unstable_count;
+	/* latest write transno covered by a reclaim OST_SYNC already sent */
+	atomic64_t		cl_sync_transno;
 	/* Link to osc_shrinker_list */
 	struct list_head	cl_shrink_list;
 

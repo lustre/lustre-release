@@ -58,6 +58,8 @@ struct osc_fsync_args {
 	struct obdo		*fa_oa;
 	obd_enqueue_update_f	fa_upcall;
 	void			*fa_cookie;
+	/* the write a reclaim sync was sent to commit, 0 for any other */
+	__u64			fa_transno;
 };
 
 struct osc_ladvise_args {
@@ -481,10 +483,25 @@ int osc_fallocate_base(struct obd_export *exp, struct obdo *oa,
 }
 EXPORT_SYMBOL(osc_fallocate_base);
 
+/* Raise @v to @transno if it is lower. */
+static void osc_transno_max(atomic64_t *v, __u64 transno)
+{
+	s64 old = atomic64_read(v);
+
+	while (old < (s64)transno) {
+		s64 prev = atomic64_cmpxchg(v, old, transno);
+
+		if (prev == old)
+			break;
+		old = prev;
+	}
+}
+
 static int osc_sync_interpret(const struct lu_env *env,
 			      struct ptlrpc_request *req, void *args, int rc)
 {
 	const char *obd_name = req->rq_import->imp_obd->obd_name;
+	struct client_obd *cli = &req->rq_import->imp_obd->u.cli;
 	struct osc_fsync_args *fa = args;
 	struct ost_body *body;
 	struct cl_attr *attr = &osc_env_info(env)->oti_attr;
@@ -492,6 +509,13 @@ static int osc_sync_interpret(const struct lu_env *env,
 	struct cl_object *obj;
 
 	ENTRY;
+	/* If this sync did not commit the write it was sent for, stop counting
+	 * that write, and the earlier ones, as covered.
+	 */
+	if (READ_ONCE(req->rq_import->imp_peer_committed_transno) <
+	    fa->fa_transno)
+		osc_reclaim_sync_failed(cli, fa->fa_transno);
+
 	if (rc != 0)
 		GOTO(out, rc);
 
@@ -524,7 +548,7 @@ out:
 
 int osc_sync_base(struct osc_object *obj, struct obdo *oa,
 		  obd_enqueue_update_f upcall, void *cookie,
-		  struct ptlrpc_request_set *rqset)
+		  struct ptlrpc_request_set *rqset, __u64 transno)
 {
 	struct obd_export *exp = osc_export(obj);
 	struct ptlrpc_request *req;
@@ -552,6 +576,7 @@ int osc_sync_base(struct osc_object *obj, struct obdo *oa,
 	fa->fa_oa = oa;
 	fa->fa_upcall = upcall;
 	fa->fa_cookie = cookie;
+	fa->fa_transno = transno;
 
 	ptlrpc_set_add_req(rqset, req);
 
@@ -2829,6 +2854,14 @@ static int brw_interpret(const struct lu_env *env,
 		struct obdo *oa = aa->aa_oa;
 		struct cl_attr *attr = &osc_env_info(env)->oti_attr;
 		enum cl_attr_valid valid = 0;
+
+		/* short I/O writes pin no pages, so there is nothing to
+		 * release by committing them
+		 */
+		if (lustre_msg_get_opc(req->rq_reqmsg) == OST_WRITE &&
+		    req->rq_bulk)
+			osc_transno_max(&cl2osc(obj)->oo_write_transno,
+					req->rq_transno);
 
 		cl_object_attr_lock(obj);
 		if (oa->o_valid & OBD_MD_FLBLOCKS) {

@@ -1118,7 +1118,7 @@ int osc_io_write_start(const struct lu_env *env,
 EXPORT_SYMBOL(osc_io_write_start);
 
 int osc_fsync_ost(const struct lu_env *env, struct osc_object *obj,
-		  struct cl_fsync_io *fio)
+		  struct cl_fsync_io *fio, __u64 transno)
 {
 	struct osc_io    *oio   = osc_env_io(env);
 	struct obdo      *oa    = &oio->oi_oa;
@@ -1142,10 +1142,58 @@ int osc_fsync_ost(const struct lu_env *env, struct osc_object *obj,
 
 	init_completion(&cbargs->opc_sync);
 
-	rc = osc_sync_base(obj, oa, osc_async_upcall, cbargs, PTLRPCD_SET);
+	rc = osc_sync_base(obj, oa, osc_async_upcall, cbargs, PTLRPCD_SET,
+			   transno);
+	if (rc)
+		osc_reclaim_sync_failed(osc_cli(obj), transno);
 	RETURN(rc);
 }
 EXPORT_SYMBOL(osc_fsync_ost);
+
+/*
+ * Syncing an object commits every write the target did up to that object's
+ * last one, so it also covers the earlier writes of other objects.  Send a
+ * reclaim sync only if this object has an uncommitted write and no reclaim
+ * sync to the target is still waiting for its commit.
+ *
+ * Return: the transno the sync will cover, which is now counted as covered,
+ * or 0 if no sync is needed.
+ */
+__u64 osc_reclaim_sync_claim(struct osc_object *osc)
+{
+	struct client_obd *cli = osc_cli(osc);
+	struct obd_import *imp = cli->cl_import;
+	__u64 write = atomic64_read(&osc->oo_write_transno);
+	__u64 committed = READ_ONCE(imp->imp_peer_committed_transno);
+	s64 synced;
+
+	do {
+		synced = atomic64_read(&cli->cl_sync_transno);
+		if (write <= committed)
+			return 0;
+		if (synced > committed) {
+			CDEBUG(D_CACHE,
+			       "%s: no reclaim sync for write %llu, %lld in flight, committed %llu\n",
+			       cli_name(cli), write, synced, committed);
+			return 0;
+		}
+	} while (atomic64_cmpxchg(&cli->cl_sync_transno, synced, write) !=
+		 synced);
+
+	CDEBUG(D_CACHE, "%s: reclaim sync for write %llu, committed %llu\n",
+	       cli_name(cli), write, committed);
+	return write;
+}
+EXPORT_SYMBOL(osc_reclaim_sync_claim);
+
+/* The sync for @transno did not commit it: stop counting it as covered. */
+void osc_reclaim_sync_failed(struct client_obd *cli, __u64 transno)
+{
+	if (transno &&
+	    atomic64_cmpxchg(&cli->cl_sync_transno, transno, 0) == transno)
+		CDEBUG(D_CACHE, "%s: reclaim sync for write %llu released\n",
+		       cli_name(cli), transno);
+}
 
 static int osc_io_fsync_start(const struct lu_env *env,
 			      const struct cl_io_slice *slice)
@@ -1156,26 +1204,10 @@ static int osc_io_fsync_start(const struct lu_env *env,
 	struct osc_object *osc = cl2osc(obj);
 	pgoff_t start = fio->fi_start >> PAGE_SHIFT;
 	pgoff_t end = fio->fi_end >> PAGE_SHIFT;
+	__u64 transno = 0;
 	int result = 0;
 
 	ENTRY;
-
-	if (fio->fi_mode == CL_FSYNC_RECLAIM) {
-		struct client_obd *cli = osc_cli(osc);
-
-		if (!atomic_read(&osc->oo_nr_ios) &&
-		    !atomic_read(&osc->oo_nr_writes) &&
-		    !atomic_long_read(&cli->cl_unstable_count)) {
-			/*
-			 * No active I/O, no dirty pages needing to write and
-			 * no unstable pages needing to commit.
-			 */
-			CDEBUG(D_CACHE,
-			       "%s: unstable/dirty counts are both zero\n",
-			       cli_name(cli));
-			RETURN(0);
-		}
-	}
 
 	result = osc_cache_writeback_range(env, osc, start, end, 0,
 					   fio->fi_mode == CL_FSYNC_DISCARD,
@@ -1191,7 +1223,9 @@ static int osc_io_fsync_start(const struct lu_env *env,
 		fio->fi_nr_written += result;
 		result = 0;
 	}
-	if (fio->fi_mode == CL_FSYNC_ALL || fio->fi_mode == CL_FSYNC_RECLAIM) {
+	if (fio->fi_mode == CL_FSYNC_RECLAIM)
+		transno = osc_reclaim_sync_claim(osc);
+	if (fio->fi_mode == CL_FSYNC_ALL || transno) {
 		struct osc_io *oio = cl2osc_io(env, slice);
 		struct osc_async_cbargs *cbargs = &oio->oi_cbarg;
 		int rc;
@@ -1210,7 +1244,7 @@ static int osc_io_fsync_start(const struct lu_env *env,
 				result = rc;
 		}
 
-		rc = osc_fsync_ost(env, osc, fio);
+		rc = osc_fsync_ost(env, osc, fio, transno);
 		/* The RPC is issued unconditionally above, and its completion
 		 * writes into @cbargs, which lives in the session. Record that
 		 * it is in flight whenever it was actually sent -- even if an

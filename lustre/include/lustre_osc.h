@@ -289,6 +289,9 @@ struct osc_object {
 	atomic_t		oo_nr_ios;
 	wait_queue_head_t	oo_io_waitq;
 
+	/** transno of the latest bulk write reply for this object */
+	atomic64_t		oo_write_transno;
+
 	const struct osc_object_operations *oo_obj_ops;
 	bool			oo_initialized;
 };
@@ -663,8 +666,9 @@ int osc_io_read_start(const struct lu_env *env,
 int osc_io_write_start(const struct lu_env *env,
 		       const struct cl_io_slice *slice);
 void osc_io_end(const struct lu_env *env, const struct cl_io_slice *slice);
+__u64 osc_reclaim_sync_claim(struct osc_object *osc);
 int osc_fsync_ost(const struct lu_env *env, struct osc_object *obj,
-		  struct cl_fsync_io *fio);
+		  struct cl_fsync_io *fio, __u64 transno);
 void osc_io_fsync_end(const struct lu_env *env,
 		      const struct cl_io_slice *slice);
 void osc_read_ahead_release(const struct lu_env *env, struct cl_read_ahead *ra);

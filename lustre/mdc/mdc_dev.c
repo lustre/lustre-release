@@ -1211,25 +1211,9 @@ static int mdc_io_fsync_start(const struct lu_env *env,
 	pgoff_t start = 0;
 	pgoff_t end = CL_PAGE_EOF;
 	int result = 0;
+	__u64 transno = 0;
 
 	ENTRY;
-
-	if (fio->fi_mode == CL_FSYNC_RECLAIM) {
-		struct client_obd *cli = osc_cli(osc);
-
-		if (!atomic_read(&osc->oo_nr_ios) &&
-		    !atomic_read(&osc->oo_nr_writes) &&
-		    !atomic_long_read(&cli->cl_unstable_count)) {
-			/*
-			 * No active IO, no dirty pages needing to write and no
-			 * unstable pages needing to commit.
-			 */
-			CDEBUG(D_CACHE,
-			       "%s: dirty/unstable counts are both zero\n",
-			       cli_name(cli));
-			RETURN(0);
-		}
-	}
 
 	/* a MDC lock always covers whole object, do sync for whole
 	 * possible range despite of supplied start/end values, but
@@ -1246,7 +1230,9 @@ static int mdc_io_fsync_start(const struct lu_env *env,
 		fio->fi_nr_written += result;
 		result = 0;
 	}
-	if (fio->fi_mode == CL_FSYNC_ALL || fio->fi_mode == CL_FSYNC_RECLAIM) {
+	if (fio->fi_mode == CL_FSYNC_RECLAIM)
+		transno = osc_reclaim_sync_claim(osc);
+	if (fio->fi_mode == CL_FSYNC_ALL || transno) {
 		struct osc_io *oio = cl2osc_io(env, slice);
 		struct osc_async_cbargs *cbargs = &oio->oi_cbarg;
 		int rc;
@@ -1260,7 +1246,7 @@ static int mdc_io_fsync_start(const struct lu_env *env,
 		 * It is to be added into MDC and avoid the using of
 		 * OST_SYNC at both MDC and MDT.
 		 */
-		rc = osc_fsync_ost(env, osc, fio);
+		rc = osc_fsync_ost(env, osc, fio, transno);
 		if (!rc)
 			cbargs->opc_rpc_sent = 1;
 		if (!result)

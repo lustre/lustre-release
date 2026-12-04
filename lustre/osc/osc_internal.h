@@ -59,9 +59,10 @@ int osc_setattr_async(struct obd_export *exp, struct obdo *oa,
 int osc_fallocate_base(struct obd_export *exp, struct obdo *oa,
 		       obd_enqueue_update_f upcall, void *cookie,
 		       int mode);
+void osc_reclaim_sync_failed(struct client_obd *cli, __u64 transno);
 int osc_sync_base(struct osc_object *obj, struct obdo *oa,
 		  obd_enqueue_update_f upcall, void *cookie,
-		  struct ptlrpc_request_set *rqset);
+		  struct ptlrpc_request_set *rqset, __u64 transno);
 int osc_ladvise_base(struct obd_export *exp, struct obdo *oa,
 		     struct ladvise_hdr *ladvise_hdr,
 		     obd_enqueue_update_f upcall, void *cookie,
