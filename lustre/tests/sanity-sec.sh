@@ -12455,6 +12455,10 @@ test_81a() {
 	(( $MDS1_VERSION >= $(version_code 2.16.58) )) ||
 		need_nm=1
 
+	# A client on a server node connects over 0@lo, so its exports do
+	# not have $client_nid, and banning its NID does not affect it.
+	local_mode && skip "in local mode"
+
 	log $header
 	stack_trap cleanup_local_client_nodemap_with_mounts EXIT
 
