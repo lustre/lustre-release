@@ -5769,7 +5769,9 @@ test_34b() { # LU-13980
 	[[ "$mds1_FSTYPE" == "ldiskfs" ]] || skip "ldiskfs only test"
 
 	check_mount_and_prep # creates $DIR/$tdir on MDT0000
-	stack_trap stopall
+	# restart to drop the in-memory state of the removed object, and
+	# mount again, since later subtests may not mount themselves
+	stack_trap "stopall; setupall"
 
 	# need to create files on OST0000 for "rm" step to be easy
 	$LFS setstripe -i 0 -c 1 $DIR/$tdir/$tfile || error "create $tfile"
