@@ -4370,19 +4370,28 @@ test_190() {
 
 	# 'lfs df -l' must not block on the disconnected targets
 	local out=$TMP/$tfile.out
+	local tries=5
+	local try
 	local pid
 	local i
 
 	stack_trap "rm -f $out"
-	$LFS df -l $MOUNT > $out 2>&1 &
-	pid=$!
-	for ((i = 0; i < 30; i++)); do
-		kill -0 $pid 2> /dev/null || break
+	# statfs results are cached for OBD_STATFS_CACHE_SECONDS, so a target
+	# that went offline just now may still be reported from the cache
+	for ((try = 1; try <= tries; try++)); do
+		$LFS df -l $MOUNT > $out 2>&1 &
+		pid=$!
+		for ((i = 0; i < 30; i++)); do
+			kill -0 $pid 2> /dev/null || break
+			sleep 1
+		done
+		cat $out
+		! kill -0 $pid 2> /dev/null || error "lfs df -l blocked ${i}s"
+		wait $pid || break
+		echo "lfs df -l succeeded on try $try, statfs may be cached"
 		sleep 1
 	done
-	cat $out
-	! kill -0 $pid 2> /dev/null || error "lfs df -l blocked ${i}s"
-	wait $pid && error "lfs df -l succeeded with offline targets"
+	(( try <= tries )) || error "lfs df -l succeeded with offline targets"
 
 	# and must report each of them instead of silently skipping it
 	local tgt
