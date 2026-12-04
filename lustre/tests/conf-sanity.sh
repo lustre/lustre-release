@@ -2511,6 +2511,9 @@ test_43a() {
 	if [[ -z $netmasks ]]; then
 		error "Unable to determine netmasks for ${interfaces[@]}"
 	fi
+	# A client on the MDS node reaches the MDT over 0@lo, so only a
+	# remote client checks the nidmask match on the MDT
+	local_node $(facet_active_host mds1) && netmasks+=" 0@lo"
 
 	test_43a_check_nosquash_nids "$netmasks"
 
