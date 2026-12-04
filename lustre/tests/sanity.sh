@@ -24794,6 +24794,14 @@ test_160a() {
 	changelog_users $SINGLEMDS | grep -q $cl_user ||
 		error "User $cl_user not found in changelog_users"
 
+	# A quick reopen gets an open lock, so its close is not sent to the MDS
+	# and no CLOSE record is written until the lock is cancelled
+	if $LCTL get_param -n llite.*.opencache_threshold_count &> /dev/null
+	then
+		disable_opencache
+		stack_trap "restore_opencache"
+	fi
+
 	mkdir_on_mdt0 $DIR/$tdir
 
 	# change something
