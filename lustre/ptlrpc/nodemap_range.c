@@ -548,9 +548,9 @@ struct lu_nid_range *__range_search(struct nodemap_range_tree *nm_range_tree,
 }
 
 /**
- * range_search_generic() - Search interval tree for a nid within a range
+ * range_search_generic() - Search for the range containing a nid
  * @nm_range_tree: range tree to search
- * @netmask_setup: netmask to search
+ * @netmask_setup: list of ranges with a netmask to search
  * @nid: nid to search for
  *
  * Return:
@@ -561,8 +561,13 @@ static struct lu_nid_range *range_search_generic(
 	struct nodemap_range_tree *nm_range_tree,
 	struct list_head *netmask_setup, struct lnet_nid *nid)
 {
+	/* IPv4 ranges with a netmask are on netmask_setup, not in the tree */
 	if (nid_is_nid4(nid)) {
-		return __range_search(nm_range_tree, nid);
+		struct lu_nid_range *range;
+
+		range = __range_search(nm_range_tree, nid);
+		if (range)
+			return range;
 	}
 
 	if (!list_empty(netmask_setup)) {

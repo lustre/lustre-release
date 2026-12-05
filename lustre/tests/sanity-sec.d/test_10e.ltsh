@@ -1,0 +1,46 @@
+# ---
+# summary: nodemap IPv4 netmask range support
+# jira: LU-14288
+# keywords: [nodemap]
+# duration: 5
+# requires:
+#   mgs_version: 2.17.62
+#   reason: IPv4 netmask ranges in NID lookups
+# modifies: [nodemap]
+# observes: []
+# ...
+
+test_10e() {
+	local nm="nodemap_10e"
+	local mask_range="192.168.10.64/26@tcp12"
+	local nid_range="192.168.20.[1-10]@tcp12"
+	local nid
+	local val
+
+	do_facet mgs $LCTL nodemap_del $nm 2>/dev/null
+	do_facet mgs $LCTL nodemap_add $nm || error "add $nm failed"
+	stack_trap "do_facet mgs $LCTL nodemap_del $nm || true"
+	do_facet mgs $LCTL nodemap_add_range --name $nm --range $mask_range ||
+		error "add range $mask_range to $nm failed"
+	do_facet mgs $LCTL nodemap_add_range --name $nm --range $nid_range ||
+		error "add range $nid_range to $nm failed"
+
+	# first and last NIDs of the netmask, and a NID of the start:end range
+	for nid in 192.168.10.64@tcp12 192.168.10.127@tcp12 \
+		   192.168.20.5@tcp12; do
+		val=$(do_facet mgs $LCTL nodemap_test_nid $nid)
+		[[ "$val" == "$nm" ]] || error "$nid in '$val', not $nm"
+	done
+
+	# just outside the netmask, and inside it on another net
+	for nid in 192.168.10.63@tcp12 192.168.10.128@tcp12 \
+		   192.168.10.100@tcp13; do
+		val=$(do_facet mgs $LCTL nodemap_test_nid $nid)
+		[[ "$val" == "default" ]] || error "$nid in '$val', not default"
+	done
+
+	do_facet mgs $LCTL nodemap_del_range --name $nm --range $mask_range ||
+		error "del range $mask_range from $nm failed"
+	val=$(do_facet mgs $LCTL nodemap_test_nid 192.168.10.100@tcp12)
+	[[ "$val" == "default" ]] || error "deleted range still in '$val'"
+}
