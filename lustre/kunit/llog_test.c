@@ -858,6 +858,86 @@ out_put:
 	RETURN(rc);
 }
 
+/* an open with a bad log ID, or with log ID 0 and no name, fails */
+static int llog_test_6_open_bad_logid(const struct lu_env *env,
+				      struct llog_ctxt *nctxt,
+				      struct lu_fid *fid)
+{
+	struct llog_handle *llh = NULL;
+	struct llog_logid logid;
+	int rc;
+
+	fid_to_logid(fid, &logid);
+	rc = llog_open(env, nctxt, &llh, &logid, NULL, LLOG_OPEN_EXISTS);
+	if (rc == -EPROTO)
+		return 0;
+
+	CERROR("6d: llog_open "DFID": rc = %d, expected %d\n",
+	       PFID(fid), rc, -EPROTO);
+	if (rc == 0) {
+		llog_close(env, llh);
+		rc = -EINVAL;
+	}
+	return rc;
+}
+
+/* reads with a bad log ID fail */
+static int llog_test_6_read_bad_logid(const struct lu_env *env,
+				      struct llog_handle *llh,
+				      struct lu_fid *fid)
+{
+	struct llog_logid saved_id = llh->lgh_id;
+	int rc_next, rc_prev, rc_hdr;
+	__u64 cur_offset = 0;
+	int cur_idx = 0;
+	char *buf;
+
+	OBD_ALLOC(buf, LLOG_MIN_CHUNK_SIZE);
+	if (!buf)
+		return -ENOMEM;
+
+	fid_to_logid(fid, &llh->lgh_id);
+	rc_next = llog_next_block(env, llh, &cur_idx, 1, &cur_offset, buf,
+				  LLOG_MIN_CHUNK_SIZE);
+	rc_prev = llog_prev_block(env, llh, 1, buf, LLOG_MIN_CHUNK_SIZE);
+	rc_hdr = llog_read_header(env, llh, NULL);
+	llh->lgh_id = saved_id;
+	OBD_FREE(buf, LLOG_MIN_CHUNK_SIZE);
+	if (rc_next == -EPROTO && rc_prev == -EPROTO && rc_hdr == -EPROTO)
+		return 0;
+
+	CERROR("6d: read "DFID": next block rc = %d, prev block rc = %d, read header rc = %d, expected %d\n",
+	       PFID(fid), rc_next, rc_prev, rc_hdr, -EPROTO);
+	return -EINVAL;
+}
+
+static int llog_test_6_bad_logid(const struct lu_env *env,
+				 struct llog_ctxt *ctxt,
+				 struct llog_ctxt *nctxt,
+				 struct llog_handle *llh)
+{
+	struct dt_device *dt = ctxt->loc_exp->exp_obd->obd_lvfs_ctxt.dt;
+	struct lu_fid lastid_fid = { .f_seq = FID_SEQ_LLOG_NAME };
+	struct lu_fid zero_fid = { 0 };
+	struct lu_fid root_fid;
+	int rc;
+
+	rc = dt_root_get(env, dt, &root_fid);
+	if (rc) {
+		CERROR("6d: cannot get root FID: rc = %d\n", rc);
+		return rc;
+	}
+
+	rc = llog_test_6_open_bad_logid(env, nctxt, &root_fid);
+	if (!rc)
+		rc = llog_test_6_open_bad_logid(env, nctxt, &zero_fid);
+	if (!rc)
+		rc = llog_test_6_read_bad_logid(env, llh, &root_fid);
+	if (!rc)
+		rc = llog_test_6_read_bad_logid(env, llh, &lastid_fid);
+	return rc;
+}
+
 /* Test client api; open log by name and process */
 static int llog_test_6(const struct lu_env *env, struct obd_device *obd,
 		       char *name)
@@ -927,6 +1007,9 @@ static int llog_test_6(const struct lu_env *env, struct obd_device *obd,
 	rc = verify_handle("6c", llh, plain_counter);
 	if (rc)
 		GOTO(parse_out, rc);
+
+	CWARN("6d: refuse bad log IDs using client API\n");
+	rc = llog_test_6_bad_logid(env, ctxt, nctxt, llh);
 
 parse_out:
 	rc2 = llog_close(env, llh);

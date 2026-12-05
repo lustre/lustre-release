@@ -389,6 +389,29 @@ static inline int llog_get_size(struct llog_handle *loghandle)
 	return 0;
 }
 
+/**
+ * llog_logid_is_valid() - Check that a log ID can be the ID of an llog
+ * @logid: log ID to check
+ *
+ * Llogs of a context without LLOG_CTXT_FLAG_NORMAL_FID are created in the
+ * FID_SEQ_LLOG and FID_SEQ_LLOG_NAME sequences. Llogs created before 2.4
+ * have an IGIF.
+ *
+ * Return: true if @logid can be the ID of an llog
+ */
+static inline bool llog_logid_is_valid(struct llog_logid *logid)
+{
+	struct lu_fid fid;
+
+	logid_to_fid(logid, &fid);
+	/* OID 0 holds the last OID of the sequence */
+	if (fid_is_llog(&fid) || (fid_is_name_llog(&fid) && fid_oid(&fid)))
+		return true;
+
+	/* the OID of an IGIF is the inode generation, 0 means no generation */
+	return fid_is_igif(&fid) && fid_oid(&fid);
+}
+
 static inline struct llog_ctxt *llog_ctxt_get(struct llog_ctxt *ctxt)
 {
 	atomic_inc(&ctxt->loc_refcount);
