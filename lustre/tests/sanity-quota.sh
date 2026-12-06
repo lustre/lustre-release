@@ -1127,9 +1127,26 @@ test_1g() {
 	cancel_lru_locks osc
 	sync; sync_all_data || true
 	sleep 5
-	$RUNAS $DD of=$testfile count=$OSTCOUNT seek=$limit oflag=sync &&
-		quota_error u $TSTUSR \
-			"user write success, but expect EDQUOT"
+
+	# The write above can stop below the pool limit, so keep writing
+	# past the limit until a write is refused (LU-13917).
+	local count=1
+
+	# Direct I/O keeps cached writes from bypassing quota enforcement.
+	while $RUNAS $DD of=$testfile count=1 oflag=direct,sync \
+		seek=$((limit + count - 1)); do
+		((++count < limit / 2)) ||
+			quota_error u $TSTUSR \
+				"user write success, but expect EDQUOT"
+	done
+
+	cancel_lru_locks osc
+	sync; sync_all_data || true
+
+	local blocks=$(stat -c %b $testfile)
+
+	((blocks / 2048 <= limit)) ||
+		quota_error u $TSTUSR "user file is over the limit"
 
 	rm -f $testfile
 	wait_delete_completed || error "wait_delete_completed failed"
