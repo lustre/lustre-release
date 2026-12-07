@@ -10739,6 +10739,11 @@ test_72e() {
 		skip "need non-shared key for this test"
 	fi
 
+	# The MDT sees a client on the MDS node as 0@lo, like the servers'
+	# own connections, so its exports cannot be counted or banned by NID
+	local_node $(facet_active_host mds1) &&
+		skip "client must not be on the MDS node"
+
 	stack_trap cleanup_72e EXIT
 
 	# unmount client completely
@@ -12443,6 +12448,11 @@ test_79() {
 	(( MDS1_VERSION >= $(version_code 2.17.50) )) ||
 		skip "Need MDS version >= 2.17.50 for gss identification"
 
+	# The MDT sees a client on the MDS node as 0@lo, like the servers'
+	# own connections, so its exports cannot be counted or banned by NID
+	local_node $(facet_active_host mds1) &&
+		skip "client must not be on the MDS node"
+
 	do_nodes $(all_mdts_nodes) \
 		$LCTL set_param mdt.*.identity_upcall=NONE
 
@@ -12629,9 +12639,10 @@ test_81a() {
 	(( $MDS1_VERSION >= $(version_code 2.16.58) )) ||
 		need_nm=1
 
-	# A client on a server node connects over 0@lo, so its exports do
-	# not have $client_nid, and banning its NID does not affect it.
-	local_mode && skip "in local mode"
+	# The MDT sees a client on the MDS node as 0@lo, like the servers'
+	# own connections, so its exports cannot be counted or banned by NID
+	local_node $(facet_active_host mds1) &&
+		skip "client must not be on the MDS node"
 
 	log $header
 	stack_trap cleanup_local_client_nodemap_with_mounts EXIT
