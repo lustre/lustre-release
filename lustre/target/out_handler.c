@@ -939,6 +939,10 @@ static bool out_fid_is_remote(const struct lu_env *env, struct dt_device *dt,
 	struct lu_seq_range range = { 0 };
 	struct lu_server_fld *fld;
 
+	/* only LOD sets up remote objects: an OST has none (ost_out) */
+	if (!lu_device_is_md(dt->dd_lu_dev.ld_site->ls_top_dev))
+		return false;
+
 	if (!ss || !fid_is_sane(fid) || fid_is_idif(fid))
 		return false;
 
@@ -949,7 +953,8 @@ static bool out_fid_is_remote(const struct lu_env *env, struct dt_device *dt,
 	if (!fid_seq_in_fldb(fid_seq(fid)) || !fld || !fld->lsf_seq_lookup)
 		return false;
 
-	fld_range_set_type(&range, LU_SEQ_RANGE_MDT);
+	/* an OST FID is not remote: don't fail the lookup for its type */
+	fld_range_set_any(&range);
 	if (fld->lsf_seq_lookup(env, fld, fid_seq(fid), &range) < 0)
 		return false;
 

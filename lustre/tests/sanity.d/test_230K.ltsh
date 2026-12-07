@@ -1,0 +1,45 @@
+# ---
+# summary: dir migration does not make OSTs log FLD lookup errors
+# jira: LU-20808
+# description: >
+#   When a directory migrates to another MDT, the MDT rewrites the
+#   filter_fid of the OST objects of its files with OUT updates.  The
+#   OST asked the FLD whether each FID was on another MDT, for an MDT
+#   range, which failed with -EIO and a console error for every object.
+#   The error was not returned, so the migration worked: look for the
+#   console error in the server debug logs.
+# keywords: [target, fld, ost, dne, migrate]
+# duration: 10
+# requires:
+#   mdtcount: 2
+#   ost1_version: 2.17.63
+#   reason: OUT looked up the FLD for an MDT range on the OST
+# modifies: [debug]
+# observes: [debug_log]
+# ...
+
+test_230K() {
+	local nfiles=10
+	local nodes=$(all_server_nodes)
+	local i
+
+	test_mkdir -c 1 -i 0 $DIR/$tdir || error "mkdir $tdir failed"
+	# every file has an object on every OST
+	for ((i = 0; i < nfiles; i++)); do
+		$LFS setstripe -c -1 $DIR/$tdir/$tfile.$i ||
+			error "setstripe $tfile.$i failed"
+	done
+
+	# the debug logs of the servers hold the errors of the migration only
+	do_nodes $nodes $LCTL clear
+	$LFS migrate -m 1 $DIR/$tdir || error "migrate $tdir to MDT1 failed"
+
+	local mdt=$($LFS getdirstripe -i $DIR/$tdir)
+
+	(( mdt == 1 )) || error "$tdir is on MDT$mdt, expected MDT1"
+
+	local errs=$(do_nodes $nodes $LCTL dk |
+		     grep -c "does not match requested flag")
+
+	(( errs == 0 )) || error "$errs FLD lookups failed for the range type"
+}
