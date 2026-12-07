@@ -1,0 +1,70 @@
+# ---
+# summary: mirror delete and split keep the DoM data of other mirrors
+# jira: LU-21462
+# description: >
+#   All DoM components of a file share the data in its MDT inode.
+#   Deleting one of two DoM mirrors used to punch that data, and
+#   splitting a DoM mirror to a separate file gave the new file none
+#   of it.  Check that a delete keeps the data and that the split is
+#   refused.
+# keywords: [mdd, lfs, flr, dom]
+# duration: 5
+# requires:
+#   mds1_version: 2.17.62.165
+#   reason: DoM data kept on mirror delete
+# modifies: []
+# observes: []
+# ...
+
+test_44o() {
+	local tf=$DIR/$tdir/$tfile
+	local src=$TMP/$tfile.src
+	local layout="-N -E 1M -L mdt -E eof -N -E 1M -L mdt -E eof"
+
+	test_mkdir $DIR/$tdir || error "mkdir $tdir failed"
+	stack_trap "rm -rf $DIR/$tdir"
+	stack_trap "rm -f $src"
+	dd if=/dev/urandom of=$src bs=1M count=2 status=none ||
+		error "dd $src failed"
+
+	# deleting either DoM mirror must keep the data of the other
+	for id in 1 2; do
+		$LFS mirror create $layout $tf-$id ||
+			error "create $tf-$id failed"
+		dd if=$src of=$tf-$id bs=1M conv=notrunc status=none ||
+			error "dd $tf-$id failed"
+		$LFS mirror resync $tf-$id || error "resync $tf-$id failed"
+		$LFS mirror verify $tf-$id || error "verify $tf-$id failed"
+		$LFS mirror delete --mirror-id $id $tf-$id ||
+			error "delete mirror $id of $tf-$id failed"
+		cancel_lru_locks mdc
+		cancel_lru_locks osc
+		cmp $src $tf-$id || error "delete mirror $id changed $tf-$id"
+	done
+
+	# the only DoM mirror goes away, the data stays in the OST mirror
+	$LFS mirror create -N -E 1M -L mdt -E eof -N -E eof $tf-ost ||
+		error "create $tf-ost failed"
+	dd if=$src of=$tf-ost bs=1M conv=notrunc status=none ||
+		error "dd $tf-ost failed"
+	$LFS mirror resync $tf-ost || error "resync $tf-ost failed"
+	$LFS mirror delete --mirror-id 1 $tf-ost ||
+		error "delete DoM mirror of $tf-ost failed"
+	verify_mirror_count $tf-ost 1
+	cancel_lru_locks mdc
+	cancel_lru_locks osc
+	cmp $src $tf-ost || error "delete DoM mirror changed $tf-ost"
+
+	# a DoM mirror split to a separate file would get none of the data
+	$LFS mirror create $layout $tf || error "create $tf failed"
+	dd if=$src of=$tf bs=1M conv=notrunc status=none ||
+		error "dd $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+	$LFS mirror split --mirror-id 2 -f $tf.split $tf &&
+		error "split of DoM mirror to $tf.split succeeded"
+	[[ ! -e $tf.split ]] || error "failed split left $tf.split"
+	verify_mirror_count $tf 2
+	cancel_lru_locks mdc
+	cancel_lru_locks osc
+	cmp $src $tf || error "failed split changed $tf"
+}

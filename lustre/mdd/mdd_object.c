@@ -1393,6 +1393,40 @@ static inline __u64 mdd_lmm_dom_size(void *buf)
 	return 0;
 }
 
+/* each mirror can start with a DoM component, not only the first one */
+static bool mdd_lmm_has_dom(const struct lu_buf *buf)
+{
+	struct lov_comp_md_v1 *lcm = buf->lb_buf;
+	struct lov_mds_md *v1;
+	__u32 off;
+	int count;
+	int i;
+
+	if (!lcm || buf->lb_len < sizeof(*lcm) ||
+	    le32_to_cpu(lcm->lcm_magic) != LOV_MAGIC_COMP_V1)
+		return false;
+
+	count = le16_to_cpu(lcm->lcm_entry_count);
+	/* without mirrors only the first component can be DoM */
+	if (!lcm->lcm_mirror_count)
+		count = min(count, 1);
+
+	for (i = 0; i < count; i++) {
+		if (offsetof(typeof(*lcm), lcm_entries[i + 1]) > buf->lb_len)
+			break;
+		off = le32_to_cpu(lcm->lcm_entries[i].lcme_offset);
+		if (off + sizeof(*v1) > buf->lb_len)
+			continue;
+		v1 = (struct lov_mds_md *)((char *)lcm + off);
+		if (le32_to_cpu(v1->lmm_magic) == LOV_MAGIC_FOREIGN)
+			continue;
+		if (lov_pattern(le32_to_cpu(v1->lmm_pattern)) & LOV_PATTERN_MDT)
+			return true;
+	}
+
+	return false;
+}
+
 /* set attr and LOV EA at once, return updated attr */
 int mdd_attr_set(const struct lu_env *env, struct md_object *obj,
 		 const struct md_attr *ma)
@@ -2232,7 +2266,7 @@ static int mdd_xattr_split(const struct lu_env *env, struct md_object *md_obj,
 	struct lov_comp_md_v1 *lcm;
 	struct thandle *handle;
 	int rc;
-	bool dom_stripe = false;
+	bool drop_dom = false;
 	int retried = 0;
 
 	ENTRY;
@@ -2278,7 +2312,23 @@ retry:
 	 * splitted mirror
 	 */
 
-	dom_stripe = mdd_lmm_dom_size(buf_vic->lb_buf) > 0;
+	/* All DoM components of a file share the data in its MDT inode. A
+	 * victim that keeps a DoM mirror would get none of that data, and the
+	 * data can be dropped only when no remaining mirror has DoM.
+	 */
+	drop_dom = false;
+	if (mdd_lmm_has_dom(buf_vic)) {
+		if (vic && !mdd_is_volatile_obj(vic)) {
+			rc = -EOPNOTSUPP;
+			CDEBUG(D_LAYOUT,
+			       "%s: cannot split DoM mirror %u of "DFID" to "DFID": rc = %d\n",
+			       mdd_obj_dev_name(obj), mrd->mrd_mirror_id,
+			       PFID(mdd_object_fid(obj)),
+			       PFID(mdd_object_fid(vic)), rc);
+			GOTO(stop, rc);
+		}
+		drop_dom = !mdd_lmm_has_dom(buf);
+	}
 
 	if (vic) {
 		/**
@@ -2377,7 +2427,7 @@ stop:
 	rc = mdd_trans_stop(env, mdd, rc, handle);
 
 	/* Truncate local DOM data if all went well */
-	if (!rc && dom_stripe)
+	if (!rc && drop_dom)
 		mdd_dom_fixup(env, mdd, obj, NULL);
 
 	lu_buf_free(buf_save);

@@ -65,6 +65,14 @@ alone. No warning is printed while another data mirror remains, and
 .B --no-warn
 suppresses it entirely.
 .P
+A mirror with a Data-on-MDT (DoM) component cannot be split to a file of its
+own either, since the DoM data stays with
+.IR MIRRORED_FILE .
+Remove it with
+.B -d
+or
+.BR "lfs mirror delete" .
+.P
 If the original
 .I MIRRORED_FILE
 is not a mirrored file, then the command will return an error.

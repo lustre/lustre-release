@@ -3388,6 +3388,29 @@ static int find_mirror_id(struct llapi_layout *layout, void *cbdata)
 	return LLAPI_LAYOUT_ITER_CONT;
 }
 
+static int find_mirror_dom(struct llapi_layout *layout, void *cbdata)
+{
+	uint64_t pattern;
+	uint32_t id;
+	int rc;
+
+	rc = llapi_layout_mirror_id_get(layout, &id);
+	if (rc < 0)
+		return rc;
+
+	if ((__u16)id != *(__u16 *)cbdata)
+		return LLAPI_LAYOUT_ITER_CONT;
+
+	rc = llapi_layout_pattern_get(layout, &pattern);
+	if (rc < 0)
+		return rc;
+
+	if (pattern == LLAPI_LAYOUT_MDT)
+		return LLAPI_LAYOUT_ITER_STOP;
+
+	return LLAPI_LAYOUT_ITER_CONT;
+}
+
 static int find_comp_id(struct llapi_layout *layout, void *cbdata)
 {
 	uint32_t id;
@@ -3814,6 +3837,28 @@ static int mirror_split(const char *fname, __u32 id, const char *pool,
 			progname, mirror_id, fname);
 		rc = -EINVAL;
 		goto free_layout;
+	}
+
+	/* A DoM component keeps its data in the source's MDT inode, which a
+	 * separate victim file cannot take over.
+	 */
+	if (!(mflags & MF_DESTROY)) {
+		__u16 mid = mirror_id;
+
+		rc = llapi_layout_comp_iterate(layout, find_mirror_dom, &mid);
+		if (rc == LLAPI_LAYOUT_ITER_STOP) {
+			fprintf(stderr,
+				"error %s: cannot split DoM mirror %u from '%s' to a separate file, use 'lfs mirror delete' to remove it\n",
+				progname, mirror_id, fname);
+			rc = -EOPNOTSUPP;
+			goto free_layout;
+		}
+		if (rc < 0) {
+			fprintf(stderr,
+				"error %s: failed to iterate layout of '%s'\n",
+				progname, fname);
+			goto free_layout;
+		}
 	}
 
 	if (!victim_file && mflags & MF_DESTROY)
