@@ -48,8 +48,14 @@ Provides: kernel-devel-lustre = %{KVRA}%{?1:.%{1}}\\' \
 		fatal 1 "Error while editing SPECS/$SPEC_NAME"
 }
 
+# RHEL 9.8 sources and certificates come from the Rocky Linux 9.8 vault
+ROCKY_VAULT="https://dl.rockylinux.org/vault/rocky/9.8"
+ROCKY_SB_CERTS_RPM="rocky-sb-certs-9.8-1.2.el9.noarch.rpm"
+
 patch_spec() {
 	local buildid="$1"
+
+	unpack_rocky_sb_certs $ROCKY_SB_CERTS_RPM "$ROCKY_VAULT/CRB"
 
 	# the el9 .spec file requires patch names to begin with "patch-3."
 	# so rename the lustre patch from lbuild to one the .spec will like
@@ -95,12 +101,31 @@ find_linux_rpm-rhel9() {
 
 kernel_srpm_location() {
 	local base_os="http://mirror.stream.centos.org/9-stream/BaseOS"
+	local rocky="$ROCKY_VAULT/BaseOS"
+
+	case $lnxrel in
+		*el9_8)
+			# RHEL 9.8 sources are not on mirror.stream.centos.org
+			echo "$rocky/source/tree/Packages/k/"
+			return
+			;;
+		*) ;;
+	esac
 
 	echo "$base_os/source/tree/Packages/"
 }
 
 kernel_debuginfo_location() {
 	local base_os="http://mirror.stream.centos.org/9-stream/BaseOS"
+	local rocky="$ROCKY_VAULT/BaseOS"
+
+	case $lnxrel in
+		*el9_8)
+			echo "$rocky/$TARGET_ARCH/debug/tree/Packages/k/"
+			return
+			;;
+		*) ;;
+	esac
 
 	echo "$base_os/$TARGET_ARCH/debug/tree/Packages/"
 }

@@ -53,6 +53,59 @@ Provides: kernel-devel-lustre = %{KVRA}%{?1:.%{1}}\\' \
 
 }
 
+# Rocky Linux kernel specs read the DUP, kpatch, NVIDIA, IMA and secure
+# boot certificates from the rocky-sb-certs package on the build host,
+# which lbuild does not install.
+#
+# unpack_rocky_sb_certs - use rocky-sb-certs from SOURCES, not the host
+# @1: rocky-sb-certs RPM file name
+# @2: URL of the repository holding it, e.g. .../vault/rocky/9.8/CRB
+#
+# Download the package, copy its certificates into SOURCES, add a
+# SourceNNNN line for each so they are also packaged into the kernel
+# SRPM, and point the spec at the copies.  Do nothing for a spec that
+# does not use rocky-sb-certs.
+unpack_rocky_sb_certs() {
+	local url="$2/$TARGET_ARCH/os/Packages/r"
+	local rpm="$KERNELDIR/$1"
+	local dir="$TOPDIR/sb-certs"
+	local num=9000
+	local cert name
+
+	grep -q 'pki/sb-certs/kernel-dup1' SPECS/$SPEC_NAME || return 0
+	awk -F: -v n=$num '/^Source[0-9]+:/ && substr($1, 7) + 0 >= n {
+		exit 1 }' SPECS/$SPEC_NAME ||
+		fatal 1 "Source$num and up already used in SPECS/$SPEC_NAME"
+
+	download_file "$url/$1" "$rpm" false ||
+		fatal 1 "Could not download $1"
+
+	# patch_spec() runs in a subshell, which does not run exit traps,
+	# so unpack under TOPDIR and clear what an earlier failure left
+	rm -rf "$dir" && mkdir "$dir" ||
+		fatal 1 "Could not create $dir"
+	rpm2cpio "$rpm" | (cd "$dir" && cpio -id --quiet) ||
+		fatal 1 "Could not unpack $rpm"
+
+	# Some certificates are symlinks to other files in the package
+	for cert in "$dir"/usr/share/pki/sb-certs/*; do
+		[[ -f "$cert" ]] || continue
+		name="sb-certs-${cert##*/}"
+		cp -L "$cert" "$TOPDIR/SOURCES/$name" ||
+			fatal 1 "Could not copy $cert to SOURCES"
+		echo "Source$num: $name"
+		num=$((num + 1))
+	done > "$dir/sources"
+	[[ -s "$dir/sources" ]] || fatal 1 "No certificates found in $rpm"
+
+	sed -i -e "/^Source0:/r $dir/sources" \
+	       -e 's|%{_datadir}/pki/sb-certs/|%{_sourcedir}/sb-certs-|g' \
+		SPECS/$SPEC_NAME ||
+		fatal 1 "Error while editing SPECS/$SPEC_NAME"
+
+	rm -rf "$dir"
+}
+
 prepare_and_build_srpm() {
 
 	pushd $TOPDIR >/dev/null
