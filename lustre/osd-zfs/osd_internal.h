@@ -776,6 +776,8 @@ int __osd_sa_xattr_update(const struct lu_env *env, struct osd_object *obj,
 			  struct osd_thandle *oh);
 int __osd_xattr_load(struct osd_device *osd, sa_handle_t *hdl,
 		     nvlist_t **sa);
+int __osd_xattr_load_unlocked(struct osd_device *osd, sa_handle_t *hdl,
+			      nvlist_t **sa);
 int __osd_xattr_get_large(const struct lu_env *env, struct osd_device *osd,
 			  uint64_t xattr, struct lu_buf *buf,
 			  const char *name, int *sizep);

@@ -70,6 +70,66 @@ out_sa:
 	return rc;
 }
 
+/* sa_lookup() copies the current size of the SA, whatever @size is */
+static int osd_sa_lookup_bounded(sa_handle_t *hdl, sa_attr_type_t attr,
+				 void *buf, int size)
+{
+	struct iovec iov = { .iov_base = buf, .iov_len = size };
+	zfs_uio_t uio;
+
+	zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE, size, 0);
+	return -sa_lookup_uio(hdl, attr, &uio);
+}
+
+/**
+ * __osd_xattr_load_unlocked() - load the xattrs of an object that is not locked
+ * @osd: OSD device
+ * @hdl: SA handle of the object
+ * @sa: nvlist of the xattrs [out]
+ *
+ * Like __osd_xattr_load(), but a writer can change the SA after sa_size(),
+ * so copy at most the size read and check that it did not change.
+ *
+ * Return: 0 on success, -EAGAIN if the SA changed, other negative errno
+ */
+int __osd_xattr_load_unlocked(struct osd_device *osd, sa_handle_t *hdl,
+			      nvlist_t **sa)
+{
+	int size, size2;
+	char *buf;
+	int rc;
+
+	rc = -sa_size(hdl, SA_ZPL_DXATTR(osd), &size);
+	if (rc) {
+		if (rc == -ENOENT)
+			rc = -nvlist_alloc(sa, NV_UNIQUE_NAME, KM_SLEEP);
+		return rc;
+	}
+
+	/* as if a writer grew the SA after sa_size() */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(OSD_XATTR_GROW)) && size > 8)
+		size -= 8;
+
+	buf = zio_buf_alloc(size);
+	if (!buf)
+		return -ENOMEM;
+
+	rc = osd_sa_lookup_bounded(hdl, SA_ZPL_DXATTR(osd), buf, size);
+	if (rc == 0) {
+		rc = -sa_size(hdl, SA_ZPL_DXATTR(osd), &size2);
+		if (rc == 0 && size2 != size)
+			rc = -EAGAIN;
+	}
+	/* the SA was removed after sa_size() */
+	if (rc == -ENOENT)
+		rc = -EAGAIN;
+	if (rc == 0)
+		rc = -nvlist_unpack(buf, size, sa, KM_SLEEP);
+	zio_buf_free(buf, size);
+
+	return rc;
+}
+
 static inline int __osd_xattr_cache(struct osd_object *obj)
 {
 	LASSERT(obj->oo_sa_hdl);

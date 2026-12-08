@@ -1,0 +1,50 @@
+# ---
+# summary: LFSCK survives xattrs growing during a lockless osd-zfs read
+# jira: LU-21485
+# description: >
+#   osd-zfs reads the xattr SA of an object by object number without a lock.
+#   sa_lookup() copied the current size of the SA, so if a writer grew it
+#   after sa_size(), the copy overran the buffer, or nvlist_unpack() failed
+#   with -EFAULT and the scan failed.  Make one such read see a size 8 bytes
+#   short and check that LFSCK and OI scrub still complete.
+# keywords: [osd-zfs, lfsck, scrub]
+# requires:
+#   mds1_fstype: [zfs]
+#   mds1_version: 2.17.63.1
+#   reason: bounded lockless xattr read
+# modifies: [fail_loc]
+# observes: []
+# ...
+
+test_2i() {
+	check_mount_and_prep
+	createmany -o $DIR/$tdir/f 100 || error "(1) createmany failed"
+
+	# make the next lockless xattr read see a size 8 bytes short
+	do_facet mds1 $LCTL set_param fail_loc=OSD_XATTR_GROW,once ||
+		error "(2) set fail_loc failed"
+
+	$START_NAMESPACE -r -n || error "(3) dry-run LFSCK start failed"
+	wait_update_facet mds1 "$LCTL get_param -n \
+		mdd.${MDT_DEV}.lfsck_namespace |
+		awk '/^status/ { print \\\$2 }'" "completed" 32 || {
+		$SHOW_NAMESPACE
+		error "(4) dry-run did not complete"
+	}
+
+	local hit=$(do_facet mds1 $LCTL get_param -n fail_loc)
+
+	(( hit & 0x40000000 )) || error "(5) fault point not hit: $hit"
+
+	# OI scrub also reads by object number and may hit the fault first
+	local scrub=$(do_facet mds1 $LCTL get_param -n \
+		osd-*.$(facet_svc mds1).oi_scrub |
+		awk '/^status/ { s = $2 } /^failed/ { f = $2 }
+		     END { print s, f }')
+
+	[[ "$scrub" == "completed 0" ]] || error "(6) OI scrub: $scrub"
+
+	local failed=$($SHOW_NAMESPACE | awk '/^failed_phase1/ { print $2 }')
+
+	(( failed == 0 )) || error "(7) dry-run failed on $failed objects"
+}

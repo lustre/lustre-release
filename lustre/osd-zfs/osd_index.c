@@ -192,12 +192,16 @@ static inline void osd_it_append_attrs(struct lu_dirent *ent, __u32 attr,
 	ent->lde_attrs = cpu_to_le32(ent->lde_attrs);
 }
 
+#define OSD_XATTR_LOAD_RETRIES	5
+
 int __osd_xattr_load_by_oid(struct osd_device *osd, uint64_t oid, nvlist_t **sa)
 {
 	sa_handle_t *hdl;
 	dmu_buf_t *db;
+	int retry = 0;
 	int rc;
 
+again:
 	rc = -dmu_bonus_hold(osd->od_os, oid, osd_obj_tag, &db);
 	if (rc < 0) {
 		CERROR("%s: can't get bonus, rc = %d\n", osd->od_svname, rc);
@@ -210,9 +214,13 @@ int __osd_xattr_load_by_oid(struct osd_device *osd, uint64_t oid, nvlist_t **sa)
 		return rc;
 	}
 
-	rc = __osd_xattr_load(osd, hdl, sa);
+	rc = __osd_xattr_load_unlocked(osd, hdl, sa);
 
 	sa_handle_destroy(hdl);
+
+	/* the SA may have changed, and a new handle rereads its layout */
+	if (rc && ++retry < OSD_XATTR_LOAD_RETRIES)
+		goto again;
 
 	return rc;
 }
