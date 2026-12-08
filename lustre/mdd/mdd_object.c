@@ -692,6 +692,46 @@ static bool mdd_attr_protected_valid(unsigned long attr_flags, __u32 obj_flags,
 }
 
 /**
+ * mdd_force_setid_strip() - check a forced setid strip by a non-owner
+ * @env: execution environment
+ * @obj: object whose mode is changed
+ * @oattr: current object attributes
+ * @la: requested attributes, with LA_KILL_SUID/SGID already applied
+ * @attr_flags: request attribute flags (ma_attr_flags)
+ *
+ * A write or truncate by a user that is not the owner of a regular file
+ * clears its setuid/setgid bits with ATTR_FORCE (MDS_PERM_BYPASS).  Allow
+ * that mode change without the owner check only if it clears nothing but
+ * those bits, and the caller can write the file.  A write through a file
+ * descriptor opened before the caller lost write access is refused.
+ *
+ * Return: %true if the mode change is such a setid strip.
+ */
+static bool mdd_force_setid_strip(const struct lu_env *env,
+				  struct mdd_object *obj,
+				  const struct lu_attr *oattr,
+				  const struct lu_attr *la,
+				  unsigned long attr_flags)
+{
+	__u32 old_mode = oattr->la_mode;
+	__u32 new_mode = la->la_mode;
+
+	if (!(attr_flags & MDS_PERM_BYPASS) || !S_ISREG(old_mode))
+		return false;
+
+	if (new_mode == (umode_t)-1)
+		new_mode = old_mode;
+
+	/* only S_ISUID/S_ISGID may change, and only be cleared */
+	if ((old_mode ^ new_mode) & S_IALLUGO & ~(S_ISUID | S_ISGID))
+		return false;
+	if (new_mode & ~old_mode & (S_ISUID | S_ISGID))
+		return false;
+
+	return mdd_permission_internal(env, obj, oattr, MAY_WRITE) == 0;
+}
+
+/**
  * mdd_fix_attr() - adjust file attributes
  * @env: execution environment
  * @obj: metadata object which attributes are adjusted/fixed
@@ -815,6 +855,20 @@ static int mdd_fix_attr(const struct lu_env *env, struct mdd_object *obj,
 		}
 	}
 
+	/* A forced setid strip by a non-owner only clears bits in the
+	 * current mode, which the client may have cached stale.
+	 */
+	if ((flags & MDS_PERM_BYPASS) && (la->la_valid & LA_MODE) &&
+	    (la->la_valid & (LA_KILL_SUID | LA_KILL_SGID)) &&
+	    uc->uc_fsuid != oattr->la_uid &&
+	    !cap_raised(uc->uc_cap, CAP_FOWNER)) {
+		la->la_mode = oattr->la_mode;
+		if (la->la_valid & LA_KILL_SUID)
+			la->la_mode &= ~S_ISUID;
+		if (la->la_valid & LA_KILL_SGID)
+			la->la_mode &= ~S_ISGID;
+	}
+
 	if (!mdd_attr_protected_valid(flags, oattr->la_flags, oattr->la_mode,
 				      la->la_mode, la->la_valid))
 		RETURN(-EPERM);
@@ -858,9 +912,9 @@ static int mdd_fix_attr(const struct lu_env *env, struct mdd_object *obj,
 		 * permission or capability checks
 		 */
 		if (!uc->uc_rbac_file_perms ||
-		    (!(flags & MDS_PERM_BYPASS) &&
-		     (uc->uc_fsuid != oattr->la_uid) &&
-		     !cap_raised(uc->uc_cap, CAP_FOWNER)))
+		    ((uc->uc_fsuid != oattr->la_uid) &&
+		     !cap_raised(uc->uc_cap, CAP_FOWNER) &&
+		     !mdd_force_setid_strip(env, obj, oattr, la, flags)))
 			RETURN(-EPERM);
 
 		if (la->la_mode == (umode_t) -1)
@@ -940,8 +994,7 @@ static int mdd_fix_attr(const struct lu_env *env, struct mdd_object *obj,
 
 	if (la->la_valid & (LA_SIZE | LA_BLOCKS)) {
 		if (!((flags & MDS_OWNEROVERRIDE) &&
-		      (uc->uc_fsuid == oattr->la_uid)) &&
-		    !(flags & MDS_PERM_BYPASS)) {
+		      (uc->uc_fsuid == oattr->la_uid))) {
 			int mask = MAY_WRITE;
 
 			/* for chgrp, allow the update with

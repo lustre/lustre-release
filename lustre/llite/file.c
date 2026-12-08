@@ -7491,6 +7491,10 @@ int ll_inode_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
 	if (mask & MAY_NOT_BLOCK)
 		return -ECHILD;
 
+	/* for testing the MDS permission checks, see ll_setattr() */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LLITE_SKIP_PERM_CHECK)))
+		RETURN(0);
+
 	/*
 	 * as root inode are NOT getting validated in lookup operation,
 	 * need to revalidate PERM before permission check.

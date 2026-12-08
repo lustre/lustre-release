@@ -16,13 +16,25 @@
 #     description: >
 #       The client hides the immutable and append-only flags from its
 #       VFS, so truncate(2) of a setuid file sends a setattr with
-#       ATTR_FORCE to the MDS.  The MDS must refuse it and leave the
-#       size and mode alone.  The files use a DoM-only layout, so that
-#       mdd_fix_attr() is the only MDS check of the size change.
+#       ATTR_FORCE to the MDS, which checks it.  The files use a
+#       DoM-only layout, so that mdd_fix_attr() is the only MDS check
+#       of the size change.
 #     requires:
 #       mds1_version: 2.17.62
 #       client_version: 2.17.62
 #       reason: MDS checks forced setattr on protected files
+#     modifies: [fail_loc]
+#   52e:
+#     summary: MDS checks owner and write access for forced setattr
+#     jira: LU-21185
+#     description: >
+#       The client skips its own permission checks and adds ATTR_FORCE
+#       to every setattr, so the MDS checks chmod and truncate by a
+#       user that is not the owner.
+#     requires:
+#       mds1_version: 2.17.63
+#       client_version: 2.17.63
+#       reason: MDS checks forced setattr permissions, named fail_loc
 #     modifies: [fail_loc]
 # requires:
 #   fstype: [ldiskfs, zfs]
@@ -101,4 +113,46 @@ test_52d() {
 			error "+$flag: data changed to '$(cat $file)'"
 		chattr -$flag $file || error "chattr -$flag $file failed"
 	done
+}
+
+test_52e() {
+	(( RUNAS_ID != UID )) || skip_env "RUNAS_ID = UID = $UID"
+	[[ $(getconf LONG_BIT) == 64 ]] ||
+		skip "named fail_loc needs a 64-bit kernel"
+	check_runas_id $RUNAS_ID $RUNAS_GID $RUNAS
+
+	local dir=$DIR/$tdir
+	local mode
+
+	test_mkdir $dir
+	chmod 777 $dir
+	# DoM-only, so mdd_fix_attr() is the only check of the size change
+	$LFS setstripe -E 1M -L mdt $dir/size || error "setstripe size failed"
+	echo "protected data" > $dir/size || error "write size failed"
+	touch $dir/mode $dir/nowrite $dir/write || error "touch failed"
+	chmod 0644 $dir/mode $dir/size || error "chmod 0644 failed"
+	chmod 4755 $dir/nowrite || error "chmod 4755 failed"
+	chmod 4777 $dir/write || error "chmod 4777 failed"
+
+	# skip the client permission checks so that the MDS checks are used
+	$LCTL set_param fail_loc=LLITE_SKIP_PERM_CHECK ||
+		error "set fail_loc=LLITE_SKIP_PERM_CHECK failed"
+	$RUNAS chmod 0666 $dir/mode && error "chmod by non-owner worked"
+	$RUNAS chmod 0755 $dir/nowrite &&
+		error "setid strip without write access worked"
+	$RUNAS chmod 0777 $dir/write ||
+		error "setid strip with write access failed"
+	$RUNAS $TRUNCATE $dir/size 0 &&
+		error "truncate without write access worked"
+	$LCTL set_param fail_loc=0
+	cancel_lru_locks mdc
+
+	mode=$(stat -c %a $dir/mode)
+	[[ $mode == 644 ]] || error "mode changed to $mode"
+	mode=$(stat -c %a $dir/nowrite)
+	[[ $mode == 4755 ]] || error "nowrite mode changed to $mode"
+	mode=$(stat -c %a $dir/write)
+	[[ $mode == 777 ]] || error "write mode $mode, not 777"
+	[[ $(cat $dir/size) == "protected data" ]] ||
+		error "data changed to '$(cat $dir/size)'"
 }

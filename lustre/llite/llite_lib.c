@@ -2963,9 +2963,14 @@ int ll_setattr(struct mnt_idmap *map, struct dentry *de, struct iattr *attr)
 	enum op_xvalid xvalid = 0;
 	int rc;
 
-	rc = setattr_prepare(map, de, attr);
-	if (rc)
-		return rc;
+	/* for testing the MDS permission checks of a forced setattr */
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(LLITE_SKIP_PERM_CHECK))) {
+		attr->ia_valid |= ATTR_FORCE;
+	} else {
+		rc = setattr_prepare(map, de, attr);
+		if (rc)
+			return rc;
+	}
 
 	rc = llcrypt_prepare_setattr(de, attr);
 	if (rc)
