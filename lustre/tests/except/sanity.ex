@@ -10,6 +10,8 @@ client  >= v2_17_52-99-g84242c4358  LU-20010 56aa
 client  >  v2_15_63-239-gab4ede45b4 LU-17856 56wa 56xe
 client  >= v2_17_50-196-g63ee4af3bb LU-19620 60b
 client  >= v2_15_7-16-gab522d54ad   LU-16203 60i
+client  >= v2_16_52-9-g5751da80ec   LU-21469 66
+#|| $FSTYPE != zfs                   : LU-21469 66
 client  >= v2_17_50-34-g089f438ba9  LU-19692 77k
 client  >= v2_16_0                  LU-18312 123ac
 client  >= v2_17_50-71-g2cbe29c282  LU-19644 150ib
