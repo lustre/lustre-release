@@ -37407,10 +37407,11 @@ cleanup_401dd() {
 }
 
 test_401dd() {
-	(( $MGS_VERSION >= $(version_code 2.17.60.120) &&
-	   $MDS1_VERSION >= $(version_code 2.17.60.120) &&
-	   $OST1_VERSION >= $(version_code 2.17.60.120) )) ||
-		skip "need servers >= 2.17.60.120 for MODULE.PARAM fallback"
+	local need=$(version_code 2.17.62-79-g1b0bb69252)
+
+	(( $MGS_VERSION >= need && $MDS1_VERSION >= need &&
+	   $OST1_VERSION >= need )) ||
+		skip "need servers >= 2.17.62.79 for MODULE.PARAM fallback"
 
 	local param=ptlrpc.at_max
 
@@ -37421,10 +37422,23 @@ test_401dd() {
 	local nodes=$(comma_list $(all_nodes))
 	local old=$(< $path)
 	local new=$((old + 1))
+	local check=()
 	local node
+	local ver
+
+	# each node applies the record with its own lctl, so an older node
+	# (e.g. an interop client) does not set module params
+	for node in ${nodes//,/ }; do
+		ver=$(lustre_build_version_node $node)
+		if (( $(version_code $ver) >= need )); then
+			check+=($node)
+		else
+			echo "$node: Lustre ${ver:-unknown} too old, skip"
+		fi
+	done
 
 	# the kernel upcall for module params runs /usr/sbin/lctl directly
-	for node in ${nodes//,/ }; do
+	for node in ${check[@]}; do
 		do_node $node "[[ -e /usr/sbin/lctl ]]" && continue
 		do_node $node "ln -s $LCTL /usr/sbin/lctl" ||
 			skip_env "$node: cannot link /usr/sbin/lctl to $LCTL"
@@ -37448,7 +37462,7 @@ test_401dd() {
 		error "set -P -F read-only lnet.networks"
 
 	do_facet mgs $LCTL set_param -P $param=$new || error "set -P $param"
-	for node in ${nodes//,/ }; do
+	for node in ${check[@]}; do
 		wait_update $node "cat $path" $new ||
 			error "$node: $param != $new"
 	done
