@@ -1,0 +1,38 @@
+# ---
+# keywords: [mgs, lu_object]
+# subtests:
+#   175:
+#     summary: MGS survives a purge of its object cache
+#     description: >
+#       Shrink lu_cache_nr on the MGS node to 1, read the MGS config logs
+#       and add nodemaps, so every lookup that misses the cache purges the
+#       MGS site with a purge that cannot block.  A separate MGS leaves
+#       ls_top_dev of its site NULL, and lu_site_purge_objects() used to
+#       dereference it there.
+#     duration: 10
+#     modifies: [tunables, config]
+# ...
+
+test_175() {
+	local param=/sys/module/obdclass/parameters/lu_cache_nr
+	local cache_nr
+	local log
+	local nm
+
+	cache_nr=$(do_facet mgs cat $param) || error "cannot read $param"
+	stack_trap "do_facet mgs 'echo $cache_nr > $param'"
+	do_facet mgs "echo 1 > $param" || error "cannot set $param"
+
+	for log in $FSNAME-client $FSNAME-MDT0000 $FSNAME-OST0000; do
+		do_facet mgs $LCTL --device MGS llog_print $log > /dev/null ||
+			error "llog_print $log failed"
+	done
+	# nodemap changes look up and add objects on the MGS
+	for nm in nm175a nm175b nm175c; do
+		do_facet mgs $LCTL nodemap_add $nm ||
+			error "nodemap_add $nm failed"
+		stack_trap "do_facet mgs $LCTL nodemap_del $nm"
+	done
+	do_facet mgs $LCTL --device MGS llog_print $FSNAME-client > /dev/null ||
+		error "second llog_print $FSNAME-client failed"
+}

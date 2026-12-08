@@ -511,8 +511,11 @@ int lu_site_purge_objects(const struct lu_env *env, struct lu_site *s,
 	if (nr == 0)
 		return 0;
 
-	/* ARC prune and other server purges that cannot block */
-	defer = !canblock && !lu_device_is_cl(s->ls_top_dev);
+	/*
+	 * ARC prune and other server purges that cannot block.  Only an OSD
+	 * sets ls_bottom_dev; the MGS leaves ls_top_dev NULL.
+	 */
+	defer = !canblock && s->ls_bottom_dev;
 
 	/*
 	 * Under LRU list lock, scan LRU list and move unreferenced objects to
