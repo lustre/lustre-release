@@ -755,13 +755,6 @@ static int parse_opts(int argc, char *const argv[], struct mkfs_opts *mop,
 			"It may allow simultaneous mounts from multiple nodes, and could cause data\n"
 			"corruption. Only use --nommp if there is alternative mount protection\n");
 
-	if (mop->mo_flags & MO_MMP && ldd->ldd_mount_type != LDD_MT_LDISKFS) {
-		fprintf(stderr,
-			"%s: --mmp is only supported on ldiskfs backing filesystems\n",
-			progname);
-		return EINVAL;
-	}
-
 	if (strlen(new_fsname) > 0) {
 		if (!(mop->mo_flags & (MO_FORCEFORMAT | MO_RENAME)) &&
 		    (!(ldd->ldd_flags & (LDD_F_VIRGIN | LDD_F_WRITECONF)))) {

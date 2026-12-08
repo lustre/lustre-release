@@ -269,7 +269,8 @@ static int zfs_check_hostid(struct mkfs_opts *mop)
 {
 	unsigned long hostid;
 
-	if (strstr(mop->mo_ldd.ldd_params, PARAM_FAILNODE) == NULL)
+	if (!(mop->mo_flags & MO_MMP) &&
+	    strstr(mop->mo_ldd.ldd_params, PARAM_FAILNODE) == NULL)
 		return 0;
 
 	hostid = get_system_hostid();
@@ -299,6 +300,45 @@ static int osd_check_zfs_setup(void)
 	return osd_zfs_setup == 1;
 }
 
+/*
+ * Set the pool multihost property, which is ZFS multi-mount protection,
+ * the same way as MMP on ldiskfs: enable it with --mmp, or when a
+ * failover node is given unless --nommp is used.  --nommp also disables
+ * it on a pool that has it.  Otherwise leave the property unchanged, so
+ * pools without failover do not pay for the MMP activity check on
+ * import (LU-20276).  The property is per pool, so it applies to every
+ * dataset in the pool.
+ */
+static int zfs_set_multihost(struct mkfs_opts *mop, zfs_handle_t *zhp)
+{
+	zpool_handle_t *php = zfs_get_pool_handle(zhp);
+	const char *pool = zpool_get_name(php);
+	const char *value;
+	uint64_t multihost;
+
+	multihost = zpool_get_prop_int(php, ZPOOL_PROP_MULTIHOST, NULL);
+	if ((mop->mo_flags & MO_MMP) ||
+	    ((mop->mo_flags & MO_FAILOVER) && !(mop->mo_flags & MO_NOMMP))) {
+		if (multihost)
+			return 0;
+		value = "on";
+	} else if ((mop->mo_flags & MO_NOMMP) && multihost) {
+		value = "off";
+	} else {
+		return 0;
+	}
+
+	vprint("Setting multihost=%s on pool %s\n", value, pool);
+	if (zpool_set_prop(php, "multihost", value) != 0) {
+		fprintf(stderr, "%s: cannot set multihost=%s on pool %s: %s\n",
+			progname, value, pool,
+			libzfs_error_description(g_zfs));
+		return EINVAL;
+	}
+
+	return 0;
+}
+
 /* Write the server config as properties associated with the dataset */
 int zfs_write_ldd(struct mkfs_opts *mop)
 {
@@ -318,6 +358,10 @@ int zfs_write_ldd(struct mkfs_opts *mop)
 	}
 
 	ret = zfs_check_hostid(mop);
+	if (ret != 0)
+		goto out_close;
+
+	ret = zfs_set_multihost(mop, zhp);
 	if (ret != 0)
 		goto out_close;
 
@@ -728,12 +772,13 @@ int zfs_make_lustre(struct mkfs_opts *mop)
 	 * Set Options on ZPOOL
 	 *
 	 * ALL   - canmount=off (set above)
-	 * 0.7.0 - multihost=on
 	 * 0.7.0 - feature@userobj_accounting=enabled
+	 *
+	 * multihost is set by zfs_write_ldd(), as it is also needed when
+	 * tunefs.lustre adds a failover node.
 	 */
 	php = zpool_open(g_zfs, pool);
 	if (php) {
-		zpool_set_prop(php, "multihost", "on");
 		zpool_set_prop(php, "feature@userobj_accounting", "enabled");
 		zpool_close(php);
 	}

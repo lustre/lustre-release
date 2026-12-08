@@ -8375,6 +8375,44 @@ test_108c() {
 }
 run_test 108c "mkfs.lustre --mmp option enables MMP feature"
 
+test_108d() {
+	[[ -n "$CLIENTONLY" ]] && skip "Client-only testing"
+	[[ "$mds1_FSTYPE" == "zfs" ]] || skip "ZFS-only test"
+
+	(( MDS1_VERSION >= $(version_code 2.17.63.1) )) ||
+		skip "need MDS >= 2.17.63.1 for ZFS multihost on failover"
+	stopall
+	load_modules
+
+	local device=$(mdsdevname 1)
+	local pool=$(zpool_name mds1)
+	local opts=$(mkfs_opts mds1 $device)
+	local want=off
+	local mh
+
+	# mkfs_opts() adds --failnode if mds1 has a remote failover node
+	[[ "$opts" == *--failnode* ]] && want=on
+
+	stack_trap "stopall; reformat"
+	do_facet mds1 "$MKFS $opts --reformat $device $(mdsvdevname 1)" ||
+		error "mkfs failed"
+	mh=$(do_facet mds1 "$ZPOOL get -H -o value multihost $pool")
+	[[ "$mh" == "$want" ]] ||
+		error "multihost=$mh after mkfs, expected $want ($opts)"
+
+	do_facet mds1 "$TUNEFS --mmp $device" || error "tunefs --mmp failed"
+	mh=$(do_facet mds1 "$ZPOOL get -H -o value multihost $pool")
+	[[ "$mh" == "on" ]] || error "multihost=$mh after tunefs --mmp"
+
+	do_facet mds1 "$TUNEFS --nommp $device" ||
+		error "tunefs --nommp failed"
+	mh=$(do_facet mds1 "$ZPOOL get -H -o value multihost $pool")
+	[[ "$mh" == "off" ]] || error "multihost=$mh after tunefs --nommp"
+
+	export_zpool mds1
+}
+run_test 108d "ZFS multihost is set only with failover or --mmp"
+
 #
 # set number of permanent parameters
 #
