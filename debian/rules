@@ -84,6 +84,22 @@ else
 strip_ko =
 endif
 
+# dh_gencontrol drops Provides from a -dbgsym package on purpose
+# (-UProvides), so the virtual names of a modules package, lustre-server-modules
+# and lustre-client-modules, have no counterpart for the debug symbols.
+# $(call dbgsym_provides,<package>) gives the package's -dbgsym package the
+# same names with -dbgsym appended, so that it can be installed without the
+# kernel version: lustre-server-modules-dbgsym.  Run it after dh_gencontrol,
+# which writes both control files.  It does nothing when no -dbgsym package is
+# built (nostrip, noautodbgsym, noddebs).
+define dbgsym_provides
+set -e; \
+dctl=debian/.debhelper/$(1)/dbgsym-root/DEBIAN/control; \
+test -f $$dctl || exit 0; \
+grep -q '^Provides:' $$dctl && exit 0; \
+awk '/^Provides:/ { sub(/^Provides: */, ""); n = split($$0, a, / *, */); for (i = 1; i <= n; i++) { sub(/^[^ (]+/, "&-dbgsym", a[i]); out = out sep a[i]; sep = ", " }; print "Provides: " out }' debian/$(1)/DEBIAN/control >> $$dctl
+endef
+
 # This is the debhelper compatibility version to use.
 export DH_COMPAT=11
 
@@ -736,6 +752,7 @@ binary-modules: prep-deb-files
 	chmod +x $(CURDIR)/debian/$(PKGNAME).postinst $(CURDIR)/debian/$(PKGNAME).postrm
 	dh_installdeb -p $(PKGNAME)
 	dh_gencontrol -- -v$(VERSION)
+	$(call dbgsym_provides,$(PKGNAME))
 	dh_md5sums -p $(PKGNAME)
 	dh_builddeb --destdir=$(DEB_DESTDIR) -p $(PKGNAME)
 	dh_prep -p $(PKGNAME)
