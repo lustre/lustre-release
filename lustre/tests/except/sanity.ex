@@ -21,3 +21,4 @@ mds1    <= CLIENT_VERSION           LU-21256 300ud
 client  >  v2_15_63-134-gdacc4b6d38 LU-15963 312
 mds1    <= 2.16.61-1-g89cf292a8c2   LU-18938 360
 client  >= v2_17_55-19-g2868627130  LU-20435 430a
+mds1    >= v2_16_58-86-g0c2e3c52cb  LU-21470 807
