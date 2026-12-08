@@ -8260,6 +8260,8 @@ test_108a() {
 	$rcmd lctl replace_nids $fsname-OST0000 $nid
 	$rcmd lctl replace_nids $fsname-OST0001 $nid
 	$rcmd umount $tmp/mnt/mdt1
+	# the reformatted targets register again with the restored MGS
+	$rcmd $LCTL set_param allow_register=1h &>/dev/null || true
 
 	for facet in $facets; do
 		echo "mounting $facet from backup..."
@@ -8324,6 +8326,8 @@ test_108b() {
 	$rcmd lctl replace_nids $fsname-OST0000 $nid
 	$rcmd lctl replace_nids $fsname-OST0001 $nid
 	$rcmd umount $tmp/mnt/mdt1
+	# the reformatted targets register again with the restored MGS
+	$rcmd $LCTL set_param allow_register=1h &>/dev/null || true
 
 	for facet in $facets; do
 		echo "mounting $facet from backup..."

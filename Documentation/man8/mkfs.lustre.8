@@ -5,7 +5,7 @@
 .\"
 .\" This file may be copied under the terms of the GNU Public License.
 .\"
-.TH MKFS.LUSTRE 8 2026-10-01 Lustre "Lustre Configuration Utilities"
+.TH MKFS.LUSTRE 8 2026-12-08 Lustre "Lustre Configuration Utilities"
 .SH NAME
 mkfs.lustre \- format a disk for a Lustre service
 .SH SYNOPSIS
@@ -211,6 +211,9 @@ Used to initialize a target with the same
 as a previously used target if the old target was permanently lost for
 some reason (e.g. multiple disk failure or massive corruption).  This
 avoids having the target try to register as a new target with the MGS.
+The replacement target still registers with the MGS at its first mount,
+so registration must be allowed, see
+.BR allow_register (4).
 .TP
 .BI --stripe-count-hint= STRIPES
 Specify the expected common number of stripes on a file so that the MDT
