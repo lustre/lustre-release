@@ -55,6 +55,9 @@ int __llog_ctxt_put(const struct lu_env *env, struct llog_ctxt *ctxt)
 	spin_lock(&olg->olg_lock);
 	if (!atomic_dec_and_test(&ctxt->loc_refcount)) {
 		spin_unlock(&olg->olg_lock);
+		/* lod_sub_fini_llog() waits for the update llog writers */
+		if (wq_has_sleeper(&olg->olg_waitq))
+			wake_up(&olg->olg_waitq);
 		return rc;
 	}
 	olg->olg_ctxts[ctxt->loc_idx] = NULL;

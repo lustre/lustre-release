@@ -93,6 +93,7 @@ static int sub_declare_updates_write(const struct lu_env *env,
 				     struct thandle *sub_th, size_t record_size)
 {
 	struct llog_ctxt	*ctxt;
+	struct llog_handle	*lgh;
 	struct dt_device	*dt = sub_th->th_dev;
 	int			left = record_size;
 	int rc;
@@ -102,20 +103,20 @@ static int sub_declare_updates_write(const struct lu_env *env,
 	ctxt = llog_get_context(dt->dd_lu_dev.ld_obd,
 				LLOG_UPDATELOG_ORIG_CTXT);
 
+	/* lod_sub_fini_llog() may clear loc_handle */
+	lgh = ctxt ? READ_ONCE(ctxt->loc_handle) : NULL;
 	/* Not ready to record updates yet. */
-	if (ctxt == NULL || ctxt->loc_handle == NULL) {
+	if (!lgh) {
 		llog_ctxt_put(ctxt);
 		return 0;
 	}
 
-	rc = llog_declare_add(env, ctxt->loc_handle,
-			      &record->lur_hdr, sub_th);
+	rc = llog_declare_add(env, lgh, &record->lur_hdr, sub_th);
 	if (rc < 0)
 		GOTO(out_put, rc);
 
 	while (left > ctxt->loc_chunk_size) {
-		rc = llog_declare_add(env, ctxt->loc_handle,
-				      &record->lur_hdr, sub_th);
+		rc = llog_declare_add(env, lgh, &record->lur_hdr, sub_th);
 		if (rc < 0)
 			GOTO(out_put, rc);
 
@@ -148,6 +149,7 @@ static int sub_updates_write(const struct lu_env *env,
 {
 	struct dt_device *dt = sub_th->st_dt;
 	struct llog_ctxt *ctxt;
+	struct llog_handle *lgh;
 	struct llog_update_record *lur = NULL;
 	__u32 update_count = 0;
 	__u32 param_count = 0;
@@ -169,10 +171,18 @@ static int sub_updates_write(const struct lu_env *env,
 	 * during migration), and we do not track those updates for now */
 	/* If ctxt->loc_handle == NULL, then it does not need to record
 	 * update, usually happens in error handler path */
-	if (ctxt == NULL || ctxt->loc_handle == NULL) {
+	/* lod_sub_fini_llog() may clear loc_handle */
+	lgh = ctxt ? READ_ONCE(ctxt->loc_handle) : NULL;
+	if (!lgh) {
 		llog_ctxt_put(ctxt);
 		RETURN(0);
 	}
+
+	/* hold a write to a remote MDT, for sanity test_281 */
+	if (CFS_FAIL_PRECHECK(CFS_FAIL_NAMED(LLOG_UMOUNT_WRITE)) &&
+	    strcmp(dt->dd_lu_dev.ld_type->ldt_name, LUSTRE_OSP_NAME) == 0)
+		CFS_FAIL_TIMEOUT(CFS_FAIL_NAMED(LLOG_UMOUNT_WRITE),
+				 cfs_fail_val);
 
 	/* Since the cross-MDT updates will includes both local
 	 * and remote updates, the update ops count must > 1 */
@@ -197,7 +207,7 @@ static int sub_updates_write(const struct lu_env *env,
 			GOTO(llog_put, rc = -ENOMEM);
 		INIT_LIST_HEAD(&stc->stc_list);
 
-		rc = llog_add(env, ctxt->loc_handle, &record->lur_hdr,
+		rc = llog_add(env, lgh, &record->lur_hdr,
 			      &stc->stc_cookie, sub_th->st_sub_th);
 
 		CDEBUG(D_INFO, "%s: Add update log "DFID".%u: rc = %d\n",
@@ -273,7 +283,7 @@ static int sub_updates_write(const struct lu_env *env,
 			GOTO(llog_put, rc = -ENOMEM);
 		INIT_LIST_HEAD(&stc->stc_list);
 
-		rc = llog_add(env, ctxt->loc_handle, &lur->lur_hdr,
+		rc = llog_add(env, lgh, &lur->lur_hdr,
 			      &stc->stc_cookie, sub_th->st_sub_th);
 
 		CDEBUG(D_INFO, "%s: Add update log "DFID".%u: rc = %d\n",

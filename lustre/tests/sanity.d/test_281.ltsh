@@ -1,0 +1,48 @@
+# ---
+# summary: race between MDT umount and update llog write
+# jira: LU-12008
+# description: >
+#   lod_sub_fini_llog() freed the update llog catalog before waiting for
+#   writers that held only a context reference.  A striped mkdir under a
+#   local parent wrote its update record to the freed handle when MDT0
+#   stopped, and the MDS crashed in llog_cat_add_rec().  Hold that write
+#   on MDT0 while MDT0 fails over.
+# keywords: [lod, llog, dne, recovery]
+# duration: 60
+# requires:
+#   mdtcount: 2
+#   mds1_version: 2.17.63.1
+#   reason: wait for update llog writers at umount
+# modifies: [fail_loc, mount]
+# observes: []
+# ...
+
+test_281() {
+	local name=LLOG_UMOUNT_WRITE
+	local held=$(($(fail_loc_id $name) | 0x80000000 | 0x40000000))
+	local loc=0
+	local pid
+
+	$LFS mkdir -i 0 $DIR/$tdir || error "mkdir $tdir failed"
+
+	# hold MDT0's write of the update record to MDT1 for 10s
+	do_facet mds1 $LCTL set_param fail_loc=$name,once fail_val=10 ||
+		error "set fail_loc=$name failed"
+	$LFS mkdir -i 0 -c 2 $DIR/$tdir/striped &
+	pid=$!
+
+	# stop MDT0 only once the write is held
+	local end=$((SECONDS + 5))
+
+	while ((SECONDS < end)); do
+		loc=$(do_facet mds1 $LCTL get_param -n fail_loc)
+		((loc == held)) && break
+		sleep 0.1
+	done
+	((loc == held)) || error "write not held: fail_loc=$loc != $held"
+
+	fail mds1
+	wait $pid
+
+	$LFS getdirstripe $DIR/$tdir || error "getdirstripe $tdir failed"
+}

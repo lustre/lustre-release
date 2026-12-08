@@ -574,6 +574,7 @@ void lod_sub_fini_llog(const struct lu_env *env,
 {
 	struct obd_device *obd;
 	struct llog_ctxt *ctxt;
+	struct llog_handle *cathandle;
 	struct task_struct *task = NULL;
 
 	ENTRY;
@@ -590,8 +591,24 @@ void lod_sub_fini_llog(const struct lu_env *env,
 	if (!ctxt)
 		RETURN_EXIT;
 
-	if (ctxt->loc_handle)
-		llog_cat_close(env, ctxt->loc_handle);
+	/* detach the catalog and wait for its writers before freeing it */
+	spin_lock(&ctxt->loc_olg->olg_lock);
+	cathandle = ctxt->loc_handle;
+	ctxt->loc_handle = NULL;
+	spin_unlock(&ctxt->loc_olg->olg_lock);
+
+	/* llog_setup() and our llog_get_context() each hold a reference,
+	 * any others are update writers still using the catalog
+	 */
+	while (!wait_event_idle_timeout(ctxt->loc_olg->olg_waitq,
+					atomic_read(&ctxt->loc_refcount) <= 2,
+					cfs_time_seconds(obd_timeout)))
+		CWARN("%s: waiting for %d update llog writers: rc = %d\n",
+		      obd->obd_name, atomic_read(&ctxt->loc_refcount) - 2,
+		      -EBUSY);
+
+	if (cathandle)
+		llog_cat_close(env, cathandle);
 
 	llog_cleanup(env, ctxt);
 
