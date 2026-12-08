@@ -1585,6 +1585,9 @@ static struct lu_device *osd_device_fini(const struct lu_env *env,
 	osd_scrub_cleanup(env, o);
 	osd_procfs_fini(o);
 
+	/* free cached objects and wait for delayed frees before umount */
+	if (d->ld_site)
+		lu_site_purge(env, d->ld_site, ~0);
 	if (o->od_os)
 		osd_umount(env, o);
 

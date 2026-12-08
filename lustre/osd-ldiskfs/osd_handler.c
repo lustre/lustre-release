@@ -8444,6 +8444,9 @@ static int osd_shutdown(const struct lu_env *env, struct osd_device *o)
 {
 	ENTRY;
 
+	/* free delayed objects while the quota slaves can still be adjusted */
+	lu_site_purge(env, osd2lu_dev(o)->ld_site, ~0);
+
 	/* shutdown quota slave instance associated with the device */
 	if (o->od_quota_slave_md != NULL) {
 		struct qsd_instance *qsd = o->od_quota_slave_md;
@@ -8704,6 +8707,8 @@ static struct lu_device *osd_device_fini(const struct lu_env *env,
 	osd_index_backup(env, o, false);
 	osd_shutdown(env, o);
 	osd_procfs_fini(o);
+	/* free objects put by the shutdown before umount */
+	lu_site_purge(env, d->ld_site, ~0);
 	if (o->od_oi_table != NULL)
 		osd_oi_fini(osd_oti_get(env), o);
 	if (o->od_extent_bytes_percpu)
