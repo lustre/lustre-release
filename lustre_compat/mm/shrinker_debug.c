@@ -182,16 +182,24 @@ static int shrinker_add_debugfs(struct shrinker *shrinker, const char *name)
 }
 #endif /* !CONFIG_SHRINKER_DEBUG */
 
+/* ll_shrinker_alloc() allocates a struct ll_shrinker */
+#if defined(HAVE_REGISTER_SHRINKER_FORMAT_NAMED) || \
+	!defined(HAVE_SHRINKER_ALLOC) || !defined(CONFIG_SHRINKER_DEBUG)
+#define LL_SHRINKER_WRAPPED
+#endif
+
 void ll_shrinker_free(struct shrinker *shrinker)
 {
-#ifndef CONFIG_SHRINKER_DEBUG
+#ifdef LL_SHRINKER_WRAPPED
 #ifndef HAVE_SHRINKER_ALLOC
 	struct ll_shrinker *s = container_of(shrinker, struct ll_shrinker,
 					     ll_shrinker);
 #else
 	struct ll_shrinker *s = shrinker->private_data;
 #endif /* HAVE_SHRINKER_ALLOC */
+#endif
 
+#ifndef CONFIG_SHRINKER_DEBUG
 	if (s->debugfs_entry)
 		ida_free(&shrinker_debugfs_ida, s->debugfs_id);
 
@@ -204,7 +212,11 @@ void ll_shrinker_free(struct shrinker *shrinker)
 	unregister_shrinker(shrinker);
 #endif /* !HAVE_SHRINKER_ALLOC */
 
-#ifndef CONFIG_SHRINKER_DEBUG
+#ifdef LL_SHRINKER_REG_NAME
+	kfree_const(s->reg_name);
+#endif
+	/* allocated as in ll_shrinker_alloc() */
+#ifdef LL_SHRINKER_WRAPPED
 	LIBCFS_FREE_PRE(s, sizeof(*s), "kfreed");
 	kfree(s);
 #endif
@@ -224,18 +236,24 @@ struct shrinker *ll_shrinker_alloc(unsigned int flags, const char *fmt, ...)
 	/* Only time we don't need ll_shrinker is with latest kernels
 	 * that have the shrinker debugfs interface turned on.
 	 */
-#if defined(HAVE_REGISTER_SHRINKER_FORMAT_NAMED) || !defined(HAVE_SHRINKER_ALLOC) || !defined(CONFIG_SHRINKER_DEBUG)
+#ifdef LL_SHRINKER_WRAPPED
 	LIBCFS_ALLOC(s, sizeof(*s));
-	if (s) {
- #ifdef HAVE_REGISTER_SHRINKER_FORMAT_NAMED
-		s->vaf.fmt = fmt;
-		s->vaf.va = &args;
- #endif
-	} else {
+	if (!s)
 		return ERR_PTR(-ENOMEM);
-	}
 #endif
 	va_start(args, fmt);
+#ifdef LL_SHRINKER_REG_NAME
+	/* register_shrinker() comes later, when @args is gone */
+	{
+		va_list cp;
+
+		va_copy(cp, args);
+		s->reg_name = kvasprintf_const(GFP_KERNEL, fmt, cp);
+		va_end(cp);
+		if (!s->reg_name)
+			rc = -ENOMEM;
+	}
+#endif
 #ifdef HAVE_SHRINKER_ALLOC
 	vaf.fmt = fmt;
 	vaf.va = &args;
@@ -285,7 +303,7 @@ void ll_shrinker_register(struct shrinker *shrinker)
  #ifdef HAVE_REGISTER_SHRINKER_FORMAT_NAMED
 	struct ll_shrinker *s = container_of(shrinker, struct ll_shrinker,
 					     ll_shrinker);
-	(void)register_shrinker(shrinker, "%pV", &s->vaf);
+	(void)register_shrinker(shrinker, "%s", s->reg_name);
  #else
 	(void)register_shrinker(shrinker);
  #endif

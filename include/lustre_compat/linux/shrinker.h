@@ -18,6 +18,12 @@
 #include_next <linux/shrinker.h>
 #include <linux/printk.h>
 
+/* register_shrinker() takes a name, formatted by ll_shrinker_alloc() */
+#if defined(HAVE_REGISTER_SHRINKER_FORMAT_NAMED) && \
+	!defined(HAVE_SHRINKER_ALLOC)
+#define LL_SHRINKER_REG_NAME
+#endif
+
 #if !defined(CONFIG_SHRINKER_DEBUG) || defined(HAVE_REGISTER_SHRINKER_FORMAT_NAMED)
 struct ll_shrinker {
 	struct shrinker ll_shrinker;
@@ -27,8 +33,8 @@ struct ll_shrinker {
 	const char *name;
 	struct dentry *debugfs_entry;
   #endif
-  #ifdef HAVE_REGISTER_SHRINKER_FORMAT_NAMED
-	struct va_format vaf;
+  #ifdef LL_SHRINKER_REG_NAME
+	const char *reg_name;
   #endif
 };
 #else
