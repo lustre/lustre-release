@@ -1392,7 +1392,8 @@ log:
 	CDEBUG(D_LFSCK,
 	       "%s: namespace LFSCK insert object "DFID" with the name %s and type %o to the parent "DFID": rc = %d\n",
 	       lfsck_lfsck2name(lfsck), PFID(cfid), lname->ln_name,
-	       lfsck_object_type(child) & S_IFMT, PFID(pfid), rc);
+	       IS_ERR(child) ? 0 : lfsck_object_type(child) & S_IFMT,
+	       PFID(pfid), rc);
 
 	if (rc != 0) {
 		struct lfsck_namespace *ns = com->lc_file_ram;
