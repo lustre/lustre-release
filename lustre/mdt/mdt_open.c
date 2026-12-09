@@ -2714,8 +2714,12 @@ static void mdt_close_check_resync(struct mdt_thread_info *info,
 	struct md_attr *ma = &info->mti_attr;
 	u32 flr_state;
 
-	/* an unlinked file was destroyed by mo_close() */
+	/* an unlinked file is not resynced, even if mo_close() could not
+	 * destroy it yet
+	 */
 	if (lu_object_is_dying(&o->mot_header) ||
+	    (ma->ma_attr.la_valid & LA_FLAGS &&
+	     ma->ma_attr.la_flags & LUSTRE_ORPHAN_FL) ||
 	    !(ma->ma_attr.la_valid & LA_FLR_STATE))
 		return;
 

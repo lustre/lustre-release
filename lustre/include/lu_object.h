@@ -512,7 +512,7 @@ struct lu_attr {
 	__u32		la_projid;
 	/* set layout version to OST objects. */
 	__u32		la_layout_version;
-	/* FLR state of a cached file layout (LCM_FL_*) */
+	/* FLR state of a file layout (LCM_FL_*), valid with LA_FLR_STATE */
 	__u32		la_flr_state;
 	/* dirent count */
 	__u64		la_dirent_count;
