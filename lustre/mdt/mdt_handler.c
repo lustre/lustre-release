@@ -8528,6 +8528,9 @@ static int mdt_fid2path(struct mdt_thread_info *info,
 		RETURN(-EINVAL);
 	}
 
+	if (!root_fid && !fid_is_zero(&info->mti_exp->exp_root_fid))
+		root_fid = &info->mti_exp->exp_root_fid;
+
 	/* return error if client-provided root fid is not the one stored in
 	 * the export
 	 */
