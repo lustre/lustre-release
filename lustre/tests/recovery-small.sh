@@ -4093,7 +4093,8 @@ test_158c() {
 		skip "OST does not have $param"
 	mdsold=$(do_facet mds1 $LCTL get_param -n $mdsparam)
 
-	stack_trap "wait_osc_import_state mds1 ost1 FULL"
+	stack_trap "wait_recovery_complete ost1; \
+		wait_osc_import_state mds1 ost1 FULL"
 	stack_trap "do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0 \
 		$param=$old"
 
