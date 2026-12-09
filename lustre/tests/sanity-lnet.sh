@@ -5470,13 +5470,22 @@ do_router_drop_health_test() {
 	wait_update $router "$get_state" "down" 60 ||
 		error "$router never marked $rpeer_nid down"
 
-	# the teardown also fails an in-flight send, which is charged and
-	# queues the NI for recovery. Reset to the state seen in the field:
-	# down, at max health, and off the recovery queue
-	do_node $router "$set_health --health $max_health" ||
-		error "Failed to reset health of $rpeer_nid"
+	# The teardown fails in-flight sends and a recovery ping may still be
+	# pending, each of which charges health and requeues the NI. Reset
+	# until the NI stays at max health and off the recovery queue across
+	# a few passes of the one second monitor thread
+	local i
+	local queued
 
-	wait_update $router "$in_recovq" "0" 30 ||
+	for ((i = 0; i < 10; i++)); do
+		do_node $router "$set_health --health $max_health" ||
+			error "Failed to reset health of $rpeer_nid"
+		sleep 3
+		health=$(do_node $router "$get_health")
+		queued=$(do_node $router "$in_recovq")
+		((health == max_health && queued == 0)) && break
+	done
+	((i < 10)) ||
 		error "$rpeer_nid never left the recovery queue"
 
 	health=$(do_node $router "$get_health")
