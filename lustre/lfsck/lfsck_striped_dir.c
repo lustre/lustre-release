@@ -1658,7 +1658,7 @@ int lfsck_namespace_scan_shard(const struct lu_env *env,
 	iops = &child->do_index_ops->dio_it;
 	di = iops->init(env, child, args);
 	if (IS_ERR(di))
-		GOTO(out, rc = PTR_ERR(di));
+		GOTO(put_lmv, rc = PTR_ERR(di));
 
 	rc = iops->load(env, di, 0);
 	if (rc == 0)
@@ -1706,10 +1706,10 @@ next:
 		rc = iops->next(env, di);
 	}
 
-	GOTO(out, rc);
 out:
 	iops->put(env, di);
 	iops->fini(env, di);
+put_lmv:
 	lfsck_lmv_put(env, llmv);
 
 	return rc;
