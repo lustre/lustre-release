@@ -4564,6 +4564,8 @@ wait_delete_completed() {
 		wait_delete_completed_mds $1 || return $?
 		wait_destroy_complete $1 || return $?
 	fi
+	# the OSP statfs cache that client df reads can predate the frees
+	refresh_statfs_caches || true
 	wait_delete_completed_statfs
 	# ignore fstrim errors - this is an optimization to save space
 	fstrim_inram_devs || true
@@ -13534,21 +13536,29 @@ rmultiop_stop() {
 	wait ${!do_node_pid}
 }
 
-sleep_maxage() {
+# Replace the statfs data cached on the OSTs, MDTs and this client.
+# The MDT still keeps the statfs sum it returns to clients for 1s, so
+# a client df can still be up to 1s old.
+# Return failure if statfs_refresh does not exist on every node.
+refresh_statfs_caches() {
 	local refresh="$LCTL set_param -n"
 	local want=$(version_code 2.17.61.1)
 
-	# statfs_refresh must exist on every node, else sleep instead.
-	# Each layer refreshes from the one below, so the order matters.
 	(( MDS1_VERSION >= want && OST1_VERSION >= want &&
-	   CLIENT_VERSION >= want )) &&
+	   CLIENT_VERSION >= want )) || return 1
+
+	# Each layer refreshes from the one below, so the order matters.
 	{ do_nodes $(osts_nodes) "$refresh obdfilter.*.statfs_refresh=1" &&
-	  do_nodes $(mdts_nodes) "$refresh osp.*.statfs_refresh=1" &&
-	  do_nodes $(mdts_nodes) "$refresh lod.*.statfs_refresh=1" &&
+	  do_nodes $(mdts_nodes) "$refresh osp.*.statfs_refresh=1 &&
+				  $refresh lod.*.statfs_refresh=1" &&
 	  $refresh osc.*.statfs_refresh=1 &&
 	  $refresh lov.*.statfs_refresh=1 &&
 	  $refresh mdc.*.statfs_refresh=1 &&
-	  $refresh lmv.*.statfs_refresh=1; } 2>/dev/null && return
+	  $refresh lmv.*.statfs_refresh=1; } 2>/dev/null
+}
+
+sleep_maxage() {
+	refresh_statfs_caches && return
 
 	local delay=$(do_facet mds1 lctl get_param -n lod.*.qos_maxage |
 		      awk '{ print $1 + 5; exit; }')

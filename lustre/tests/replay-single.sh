@@ -495,13 +495,17 @@ run_test 20a "|X| open(O_CREAT), unlink, replay, close (test mds_cleanup_orphans
 test_20b() { # bug 10480
 	local wait_timeout=$((TIMEOUT * 4))
 	local extra=$(fs_log_size)
-	local n_attempts=1
+	local afterused
+	local i
 
+	# the statfs caches can predate the setup or the previous test
 	sync_all_data
+	wait_delete_completed
 	save_layout_restore_at_exit $MOUNT
 	$LFS setstripe -i 0 -c 1 $DIR
 
 	local beforeused=$(df -P $DIR | tail -1 | awk '{ print $3 }')
+	[[ $beforeused =~ ^[0-9]+$ ]] || error "bad df '$beforeused'"
 
 	dd if=/dev/zero of=$DIR/$tfile bs=4k count=10000 &
 	while [ ! -e $DIR/$tfile ] ; do
@@ -521,20 +525,21 @@ test_20b() { # bug 10480
 	wait_delete_completed $wait_timeout || error "delete did not finish"
 	sync_all_data
 
-	while true; do
-		local afterused=$(df -P $DIR | tail -1 | awk '{ print $3 }')
+	# wait_delete_completed() refreshes the statfs caches, but the MDT
+	# still keeps the sum it returns to df for a second (LU-21426)
+	for ((i = 0; i < 10; i++)); do
+		afterused=$(df -P $DIR | tail -1 | awk '{ print $3 }')
 		log "before $beforeused, after $afterused"
+		[[ $afterused =~ ^[0-9]+$ ]] || error "bad df '$afterused'"
 
-		(( $beforeused + $extra >= $afterused )) && break
-		n_attempts=$((n_attempts + 1))
-		[ $n_attempts -gt 3 ] &&
-			error "after $afterused > before $beforeused + $extra"
+		(( beforeused + extra >= afterused )) && return 0
 
 		wait_zfs_commit $SINGLEMDS 5
 		sync_all_data
+		sleep 1
 	done
+	error "after $afterused > before $beforeused + $extra"
 }
-
 run_test 20b "write, unlink, eviction, replay (test mds_cleanup_orphans)"
 
 test_20c() { # bug 10480
