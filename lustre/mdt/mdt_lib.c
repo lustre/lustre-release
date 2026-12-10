@@ -2527,22 +2527,55 @@ static int mdt_migrate_unpack(struct mdt_thread_info *info)
 	RETURN(rc);
 }
 
-/*
- * please see comment above LOV_MAGIC_V1_DEFINED
+/**
+ * mdt_lov_magic_set_defined() - set or clear LOV_MAGIC_DEFINED in a layout
+ * @eadata: layout from the request
+ * @len: size of @eadata in bytes
+ * @defined: set LOV_MAGIC_DEFINED if true, clear it if false
+ *
+ * LOV_MAGIC_DEFINED tells LOD to use the objects in the layout as they are,
+ * and is only used inside the server (see lustre_idl.h).  The layout may be
+ * in either byte order, and is left unchanged if it is too small to hold a
+ * magic or is not a LOV layout.
+ */
+void mdt_lov_magic_set_defined(void *eadata, size_t len, bool defined)
+{
+	struct lov_user_md_v1 *v1 = eadata;
+	__u32 bit;
+
+	if (!v1 || len < sizeof(v1->lmm_magic))
+		return;
+
+	if ((v1->lmm_magic & LOV_MAGIC_MASK) == LOV_MAGIC_MAGIC)
+		bit = LOV_MAGIC_DEFINED;
+	else if ((v1->lmm_magic & __swab32(LOV_MAGIC_MAGIC)) ==
+		 __swab32(LOV_MAGIC_MAGIC))
+		bit = __swab32(LOV_MAGIC_DEFINED);
+	else
+		return;
+
+	if (defined)
+		v1->lmm_magic |= bit;
+	else
+		v1->lmm_magic &= ~bit;
+}
+
+/**
+ * mdt_fix_lov_magic() - set LOV_MAGIC_DEFINED only in a replayed layout
+ * @info: MDT thread info of the request
+ * @eadata: layout from the request, in its RMF_EADATA field
+ *
+ * A replayed open or layout write passes the layout the client got in the
+ * original reply, so its objects are used as they are.  Any other layout is
+ * a striping request.
  */
 void mdt_fix_lov_magic(struct mdt_thread_info *info, void *eadata)
 {
-	struct lov_user_md_v1 *v1 = eadata;
-
-	LASSERT(v1);
-
-	if (unlikely(req_is_replay(mdt_info_req(info)))) {
-		if ((v1->lmm_magic & LOV_MAGIC_MASK) == LOV_MAGIC_MAGIC)
-			v1->lmm_magic |= LOV_MAGIC_DEFINED;
-		else if ((v1->lmm_magic & __swab32(LOV_MAGIC_MAGIC)) ==
-			 __swab32(LOV_MAGIC_MAGIC))
-			v1->lmm_magic |= __swab32(LOV_MAGIC_DEFINED);
-	}
+	mdt_lov_magic_set_defined(eadata,
+				  req_capsule_get_size(info->mti_pill,
+						       &RMF_EADATA,
+						       RCL_CLIENT),
+				  req_is_replay(mdt_info_req(info)));
 }
 
 static int mdt_open_unpack(struct mdt_thread_info *info)

@@ -3975,6 +3975,9 @@ int lod_use_defined_striping(const struct lu_env *env,
 		if ((!mo->ldo_is_composite || lod_comp_inited(lod_comp)) &&
 		    !(lod_comp->llc_pattern & LOV_PATTERN_F_RELEASED) &&
 		    !(lod_comp->llc_pattern & LOV_PATTERN_MDT)) {
+			/* no stripes, from the layout or an empty extent */
+			if (lod_comp->llc_stripe_count == 0)
+				GOTO(out, rc = -EINVAL);
 			rc = lod_initialize_objects(env, mo, objs, i);
 			if (rc)
 				GOTO(out, rc);
@@ -4833,7 +4836,8 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 		RETURN(d ? PTR_ERR(d) : -EINVAL);
 	LASSERT(lo->ldo_comp_cnt > comp_idx && lo->ldo_comp_entries != NULL);
 	lod_comp = &lo->ldo_comp_entries[comp_idx];
-	LASSERT(!(lod_comp->llc_flags & LCME_FL_EXTENSION));
+	if (lod_comp->llc_flags & LCME_FL_EXTENSION)
+		RETURN(-EINVAL);
 
 	/* A foreign/HSM component is being created */
 	if (lod_comp->llc_magic == LOV_MAGIC_FOREIGN)
@@ -4999,7 +5003,8 @@ int lod_comp_prep_create(const struct lu_env *env, struct lod_object *lo,
 		/*
 		 * no striping has been created so far
 		 */
-		LASSERT(lod_comp->llc_stripe_count);
+		if (lod_comp->llc_stripe_count == 0)
+			GOTO(out, rc = -EINVAL);
 		/*
 		 * statfs and check OST targets now, since ld_active_tgt_count
 		 * could be changed if some OSTs are [de]activated manually.
@@ -5137,7 +5142,8 @@ put_ldts:
 			struct dt_object  *o;
 
 			o = lod_comp->llc_stripe[i];
-			LASSERT(o);
+			if (!o)
+				GOTO(out, rc = -EINVAL);
 
 			rc = lod_sub_declare_create(env, o, attr, NULL,
 						    NULL, th);

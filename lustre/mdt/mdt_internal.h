@@ -952,6 +952,7 @@ int mdt_pack_size2body(struct mdt_thread_info *info,
 int mdt_getxattr(struct mdt_thread_info *info);
 int mdt_reint_setxattr(struct mdt_thread_info *info,
 		       struct mdt_lock_handle *lh);
+void mdt_lov_magic_set_defined(void *eadata, size_t len, bool defined);
 
 void mdt_reconstruct(struct mdt_thread_info *info, struct mdt_lock_handle *lh);
 void mdt_reconstruct_generic(struct mdt_thread_info *mti,

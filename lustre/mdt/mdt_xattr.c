@@ -734,6 +734,10 @@ int mdt_reint_setxattr(struct mdt_thread_info *info,
 		mdt_fail_write(env, info->mti_mdt->mdt_bottom,
 			       OBD_FAIL_MDS_SETXATTR_WRITE);
 
+		if (strcmp(xattr_name, XATTR_LUSTRE_LOV) == 0)
+			mdt_lov_magic_set_defined(rr->rr_eadata, xattr_len,
+						  false);
+
 		buf->lb_buf = rr->rr_eadata;
 		buf->lb_len = xattr_len;
 		rc = mo_xattr_set(env, child, buf, xattr_name, flags);
