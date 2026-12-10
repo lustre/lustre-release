@@ -189,6 +189,11 @@ void ldlm_lock_put(struct ldlm_lock *lock)
 	if (refcount_dec_and_test(&lock->l_handle.h_ref)) {
 		struct ldlm_resource *res;
 
+		/* pairs with the release in refcount_dec_and_test(), which
+		 * gives no acquire ordering on some kernels (e.g. RHEL8)
+		 */
+		smp_rmb();
+
 		LDLM_DEBUG(lock,
 			   "final lock_put on destroyed lock, freeing it.");
 
