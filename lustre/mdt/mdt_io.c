@@ -1240,6 +1240,10 @@ int mdt_fiemap_get(struct tgt_session_info *tsi)
 	if (!fm_key)
 		RETURN(err_serious(-EPROTO));
 
+	if (fm_key->lfik_fiemap.fm_extent_count >
+	    fiemap_size_to_count(PTLRPC_MAX_BUFLEN))
+		RETURN(err_serious(-EPROTO));
+
 	rlen = fiemap_count_to_size(fm_key->lfik_fiemap.fm_extent_count);
 	req_capsule_set_size(tsi->tsi_pill, &RMF_FIEMAP_VAL, RCL_SERVER, rlen);
 	rc = req_capsule_server_pack(tsi->tsi_pill);

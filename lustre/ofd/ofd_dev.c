@@ -1151,6 +1151,10 @@ static int ofd_get_info_hdl(struct tgt_session_info *tsi)
 
 		CDEBUG(D_INODE, "get FIEMAP of object "DFID"\n", PFID(fid));
 
+		if (fm_key->lfik_fiemap.fm_extent_count >
+		    fiemap_size_to_count(PTLRPC_MAX_BUFLEN))
+			RETURN(err_serious(-EPROTO));
+
 		replylen = fiemap_count_to_size(
 					fm_key->lfik_fiemap.fm_extent_count);
 		req_capsule_set_size(tsi->tsi_pill, &RMF_FIEMAP_VAL,

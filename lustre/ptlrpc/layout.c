@@ -2290,11 +2290,14 @@ swabber_dumper_helper(struct req_capsule *pill,
 	 * For MINIMUM_SIZE fields, preserve actual wire buffer length
 	 * so rmf_swab_len can detect the struct version.
 	 */
-	if (!array && !(field->rmf_flags & RMF_F_MINIMUM_SIZE))
-		len = field->rmf_size;
-	for (p = value, i = 0, n = len / field->rmf_size;
-	     i < n;
-	     i++, p += field->rmf_size) {
+	if (array || field->rmf_flags & RMF_F_MINIMUM_SIZE) {
+		n = len / field->rmf_size;
+	} else {
+		n = 1;
+		if (field->rmf_size > 0)
+			len = field->rmf_size;
+	}
+	for (p = value, i = 0; i < n; i++, p += field->rmf_size) {
 		if (dump) {
 			CDEBUG(D_RPCTRACE, "Dump of %s%sfield %s element %d follows\n",
 			       do_swab ? "unswabbed " : "",

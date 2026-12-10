@@ -2299,23 +2299,30 @@ static void lustre_swab_fiemap_hdr(struct fiemap *fiemap)
 
 int lustre_swab_fiemap(struct fiemap *fiemap, __u32 len)
 {
-	__u32 i, size, count;
+	__u32 count;
+	__u32 i;
+	int rc = 0;
+
+	if (len < sizeof(*fiemap))
+		return -EPROTO;
 
 	lustre_swab_fiemap_hdr(fiemap);
 
-	size = fiemap_count_to_size(fiemap->fm_mapped_extents);
+	/* A count-only reply carries a count with no extent records. */
+	if (!fiemap->fm_extent_count)
+		return sizeof(*fiemap);
+
 	count = fiemap->fm_mapped_extents;
-	if (unlikely(size > len)) {
-		count = (len - sizeof(struct fiemap)) /
-			sizeof(struct fiemap_extent);
+	if (count > fiemap_size_to_count(len)) {
+		count = fiemap_size_to_count(len);
 		fiemap->fm_mapped_extents = count;
-		size = -EOVERFLOW;
+		rc = -EOVERFLOW;
 	}
-	/* still swab extents as we cannot yet pass rc to callers */
+
 	for (i = 0; i < count; i++)
 		lustre_swab_fiemap_extent(&fiemap->fm_extents[i]);
 
-	return size;
+	return rc ?: fiemap_count_to_size(count);
 }
 
 void lustre_swab_fiemap_info_key(struct ll_fiemap_info_key *fiemap_info)

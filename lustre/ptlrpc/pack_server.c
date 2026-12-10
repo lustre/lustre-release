@@ -42,7 +42,8 @@ int lustre_swab_object_update_reply(struct object_update_reply *our, __u32 len)
 
 		__swab16s(&our->ourp_lens[i]);
 		ourp = object_update_result_get(our, i, NULL);
-		if (ourp == NULL)
+		if (ourp == NULL ||
+		    (char *)ourp + sizeof(*ourp) > (char *)our + len)
 			return -EPROTO;
 		lustre_swab_object_update_result_no_len(ourp);
 	}
