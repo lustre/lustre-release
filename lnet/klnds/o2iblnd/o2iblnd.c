@@ -781,7 +781,6 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 	conn->ibc_state = IBLND_CONN_INIT;
 	conn->ibc_version = version;
 	conn->ibc_peer = peer_ni;		/* I take the caller's ref */
-	cmid->context = conn;			/* for future CM callbacks */
 	conn->ibc_cmid = cmid;
 	conn->ibc_max_frags = peer_ni->ibp_max_frags;
 	conn->ibc_queue_depth = peer_ni->ibp_queue_depth;
@@ -958,9 +957,8 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 			conn->ibc_nrx -= IBLND_RX_MSGS(conn) - i;
 			spin_unlock_irqrestore(&sched->ibs_lock, flags);
 
-			/* cmid will be destroyed by CM(ofed) after cm_callback
-			 * returned, so we can't refer it anymore
-			 * (by kiblnd_connd()->kiblnd_destroy_conn)
+			/* The caller disposes of cmid, so the conn must not
+			 * refer to it (by kiblnd_connd()->kiblnd_destroy_conn)
 			 */
 			rdma_destroy_qp(conn->ibc_cmid);
 			conn->ibc_cmid = NULL;
@@ -981,6 +979,8 @@ kiblnd_create_conn(struct kib_peer_ni *peer_ni, struct rdma_cm_id *cmid,
 	LASSERT(state == IBLND_CONN_ACTIVE_CONNECT ||
 		state == IBLND_CONN_PASSIVE_WAIT);
 	conn->ibc_state = state;
+	/* for CM callbacks. A failed create leaves no freed conn here. */
+	cmid->context = conn;
 
 	/* 1 more conn */
 	atomic_inc(&peer_ni->ibp_nconns);
@@ -3854,6 +3854,7 @@ kiblnd_base_shutdown(void)
 {
 	struct kib_sched_info *sched;
 	struct kib_peer_ni *peer_ni;
+	struct rdma_cm_id *cmid;
 	int i;
 
 	LASSERT(list_empty(&kiblnd_data.kib_devs));
@@ -3901,6 +3902,12 @@ kiblnd_base_shutdown(void)
 				       !atomic_read(&kiblnd_data.kib_nthreads),
 				       "Waiting for %d threads to terminate\n",
 				       atomic_read(&kiblnd_data.kib_nthreads));
+
+		/* connd can stop before it destroys each cm_id */
+		while ((cmid = kiblnd_data.kib_connd_cmids) != NULL) {
+			kiblnd_data.kib_connd_cmids = cmid->context;
+			rdma_destroy_id(cmid);
+		}
 		fallthrough;
 
 	case IBLND_INIT_NOTHING:

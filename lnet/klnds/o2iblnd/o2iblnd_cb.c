@@ -3693,6 +3693,50 @@ failed:
 	kiblnd_connreq_done(conn, 0);
 }
 
+/* rdma_cm calls this handler for a cm_id that waits for connd to destroy it */
+static int
+kiblnd_dead_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
+{
+	return 0;
+}
+
+/* The active connect on @cmid failed in a route event. A non-zero return
+ * makes rdma_cm destroy @cmid in its ordered workqueue cma_wq. The destroy
+ * waits for each ref on @cmid. A neighbour or an address change can queue
+ * work with a ref on @cmid behind this event on cma_wq. Then the destroy
+ * waits forever. Thus return 0, and connd destroys @cmid.
+ */
+static int
+kiblnd_route_failed(struct rdma_cm_id *cmid, struct kib_peer_ni *peer_ni,
+		    int rc)
+{
+	unsigned long flags;
+
+	kiblnd_peer_connect_failed(peer_ni, 1, rc);
+
+	/* The context can point to a freed peer_ni. The queued work sends
+	 * UNREACHABLE. rdma_cm holds the handler mutex, so no event reads
+	 * the context after the handler change.
+	 */
+	cmid->event_handler = kiblnd_dead_cm_callback;
+
+	spin_lock_irqsave(&kiblnd_data.kib_connd_lock, flags);
+	cmid->context = NULL;
+	if (kiblnd_data.kib_connd_cmids_tail)
+		kiblnd_data.kib_connd_cmids_tail->context = cmid;
+	else
+		kiblnd_data.kib_connd_cmids = cmid;
+	kiblnd_data.kib_connd_cmids_tail = cmid;
+	wake_up(&kiblnd_data.kib_connd_waitq);
+	spin_unlock_irqrestore(&kiblnd_data.kib_connd_lock, flags);
+
+	/* After the list add: kiblnd_shutdown() waits for the last peer, so
+	 * kiblnd_base_shutdown() finds each cm_id on the list
+	 */
+	kiblnd_peer_decref(peer_ni);
+	return 0;
+}
+
 static int
 kiblnd_active_connect(struct rdma_cm_id *cmid)
 {
@@ -3713,13 +3757,15 @@ kiblnd_active_connect(struct rdma_cm_id *cmid)
 
 	read_unlock_irqrestore(&kiblnd_data.kib_global_lock, flags);
 
-	conn = kiblnd_create_conn(peer_ni, cmid, IBLND_CONN_ACTIVE_CONNECT,
-				  version);
-	if (conn == NULL) {
-		kiblnd_peer_connect_failed(peer_ni, 1, -ENOMEM);
-		kiblnd_peer_decref(peer_ni); /* lose cmid's ref */
-		return -ENOMEM;
-	}
+	/* hold the CM thread, then fail as kiblnd_create_conn() can */
+	if (CFS_FAIL_TIMEOUT(CFS_FAIL_NAMED(O2IBLND_CONN_CREATE),
+			     cfs_fail_val))
+		conn = NULL;
+	else
+		conn = kiblnd_create_conn(peer_ni, cmid,
+					  IBLND_CONN_ACTIVE_CONNECT, version);
+	if (conn == NULL)
+		return kiblnd_route_failed(cmid, peer_ni, -ENOMEM);
 
 	/* conn "owns" cmid now, so I return success from here on to ensure the
 	 * CM callback doesn't destroy cmid. conn also takes over cmid's ref
@@ -3928,9 +3974,7 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 		peer_ni = cmid->context;
 		CNETERR("%s: ROUTE ERROR %d cm_id %p\n",
 			libcfs_nidstr(&peer_ni->ibp_nid), event->status, cmid);
-		kiblnd_peer_connect_failed(peer_ni, 1, -EHOSTUNREACH);
-		kiblnd_peer_decref(peer_ni);
-		return -EHOSTUNREACH;           /* rc != 0 destroys cmid */
+		return kiblnd_route_failed(cmid, peer_ni, -EHOSTUNREACH);
 
 	case RDMA_CM_EVENT_ROUTE_RESOLVED:
 		peer_ni = cmid->context;
@@ -3942,9 +3986,7 @@ kiblnd_cm_callback(struct rdma_cm_id *cmid, struct rdma_cm_event *event)
 
 		CNETERR("Can't resolve route for %s: %d cm_id %p\n",
 			libcfs_nidstr(&peer_ni->ibp_nid), event->status, cmid);
-		kiblnd_peer_connect_failed(peer_ni, 1, event->status);
-		kiblnd_peer_decref(peer_ni);
-		return event->status;           /* rc != 0 destroys cmid */
+		return kiblnd_route_failed(cmid, peer_ni, event->status);
 
 	case RDMA_CM_EVENT_UNREACHABLE:
 		conn = READ_ONCE(cmid->context);
@@ -4305,6 +4347,7 @@ kiblnd_connd(void *arg)
 	wait_queue_entry_t wait;
 	unsigned long flags;
 	struct kib_conn *conn;
+	struct rdma_cm_id *cmid;
 	int timeout;
 	int i;
 	bool dropped_lock;
@@ -4320,6 +4363,22 @@ kiblnd_connd(void *arg)
 		int reconn = 0;
 
 		dropped_lock = false;
+
+		cmid = kiblnd_data.kib_connd_cmids;
+		if (cmid) {
+			kiblnd_data.kib_connd_cmids = cmid->context;
+			if (!kiblnd_data.kib_connd_cmids)
+				kiblnd_data.kib_connd_cmids_tail = NULL;
+
+			spin_unlock_irqrestore(lock, flags);
+			dropped_lock = true;
+
+			rdma_destroy_id(cmid);
+			CDEBUG(D_NET, "destroyed cm_id %p of a failed route\n",
+			       cmid);
+
+			spin_lock_irqsave(lock, flags);
+		}
 
 		conn = list_first_entry_or_null(&kiblnd_data.kib_connd_zombies,
 						struct kib_conn, ibc_list);

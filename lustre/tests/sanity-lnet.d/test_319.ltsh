@@ -1,0 +1,205 @@
+# ---
+# summary: A failed connect does not block the rdma_cm workqueue
+# jira: LU-21511
+# description: >
+#   rdma_cm sends the route event of a RoCE connect from its ordered
+#   workqueue.  If the conn create fails and the callback returns
+#   non-zero, rdma_cm destroys the cm_id in that workqueue.  The destroy
+#   waits for the work of a neighbour change that is queued behind it,
+#   so the workqueue stops for good.  The test uses Soft-RoCE on 2 nodes.
+#   It holds the route event, changes the MAC of the peer, and fails the
+#   conn create.  connd must destroy the cm_id, and a new connect must
+#   work.
+# keywords: [o2iblnd, lnet, rdma]
+# duration: 15
+# start: stopped
+# modifies: [lnet, fail_loc, debug]
+# observes: [debug_log]
+# ...
+
+# Print each RDMA device on interface $2 of node $1, one per line, as
+# "<dev> rxe" for a Soft-RoCE device or "<dev> hw" for another device
+rdma_devs_on_if_319() {
+	local node=$1
+	local intf=$2
+	local rxe=$(do_node $node "grep -H . /sys/class/infiniband/*/parent" \
+		    2>/dev/null |
+		    awk -F'[/:]' -v i=$intf '$NF == i { print $5 }')
+
+	do_node $node "rdma link show" |
+		awk -v i=$intf -v rxe=" $(echo $rxe) " '$NF == i {
+			split($2, d, "/")
+			print d[1], index(rxe, " " d[1] " ") ? "rxe" : "hw" }' |
+		sort -u
+}
+
+# Undo the changes of setup_o2ib_rxe_319(). Each step is safe to run again.
+# $1 is the remote node. $2 and later are the nodes that get rxe319.
+cleanup_319() {
+	local rpeer=$1
+	local node
+
+	# The EXIT trap runs with errexit on. Do all the steps.
+	set +e
+	shift
+	$LCTL set_param fail_loc=0 &>/dev/null
+	# Unload LNet before the delete, so that no conn holds the link
+	do_node $rpeer $LUSTRE_RMMOD &>/dev/null
+	cleanup_lnet &>/dev/null
+	for node in "$@"; do
+		do_node $node "rdma link delete rxe319" &>/dev/null
+	done
+}
+
+# Put a Soft-RoCE link and an o2ib net on this node and on the first
+# remote node. Set rpeer, lif, lnid and rnid of the caller.
+setup_o2ib_rxe_319() {
+	local rnodes=( $(remote_nodes_list | tr ',' ' ') )
+
+	(( ${#rnodes[@]} > 0 )) || skip "Need at least 1 remote node"
+
+	rpeer=${rnodes[0]}
+
+	local node
+
+	for node in $HOSTNAME $rpeer; do
+		do_node $node "rdma link help 2>&1 | grep -q 'link add'" ||
+			skip_env "Need rdma link add on $node"
+		do_node $node "modprobe rdma_rxe" &>/dev/null ||
+			skip_env "Need rdma_rxe on $node"
+		do_node $node "modinfo ko2iblnd ||
+			ls $LUSTRE/../lnet/klnds/o2iblnd/ko2iblnd.ko" \
+			&>/dev/null || skip_env "Need ko2iblnd on $node"
+	done
+
+	# The o2ib net goes on the interface of the suite net, whatever
+	# NETTYPE is, and on the interface of the remote node that leads to it
+	lif=${INTERFACES[0]}
+
+	local lip=$(ip -o -4 addr show dev $lif | awk '{ print $4 }' |
+		    cut -d/ -f1 | head -n 1)
+
+	[[ -n $lip ]] || skip "Need an IPv4 address on $lif"
+
+	local rif=$(do_node $rpeer "ip -o route get $lip" |
+		    sed -n 's/.* dev \([^ ]*\).*/\1/p')
+
+	[[ -n $rif ]] || skip "Need a route from $rpeer to $lip"
+
+	local -A intf=( [$HOSTNAME]=$lif [$rpeer]=$rif )
+	local added=()
+	local devs
+	local nif
+
+	for node in $HOSTNAME $rpeer; do
+		nif=${intf[$node]}
+		[[ $(do_node $node "cat /sys/class/net/$nif/type") == 1 ]] ||
+			skip "Need an Ethernet interface on $node"
+		devs=$(rdma_devs_on_if_319 $node $nif)
+		! grep -q " hw$" <<<"$devs" ||
+			skip "$nif on $node has an RDMA device"
+		grep -q " rxe$" <<<"$devs" || added+=( $node )
+	done
+
+	stack_trap "cleanup_319 $rpeer ${added[*]}"
+
+	cleanup_lnet || error "Failed to cleanup LNet"
+	do_node $rpeer $LUSTRE_RMMOD ||
+		error "Failed to unload modules on $rpeer"
+
+	for node in ${added[@]}; do
+		nif=${intf[$node]}
+		do_node $node "rdma link add rxe319 type rxe netdev $nif" ||
+			error "Failed to add a Soft-RoCE link on $node"
+	done
+
+	do_rpc_nodes $HOSTNAME,$rpeer load_lnet || error "Failed to load LNet"
+	do_rpc_nodes $HOSTNAME,$rpeer load_module \
+		../lnet/klnds/o2iblnd/ko2iblnd ||
+			error "Failed to load ko2iblnd"
+	for node in $HOSTNAME $rpeer; do
+		do_node $node "$LNETCTL lnet configure" ||
+			error "Failed to configure LNet on $node rc = $?"
+		nif=${intf[$node]}
+		do_node $node "$LNETCTL net add --net o2ib --if $nif" ||
+			error "Failed to add o2ib on $node rc = $?"
+	done
+
+	lnid=$($LCTL list_nids | grep "@o2ib$")
+	rnid=$(do_node $rpeer "$LCTL list_nids" | grep "@o2ib$")
+
+	[[ -n $lnid && -n $rnid ]] || error "Failed to find an o2ib NID"
+}
+
+test_319() {
+	local rpeer
+	local lif
+	local lnid
+	local rnid
+
+	setup_o2ib_rxe_319
+
+	local rip=${rnid%@*}
+	local fake=02:00:00:00:03:19
+	local dklog=$TMP/sanity-lnet-$testnum-dk.log
+	local destroyed="destroyed cm_id .* of a failed route"
+	local rmac
+	local pingpid
+	local i
+
+	$LCTL set_param debug=+net
+	$LCTL clear
+	rm -f $dklog
+
+	# Hold the rdma_cm workqueue in the route event for 5 s. Then fail
+	# the conn create. The ping makes the connect.
+	$LCTL set_param fail_loc=O2IBLND_CONN_CREATE,once fail_val=5
+	$LNETCTL ping --timeout 30 $rnid &>/dev/null &
+	pingpid=$!
+	stack_trap "kill $pingpid &>/dev/null && wait $pingpid &>/dev/null ||
+		true"
+	for ((i = 0; i < 20; i++)); do
+		(( $($LCTL get_param -n fail_loc) & 0x40000000 )) && break
+		sleep 0.25
+	done
+	(( $($LCTL get_param -n fail_loc) & 0x40000000 )) ||
+		error "The connect did not get to the route event in 5 s"
+
+	# The address resolve of the connect made the neighbour entry
+	rmac=$(ip neigh show $rip dev $lif |
+	       awk '{ for (i = 1; i < NF; i++)
+			if ($i == "lladdr") print $(i + 1) }')
+	[[ -n $rmac ]] || error "No neighbour entry for $rip on $lif"
+
+	# Change the MAC of the peer one time. This queues work that holds
+	# a ref on the cm_id behind the route event. No command can go to
+	# $rpeer until the MAC is back. On some kernels, a second change
+	# while the work is queued leaks a ref on the cm_id.
+	stack_trap "ip neigh replace $rip lladdr $rmac dev $lif nud reachable"
+	ip neigh replace $rip lladdr $fake dev $lif nud permanent ||
+		error "Failed to change the MAC of $rip"
+
+	# Without the fix, the destroy in the rdma_cm workqueue never ends.
+	# Show its stack, and fail in 20 s.
+	for ((i = 0; i < 20; i++)); do
+		sleep 1
+		$LCTL dk >> $dklog
+		grep -q "$destroyed" $dklog && break
+	done
+	ip neigh replace $rip lladdr $rmac dev $lif nud reachable
+	if ! grep "$destroyed" $dklog; then
+		grep -l _destroy_id /proc/[0-9]*/stack 2>/dev/null |
+			while read -r i; do echo "$i:"; cat $i; done
+		error "The cm_id of the failed connect is not destroyed in 20 s"
+	fi
+	# LNet can make a new connect for this ping, so it can pass
+	wait $pingpid || true
+	$LCTL set_param fail_loc=0
+
+	# The rdma_cm workqueue must send the route event of a new connect
+	for ((i = 0; i < 30; i++)); do
+		$LNETCTL ping $rnid &>/dev/null && return 0
+		sleep 1
+	done
+	error "No ping to $rnid 30 s after the failed connect"
+}

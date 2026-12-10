@@ -503,6 +503,11 @@ struct kib_data {
 	struct list_head	kib_reconn_list;
 	/* peers wait for reconnection */
 	struct list_head	kib_reconn_wait;
+	/* cm_ids of failed connects for connd to destroy, in order,
+	 * linked by their context
+	 */
+	struct rdma_cm_id	*kib_connd_cmids;
+	struct rdma_cm_id	*kib_connd_cmids_tail;
 	/*
 	 * The second that peers are pulled out from \a kib_reconn_wait
 	 * for reconnection.
