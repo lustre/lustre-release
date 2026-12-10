@@ -13011,6 +13011,8 @@ test_60j() {
 	local mdt_dev
 	local tmpfile
 	local plain
+	local size
+	local errs
 
 	changelog_register || error "cannot register changelog user"
 
@@ -13037,6 +13039,17 @@ test_60j() {
 
 	size=$(do_facet $SINGLEMDS "$DEBUGFS -c -R 'dump $plain $tmpfile' \
 		$mdt_dev; stat -c %s $tmpfile")
+
+	# LU-21471: every chunk must end in a padding record, not zeroes
+	if (( $MDS1_VERSION >= $(version_code 2.17.63.48) )); then
+		(( size > 2 * 8192 )) ||
+			error "llog size $size has no full record chunk"
+		errs=$(do_facet $SINGLEMDS "$llog_reader $tmpfile" |
+			grep "^error:")
+		[[ -z "$errs" ]] ||
+			error "llog_reader found errors in good llog: $errs"
+	fi
+
 	echo "Truncate llog from $size to $((size - size % 8192))"
 	size=$((size - size % 8192))
 	do_facet $SINGLEMDS $TRUNCATE $tmpfile $size

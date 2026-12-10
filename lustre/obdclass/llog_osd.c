@@ -133,8 +133,8 @@ static int llog_osd_exist(struct llog_handle *handle)
  * * %0 on successful padding write
  * * %negative error if write failed
  */
-static int llog_osd_pad(const struct lu_env *env, struct dt_object *o,
-			loff_t *off, int len, int index, struct thandle *th)
+int llog_osd_pad(const struct lu_env *env, struct dt_object *o,
+		 loff_t *off, int len, int index, struct thandle *th)
 {
 	struct llog_thread_info	*lgi = llog_info(env);
 	struct llog_rec_hdr	*rec;
@@ -169,6 +169,7 @@ static int llog_osd_pad(const struct lu_env *env, struct dt_object *o,
 	OBD_FREE(rec, len);
 	RETURN(rc);
 }
+EXPORT_SYMBOL(llog_osd_pad);
 
 /**
  * llog_osd_read_header() - Implementation of the lop_read_header

@@ -327,6 +327,8 @@ static inline atomic_t *llog_inflight_cnt(struct llog_handle *lgh,
 
 /* llog_osd.c */
 extern const struct llog_operations llog_osd_ops;
+int llog_osd_pad(const struct lu_env *env, struct dt_object *o, loff_t *off,
+		 int len, int index, struct thandle *th);
 extern const struct llog_operations llog_common_cat_ops;
 int llog_osd_get_cat_list(const struct lu_env *env, struct dt_device *d,
 			  int idx, int count, struct llog_catid *idarray,

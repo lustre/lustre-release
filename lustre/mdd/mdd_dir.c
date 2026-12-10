@@ -809,6 +809,8 @@ int mdd_changelog_write_rec(const struct lu_env *env,
 		struct dt_object *o = loghandle->lgh_obj;
 		loff_t offset;
 		struct lu_buf lgi_buf;
+		loff_t pad_offset = 0;
+		int pad_idx = 0;
 
 		left = chunk_size - (loghandle->lgh_cur_offset &
 				     (chunk_size - 1));
@@ -816,13 +818,29 @@ int mdd_changelog_write_rec(const struct lu_env *env,
 		mdd = lu2mdd_dev(loghandle->lgh_ctxt->loc_obd->obd_lu_dev);
 		rec = container_of(r, struct llog_changelog_rec, cr_hdr);
 
-		/* Don't use padding records because it require a slot at header
-		 * so previous result of checking llog_is_full(loghandle)
-		 * would be invalid, leave zeroes at the end of block.
-		 * A reader would care about it.
+		/* Records don't cross a chunk boundary.  Fill the end of the
+		 * chunk with a padding record, as llog_osd_write_rec() does.
+		 * Old (2.16) readers need every chunk to end in a valid record
+		 * tail (LU-21471).  The pad uses an index but no bitmap bit.
+		 * The plain llog is always new, so the space left at the end
+		 * of a chunk is never smaller than a padding record.
 		 */
-		if (left != 0 && left < r->lrh_len)
+		if (left != r->lrh_len &&
+		    left < r->lrh_len + LLOG_MIN_REC_SIZE) {
+			pad_offset = loghandle->lgh_cur_offset;
+			pad_idx = ++loghandle->lgh_last_idx;
 			loghandle->lgh_cur_offset += left;
+		}
+
+		/* The pad may have used the last index of this llog.  Return
+		 * -ENOSPC so that llog_cat_add_rec() starts a new llog.
+		 */
+		if (llog_is_full(loghandle)) {
+			up_write(&loghandle->lgh_lock);
+			rc = pad_idx ? llog_osd_pad(env, o, &pad_offset, left,
+						    pad_idx, th) : 0;
+			return rc ?: -ENOSPC;
+		}
 
 		offset = loghandle->lgh_cur_offset;
 		loghandle->lgh_cur_offset += r->lrh_len;
@@ -834,6 +852,13 @@ int mdd_changelog_write_rec(const struct lu_env *env,
 
 		/* drop the loghandle semaphore for parallel writes */
 		up_write(&loghandle->lgh_lock);
+
+		if (pad_idx) {
+			rc = llog_osd_pad(env, o, &pad_offset, left, pad_idx,
+					  th);
+			if (rc)
+				return rc;
+		}
 
 		REC_TAIL(r)->lrt_len = r->lrh_len;
 		REC_TAIL(r)->lrt_index = r->lrh_index;

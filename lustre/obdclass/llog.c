@@ -756,7 +756,13 @@ repeat:
 							 LLOG_MIN_REC_SIZE);
 				if (gap_size > 0) {
 					rec->lrh_len = gap_size;
-					goto next_rec;
+					/* The index of a failed write is not
+					 * in the bitmap, so the outer loop
+					 * may have skipped it already.  Take
+					 * the index of the next record.
+					 */
+					index = 0;
+					continue;
 				}
 				/* make sure that is always next block */
 				cur_offset = chunk_offset + chunk_size;
