@@ -78,6 +78,12 @@ enum qmt_stype {
 	((rtype == LQUOTA_RES_DT && \
 	 stype == QMT_STYPE_MDT) ? true : false)
 
+/* an OST is only a slave of the data pool, MD tgts[OST] is reserved */
+static inline bool qmt_stype_valid(int rtype, int stype)
+{
+	return !(rtype == LQUOTA_RES_MD && stype == QMT_STYPE_OST);
+}
+
 /*
  * Per-pool slave target arrays, indexed by qmt_stype.
  *

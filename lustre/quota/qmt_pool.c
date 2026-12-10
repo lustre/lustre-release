@@ -530,6 +530,13 @@ static int qmt_slv_add(const struct lu_env *env, struct lu_fid *glb_fid,
 	if (rc < 0)
 		return rc;
 
+	if (!qmt_stype_valid(qpi->qpi_rtype, stype)) {
+		CDEBUG(D_QUOTA, "%s: ignoring quota slave index %s in %s pool\n",
+		       qpi->qpi_qmt->qmt_svname, slv_name,
+		       RES_NAME(qpi->qpi_rtype));
+		return 0;
+	}
+
 	CDEBUG(D_QUOTA, "add new idx:%d in %s\n", idx, qpi->qpi_name);
 	rc = qmt_sarr_pool_add(qpi, idx, stype);
 	if (rc && rc != -EEXIST) {
@@ -822,6 +829,14 @@ int qmt_pool_new_conn(const struct lu_env *env, struct qmt_device *qmt,
 	if (rc)
 		RETURN(rc);
 
+	if (!qmt_stype_valid(pool_type, stype)) {
+		rc = -EINVAL;
+		CERROR("%s: quota slave %s cannot join %s pool: rc = %d\n",
+		       qmt->qmt_svname, obd_uuid2str(uuid),
+		       RES_NAME(pool_type), rc);
+		RETURN(rc);
+	}
+
 	pool = qmt_pool_lookup_glb(env, qmt, pool_type);
 	if (IS_ERR(pool))
 		RETURN(PTR_ERR(pool));
@@ -984,6 +999,9 @@ int qmt_pool_lqes_lookup(const struct lu_env *env,
 	int rc, i;
 
 	ENTRY;
+
+	if (!qmt_stype_valid(rtype, stype))
+		RETURN(-EINVAL);
 
 	qti_pools_init(env);
 	rc = 0;
