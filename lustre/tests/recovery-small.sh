@@ -3720,6 +3720,20 @@ test_153() {
 }
 run_test 153 "evict vs reconnect race"
 
+# A client that left without disconnecting holds recovery open until the
+# soft limit, but an update log that cannot be read holds it past the hard
+# limit.
+wait_mds1_recovery_unblocked() {
+	local hard=$(do_facet mds1 $LCTL get_param -n \
+		     mdt.$FSNAME-MDT0000.recovery_time_hard)
+
+	echo waiting mds1 recovery....
+	wait_recovery_complete mds1 $((hard + TIMEOUT))
+
+	do_facet mds1 $LCTL get_param mdt.$FSNAME-MDT0000.recovery_status |
+		grep -w COMPLETE || error "Recovery was blocked"
+}
+
 test_154a() {
 	(( MDS1_VERSION >= $(version_code 2.15.60.2) )) ||
 		skip "need MDS >= v2_15_60-2-ge81805244476 for llog fix"
@@ -3746,11 +3760,7 @@ test_154a() {
 	stop mds1
 	start mds1 $(mdsdevname 1) $MDS_MOUNT_OPTS || error "mds1 start fail"
 
-	echo waiting mds1 recovery....
-	wait_recovery_complete mds1 20
-
-	do_facet mds1 $LCTL get_param mdt.$FSNAME-MDT0000.recovery_status | \
-		grep -w COMPLETE || error "Recovery was blocked"
+	wait_mds1_recovery_unblocked
 }
 run_test 154a "corruption update llog can be skipped"
 
@@ -3841,11 +3851,7 @@ corrupt_update_llog_hdr() {
 	stop mds1
 	start mds1 $(mdsdevname 1) $MDS_MOUNT_OPTS || error "mds1 start fail"
 
-	echo waiting mds1 recovery....
-	wait_recovery_complete mds1 20
-
-	do_facet mds1 $LCTL get_param mdt.$FSNAME-MDT0000.recovery_status | \
-		grep -w COMPLETE || error "Recovery was blocked"
+	wait_mds1_recovery_unblocked
 
 	# recovery also completes if nothing ever opened the corrupt log, so
 	# check that the MDS really read it and threw it away
