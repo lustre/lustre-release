@@ -3066,18 +3066,10 @@ static int lfsck_layout_slave_conditional_destroy(const struct lu_env *env,
 	if (rc != ELDLM_OK)
 		GOTO(put, rc = -EIO);
 
-	dt_write_lock(env, obj, 0);
-	/* Get obj's attr within lock again. */
-	rc = dt_attr_get(env, obj, la);
-	if (rc != 0)
-		GOTO(unlock, rc);
-
-	if (la->la_ctime != 0)
-		GOTO(unlock, rc = -ETXTBSY);
-
+	/* the transaction starts before the object lock is taken (LU-21517) */
 	th = lfsck_trans_create(env, dev, lfsck);
 	if (IS_ERR(th))
-		GOTO(unlock, rc = PTR_ERR(th));
+		GOTO(decref, rc = PTR_ERR(th));
 
 	rc = dt_declare_ref_del(env, obj, th);
 	if (rc != 0)
@@ -3091,9 +3083,21 @@ static int lfsck_layout_slave_conditional_destroy(const struct lu_env *env,
 	if (rc != 0)
 		GOTO(stop, rc);
 
+	dt_write_lock(env, obj, 0);
+	if (dt_object_exists(obj) == 0 || lfsck_is_dead_obj(obj))
+		GOTO(unlock, rc = -ENOENT);
+
+	/* Get obj's attr within lock again. */
+	rc = dt_attr_get(env, obj, la);
+	if (rc != 0)
+		GOTO(unlock, rc);
+
+	if (la->la_ctime != 0)
+		GOTO(unlock, rc = -ETXTBSY);
+
 	rc = dt_ref_del(env, obj, th);
 	if (rc != 0)
-		GOTO(stop, rc);
+		GOTO(unlock, rc);
 
 	rc = dt_destroy(env, obj, th);
 	if (rc == 0)
@@ -3101,13 +3105,15 @@ static int lfsck_layout_slave_conditional_destroy(const struct lu_env *env,
 		       "%s: layout LFSCK destroyed the empty OST-object "DFID" that was created for reparing dangling referenced case. But the original missing OST-object is found now.\n",
 		       lfsck_lfsck2name(lfsck), PFID(fid));
 
-	GOTO(stop, rc);
+	GOTO(unlock, rc);
+
+unlock:
+	dt_write_unlock(env, obj);
 
 stop:
 	dt_trans_stop(env, dev, th);
 
-unlock:
-	dt_write_unlock(env, obj);
+decref:
 	ldlm_lock_decref(&lh, LCK_EX);
 
 put:

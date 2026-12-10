@@ -3158,6 +3158,74 @@ test_18h() {
 }
 run_test 18h "LFSCK can repair crashed PFL extent range"
 
+test_18j() {
+	[[ -z "$FILESET" ]] || skip "Not functional for FILESET set"
+	(( OST1_VERSION >= $(version_code 2.17.63.1) )) ||
+		skip "OST older than 2.17.63.1, LU-21517"
+
+	echo "#####"
+	echo "The target MDT-object layout EA slot is occupied by an OST-object"
+	echo "that LFSCK created to repair a dangling reference. Nobody wrote"
+	echo "to it, so the OST destroys it and LFSCK puts the orphan back."
+	echo "#####"
+
+	check_mount_and_prep
+	mkdir $DIR/$tdir/a1
+	$LFS setstripe -c 1 -i 0 $DIR/$tdir/a1
+	echo "guard" > $DIR/$tdir/a1/f1
+	echo "foo" > $DIR/$tdir/a1/f2
+	cp $DIR/$tdir/a1/f2 $DIR/$tdir/f2.orig
+
+	local fid2=$($LFS path2fid $DIR/$tdir/a1/f2)
+	local obj2=$($LFS getstripe -y $DIR/$tdir/a1/f2 |
+		     awk '/l_fid:/ { print $2 }')
+
+	echo "f2 $fid2 has OST-object $obj2"
+	[[ -n "$obj2" ]] || error "(0) Fail to get the OST-object of f2"
+	cancel_lru_locks osc
+
+	echo "Make f2 reference f1's OST-object, then drop f1 and that object,"
+	echo "so f2 is a dangling reference and its old OST-object an orphan."
+	#define OBD_FAIL_LFSCK_CHANGE_STRIPE	0x1618
+	do_facet $SINGLEMDS $LCTL set_param fail_loc=0x1618
+	chown 1.1 $DIR/$tdir/a1/f2
+	rm -f $DIR/$tdir/a1/f1
+	sync
+	sleep 2
+	do_facet $SINGLEMDS $LCTL set_param fail_loc=0
+
+	echo "stopall to cleanup object cache"
+	stopall > /dev/null
+	echo "setupall"
+	setupall > /dev/null
+	wait_osts_up
+
+	echo "Trigger layout LFSCK to create, then destroy, the dangling object"
+	$START_LAYOUT -r -o -c || error "(1) Fail to start LFSCK for layout!"
+
+	for k in $(seq $MDSCOUNT); do
+		wait_update_facet mds${k} "$LCTL get_param -n \
+			mdd.$(facet_svc mds${k}).lfsck_layout |
+			awk '/^status/ { print \\\$2 }'" "completed" $LTIME ||
+			error "(2) MDS${k} is not the expected 'completed'"
+	done
+
+	local obj=$($LFS getstripe -y $DIR/$tdir/a1/f2 |
+		    awk '/l_fid:/ { print $2 }')
+
+	$LFS getstripe $DIR/$tdir/a1/f2
+	[[ "$obj" == "$obj2" ]] ||
+		error "(3) Expect f2 to have $obj2 back, but got $obj"
+	! ls $MOUNT/.lustre/lost+found/MDT0000/ 2> /dev/null |
+		grep -F -- "-$fid2-" | grep -q -- "-C-" ||
+		error "(4) The orphan of f2 should not go to lost+found"
+
+	echo "f2 should have its original data back"
+	cmp $DIR/$tdir/a1/f2 $DIR/$tdir/f2.orig ||
+		error "(5) Data in $DIR/$tdir/a1/f2 is not the original one"
+}
+run_test 18j "LFSCK replaces an unused OST-object made for a dangling reference"
+
 $LCTL set_param debug=-cache > /dev/null
 
 test_19a() {
