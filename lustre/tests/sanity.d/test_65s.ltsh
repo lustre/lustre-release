@@ -1,0 +1,99 @@
+# ---
+# summary: pool kept on a default layout with spaced-out components
+# jira: LU-12130
+# description: >
+#   When a directory default layout names a pool and a new composite
+#   default layout without a pool is set on it, the MDS adds the pool to
+#   each component.  Components that are larger than their header or not
+#   packed one after the other must give the same result as packed ones.
+# keywords: [lod, pool, layout]
+# duration: 10
+# requires:
+#   mds1_version: 2.17.63
+#   client_version: 2.17.63
+#   tools: [setfattr]
+#   reason: pool-retained default layout rebuilt densely
+# modifies: [pools]
+# observes: []
+# ...
+
+test_65s() {
+	local pool=$TESTNAME
+	local dir=$DIR/$tdir
+	local hdr
+	local ent
+	local lum
+	local dom
+	local val
+	local -a lay
+	local -a npool
+	local n
+
+	pool_add $pool || error "add $pool failed"
+	pool_add_targets $pool 0 $((OSTCOUNT - 1)) 1 ||
+		error "add targets to $pool failed"
+	test_mkdir $dir
+	stack_trap "rm -rf $dir"
+
+	# lov_comp_md_v1 (little endian), two components; size filled in
+	hdr="d00bd60b %s 00000000 0000 0200 0000 0000 00000000"
+	hdr+=" 0000000000000000"
+	# lov_comp_md_entry_v1: extent start, end, offset, size
+	ent=" 00000000 00000000 %s %s %s %s 00000000"
+	ent+=" 0000000000000000 00000000"
+	# lov_user_md_v1, RAID0, 1MiB stripes, one stripe
+	lum=" d00bd10b 01000000 $(printf "%032d" 0) 00001000 0100 ffff"
+	# lov_user_md_v1, DoM, 1MiB
+	dom=" d00bd10b 00010000 $(printf "%032d" 0) 00001000 0000 ffff"
+
+	# first component 64 bytes long, second right after it
+	val=$(printf "$hdr" e0000000)
+	val+=$(printf "$ent" 0000000000000000 0000100000000000 \
+		80000000 40000000)
+	val+=$(printf "$ent" 0000100000000000 ffffffffffffffff \
+		c0000000 20000000)
+	val+="$lum $(printf "%064d" 0)$lum"
+	lay[0]=$val
+	npool[0]=2
+
+	# both components 32 bytes long, with 32 bytes between them
+	val=$(printf "$hdr" e0000000)
+	val+=$(printf "$ent" 0000000000000000 0000100000000000 \
+		80000000 20000000)
+	val+=$(printf "$ent" 0000100000000000 ffffffffffffffff \
+		c0000000 20000000)
+	val+="$lum $(printf "%064d" 0)$lum"
+	lay[1]=$val
+	npool[1]=2
+
+	# DoM component 64 bytes long, OST component right after it
+	val=$(printf "$hdr" e0000000)
+	val+=$(printf "$ent" 0000000000000000 0000100000000000 \
+		80000000 40000000)
+	val+=$(printf "$ent" 0000100000000000 ffffffffffffffff \
+		c0000000 20000000)
+	val+="$dom $(printf "%064d" 0)$lum"
+	lay[2]=$val
+	npool[2]=1
+
+	for n in 0 1 2; do
+		test_mkdir $dir/$n
+		$LFS setstripe -p $pool $dir/$n ||
+			error "setstripe -p $pool $dir/$n failed"
+		setfattr -n lustre.lov -v 0x${lay[n]// /} $dir/$n ||
+			error "setfattr lustre.lov on $dir/$n failed"
+		$LFS getstripe -d $dir/$n
+		(( $($LFS getstripe -d --component-count $dir/$n) == 2 )) ||
+			error "$dir/$n default layout lost a component"
+		(( $($LFS getstripe -d $dir/$n |
+		     grep -c "pool: *$pool$") == ${npool[n]} )) ||
+			error "$dir/$n default layout lost $pool"
+
+		dd if=/dev/zero of=$dir/$n/$tfile bs=1M count=2 status=none ||
+			error "write $dir/$n/$tfile failed"
+		$LFS getstripe $dir/$n/$tfile
+		(( $($LFS getstripe $dir/$n/$tfile |
+		     grep -c "pool: *$pool$") == ${npool[n]} )) ||
+			error "$dir/$n/$tfile not in $pool"
+	done
+}

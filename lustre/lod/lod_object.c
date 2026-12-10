@@ -4712,41 +4712,45 @@ static int lod_get_default_lov_striping(const struct lu_env *env,
  * embed_pool_to_comp_v1() - Helper function to convert compound layout to
  * compound layout with pool
  * @src: source layout
- * @pool: pool to use in \a tgt
+ * @pool: pool to use in @tgt
  * @tgt: target layout [out]
  *
  * Copy lcm_entries array of @src to @tgt. Replace lov_user_md_v1
- * components of @src with lov_user_md_v3 using @pool.
+ * components of @src with lov_user_md_v3 using @pool.  Components are
+ * written to @tgt one after another following the entry array, as the
+ * caller sized @tgt, whatever the component offsets and sizes in @src.
  */
 static void embed_pool_to_comp_v1(const struct lov_comp_md_v1 *src,
 				  const char *pool,
 				  struct lov_comp_md_v1 *tgt)
 {
-	size_t shift;
+	int count = le16_to_cpu(src->lcm_entry_count);
+	struct lov_comp_md_entry_v1 *entry;
 	struct lov_user_md_v1 *lum;
 	struct lov_user_md_v3 *lum3;
-	struct lov_comp_md_entry_v1 *entry;
-	int i;
 	__u32 offset;
+	int i;
 
 	entry = tgt->lcm_entries;
-	shift = 0;
-	for (i = 0; i < le16_to_cpu(src->lcm_entry_count); i++, entry++) {
+	offset = sizeof(*tgt) + count * sizeof(tgt->lcm_entries[0]);
+	for (i = 0; i < count; i++, entry++) {
 		*entry = src->lcm_entries[i];
-		offset = le32_to_cpu(src->lcm_entries[i].lcme_offset);
-		entry->lcme_offset = cpu_to_le32(offset + shift);
+		entry->lcme_offset = cpu_to_le32(offset);
 
-		lum = (struct lov_user_md_v1 *)((char *)src + offset);
-		lum3 = (struct lov_user_md_v3 *)((char *)tgt + offset + shift);
+		lum = (struct lov_user_md_v1 *)((char *)src +
+			le32_to_cpu(src->lcm_entries[i].lcme_offset));
+		lum3 = (struct lov_user_md_v3 *)((char *)tgt + offset);
 		*(struct lov_user_md_v1 *)lum3 = *lum;
 		if (lum->lmm_pattern & cpu_to_le32(LOV_PATTERN_MDT)) {
 			lum3->lmm_magic = cpu_to_le32(LOV_USER_MAGIC_V1);
+			entry->lcme_size = cpu_to_le32(sizeof(*lum));
+			offset += sizeof(*lum);
 		} else {
 			lum3->lmm_magic = cpu_to_le32(LOV_USER_MAGIC_V3);
 			entry->lcme_size = cpu_to_le32(sizeof(*lum3));
 			strscpy(lum3->lmm_pool_name, pool,
 				sizeof(lum3->lmm_pool_name));
-			shift += sizeof(*lum3) - sizeof(*lum);
+			offset += sizeof(*lum3);
 		}
 	}
 }
