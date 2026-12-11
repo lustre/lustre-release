@@ -379,7 +379,11 @@ ssize_t tgt_failure_domain_store(struct obd_device *obd,
 	old_val = READ_ONCE(obd2obt(obd)->obt_failure_domain);
 	WRITE_ONCE(obd2obt(obd)->obt_failure_domain, val);
 
-	rc = lu_env_init(&env, LCT_LOCAL);
+	/* dt_find_or_create() may set up the object through the whole
+	 * device stack when it is not cached, so the env must have the
+	 * context of every layer, as a service thread's does
+	 */
+	rc = lu_env_init(&env, LCT_MD_THREAD | LCT_DT_THREAD);
 	if (rc)
 		goto failure;
 	rc = tgt_failure_domain_write(&env, lut->lut_bottom, val);

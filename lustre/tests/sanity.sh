@@ -42912,6 +42912,10 @@ test_856() {
 	local saved=$(do_facet $facet $LCTL get_param -n $param)
 	stack_trap "do_facet $facet $LCTL set_param -n $param=$saved"
 
+	# drop the cached failure domain object, so setting the domain
+	# has to look it up and set it up again
+	do_facet $facet "sync; echo 3 > /proc/sys/vm/drop_caches"
+
 	# test we can get and set the failure_domain on the OST
 	do_facet $facet "$LCTL set_param $param=$domain"
 	local found=$(do_facet $facet $LCTL get_param -n $param)
@@ -42941,6 +42945,10 @@ test_857() {
 
 	local saved=$(do_facet $facet $LCTL get_param -n $param)
 	stack_trap "do_facet $facet $LCTL set_param -n $param=$saved"
+
+	# drop the cached failure domain object, so setting the domain
+	# has to look it up and set it up again
+	do_facet $facet "sync; echo 3 > /proc/sys/vm/drop_caches"
 
 	# test we can get and set the failure_domain on the MDT
 	do_facet $facet "$LCTL set_param $param=$domain"
