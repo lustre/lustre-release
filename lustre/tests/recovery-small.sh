@@ -149,8 +149,8 @@ test_10a() {
 
 	do_facet client "stat $DIR > /dev/null"  ||
 		error "failed to stat $DIR: $?"
-	drop_bl_callback "chmod 0777 $DIR" ||
-		error "failed to chmod $DIR: $?"
+	# chdmod can fail due to eviction
+	drop_bl_callback "chmod 0777 $DIR"
 
 	# let the client reconnect
 	client_reconnect
