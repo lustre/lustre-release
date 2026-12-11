@@ -20851,12 +20851,11 @@ test_127c() { # LU-12394
 	$LCTL set_param llite.*.extents_stats=c
 	size=512
 	dd if=/dev/zero of=$DIR/$tfile bs=${size}K count=1
+	$LCTL set_param llite.*.stats=clear
 	$MULTIOP $DIR/$tfile OSMRUc || error "$MULTIOP $DIR/$tfile failed"
 	$MULTIOP $DIR/$tfile OSMWUc || error "$MULTIOP $DIR/$tfile failed"
 
 	$LCTL get_param llite.*.extents_stats
-
-	count=$(((size*1024) / PAGE_SIZE))
 
 	bsize=$((2 * PAGE_SIZE / 1024))K
 
@@ -20864,11 +20863,22 @@ test_127c() { # LU-12394
 			grep -m 1 $bsize)
 	reads=$(echo $bucket | awk '{print $5}')
 	writes=$(echo $bucket | awk '{print $9}')
-	# mmap writes fault in the page first, creating an additonal read
-	[ "$reads" -eq $((2 * count)) ] ||
-		error "$reads reads in < $bsize bucket, expect $count"
-	[ "$writes" -eq $count ] ||
-		error "$writes writes in < $bsize bucket, expect $count"
+
+	# The kernel may map more than one page per fault, so count the
+	# faults Lustre saw rather than the pages touched.
+	local faults=$(calc_stats llite.*.stats page_fault)
+	local mkwrites=$(calc_stats llite.*.stats page_mkwrite)
+
+	(( reads >= 2 && reads == faults )) ||
+		error "$reads reads in < $bsize bucket, expect $faults faults"
+	(( writes >= 1 && writes == mkwrites )) ||
+		error "$writes writes in < $bsize bucket, expect $mkwrites"
+
+	# multiop W writes (N + 1) at each 4KiB offset N
+	cancel_lru_locks osc
+	local bad=$(od -An -v -tu1 -w4096 $DIR/$tfile |
+		awk '$1 != NR { print NR - 1; exit }')
+	[[ -z "$bad" ]] || error "mmap write of block $bad was lost"
 }
 run_test 127c "test llite extent stats with regular & mmap i/o"
 
