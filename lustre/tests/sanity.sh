@@ -40416,6 +40416,9 @@ cleanup_test_432() {
 
 test_432() {
 	local tmpdir=$TMP/dir432
+	local cmd="do_facet mgs $LCTL get_param -n"
+	local adm
+	local trs
 
 	(( $MDS1_VERSION >= $(version_code 2.14.52) )) ||
 		skip "Need MDS version at least 2.14.52"
@@ -40426,6 +40429,12 @@ test_432() {
 
 	do_facet mgs $LCTL nodemap_activate 1
 	wait_nm_sync active
+	adm=$($cmd nodemap.default.admin_nodemap)
+	trs=$($cmd nodemap.default.trusted_nodemap)
+	stack_trap "do_facet mgs $LCTL nodemap_modify --name default \
+		    --property admin --value $adm; \
+		    do_facet mgs $LCTL nodemap_modify --name default \
+		    --property trusted --value $trs"
 	do_facet mgs $LCTL nodemap_modify --name default \
 		--property admin --value 1
 	do_facet mgs $LCTL nodemap_modify --name default \

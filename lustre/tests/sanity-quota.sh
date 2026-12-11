@@ -7897,6 +7897,13 @@ test_89()
 	stack_trap "do_facet mgs $LCTL nodemap_activate $act; \
 		    wait_nm_sync active"
 
+	local adm=$($cmd nodemap.default.admin_nodemap)
+	do_facet mgs "$LCTL nodemap_modify --name default \
+		--property admin --value 0"
+	wait_nm_sync default admin_nodemap
+	stack_trap "do_facet mgs $LCTL nodemap_modify --name default \
+		--property admin --value $adm"
+
 	local suid=$($cmd nodemap.default.squash_uid)
 	do_facet mgs "$LCTL nodemap_modify --name default \
 		--property squash_uid --value $TSTID"
@@ -8339,7 +8346,10 @@ test_95a() {
 		--offset $off --limit $lim ||
 			error "cannot set offset $off-$((lim + off - 1))"
 
+	do_facet mgs $LCTL nodemap_modify --name $nm \
+		--property trusted --value 0
 	do_facet mgs $LCTL nodemap_modify --name $nm --property admin --value 1
+	wait_nm_sync $nm trusted_nodemap
 	wait_nm_sync $nm admin_nodemap
 
 	$LFS quota -u 0 $DIR
