@@ -9737,7 +9737,10 @@ test_66h() {
 	local data=$TMP/$tfile.data
 	local size=$((4 * 1048576 - 4000))
 	local extsize=$((4 * 1048576 - 4))
+	local rpcsize=$((1048576 - 4000))
+	local lockless
 	local switched
+	local dirty
 	local hybrid
 	local mode
 	local i
@@ -9753,7 +9756,7 @@ test_66h() {
 	dd if=/dev/urandom of=$tmpfile bs=16384 count=1 ||
 		error "dd $tmpfile failed"
 	cp $tmpfile $testfile || error "cp $testfile failed"
-	for i in "100 50" "4000 200" "4096 100" "5000 4096"; do
+	for i in "100 50" "4000 200" "4096 100" "5000 4096" "1000 12000"; do
 		set -- $i
 		dd if=/dev/urandom of=$data bs=$2 count=1 ||
 			error "dd $data failed"
@@ -9767,6 +9770,18 @@ test_66h() {
 		cmp $tmpfile $testfile ||
 			error "write of $2 bytes at $1 corrupted $testfile"
 	done
+
+	# all but the last page is written direct, in one RPC since
+	# osc_stats can miss updates from RPCs completing in parallel
+	rm -f $testfile
+	clear_stats osc.*.osc_stats
+	dd if=/dev/zero of=$testfile bs=$rpcsize count=1 oflag=direct ||
+		error "direct write of $rpcsize bytes failed"
+	lockless=$($LCTL get_param -n osc.*.osc_stats |
+		   awk '/^lockless_write_bytes/ { n += $2 }
+			END { print n + 0 }')
+	(( lockless >= rpcsize - $(getconf PAGE_SIZE) )) ||
+		error "$lockless of $rpcsize bytes written direct"
 
 	hybrid=$($LCTL get_param -n llite.*.hybrid_io | head -n1)
 	[[ -z "$hybrid" ]] ||
@@ -9784,6 +9799,11 @@ test_66h() {
 				dd if=/dev/zero of=$testfile bs=$size count=1 \
 					oflag=direct ||
 					error "$mode write of $testfile failed"
+				dirty=$($LCTL get_param -n \
+					osc.*.cur_dirty_bytes |
+					awk '{ n += $1 } END { print n + 0 }')
+				(( dirty == 0 )) ||
+					error "$dirty bytes left dirty"
 			else
 				dd if=/dev/zero of=$testfile bs=$size count=1 ||
 					error "$mode write of $testfile failed"

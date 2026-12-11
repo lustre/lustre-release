@@ -2556,6 +2556,7 @@ restart:
 		 */
 		if (((iot == CIT_WRITE) ||
 		    (iot == CIT_READ && flags & IOCB_DIRECT)) &&
+		    !args->via_range_locked &&
 		    !(vio->vui_fd->lfd_file_flags & LL_FILE_GROUP_LOCKED)) {
 			CDEBUG(D_VFSTRACE, "Range lock "RL_FMT"\n",
 			       RL_PARA(&range));
@@ -3210,6 +3211,82 @@ static ssize_t ll_do_tiny_write(struct kiocb *iocb, struct iov_iter *iter)
 	RETURN(result);
 }
 
+static bool ll_dio_enc_split(struct file *file, struct kiocb *iocb,
+			     size_t count)
+{
+	struct inode *inode = file_inode(file);
+
+	/* the aligned part may start unaligned in memory */
+	return iocb->ki_flags & IOCB_DIRECT && is_sync_kiocb(iocb) &&
+	       !(iocb->ki_flags & IOCB_APPEND) && !ll_dio_ciphertext(file) &&
+	       ll_sbi_has_unaligned_dio(ll_i2sbi(inode)) &&
+	       ll_dio_enc_partial_write(inode, iocb->ki_pos, count);
+}
+
+/*
+ * ll_direct_IO() writes a direct write to an encrypted file through the page
+ * cache when it starts within a page or ends within an encryption unit. Split
+ * it so that only the pages holding those ends take that path, which flushes
+ * them before the write returns, and the rest is written direct.
+ */
+static ssize_t ll_dio_enc_split_write(const struct lu_env *env,
+				      struct vvp_io_args *args,
+				      struct file *file)
+{
+	struct ll_inode_info *lli = ll_i2info(file_inode(file));
+	struct ll_file_data *lfd = file->private_data;
+	struct kiocb *iocb = args->u.normal.via_iocb;
+	struct iov_iter *iter = args->u.normal.via_iter;
+	loff_t end = iocb->ki_pos + iov_iter_count(iter);
+	struct range_lock range;
+	loff_t bound[3];
+	ssize_t written = 0;
+	ssize_t rc = 0;
+	int i;
+
+	/* keep the write atomic against other writers on this client */
+	if (!(lfd->lfd_file_flags & LL_FILE_GROUP_LOCKED)) {
+		range_lock_init(&range, iocb->ki_pos, end - 1);
+		rc = range_lock(&lli->lli_write_tree, &range);
+		if (rc < 0)
+			return rc;
+		args->via_range_locked = 1;
+	}
+
+	/* [ki_pos, bound[0]) and [bound[1], end) go through the cache */
+	bound[0] = round_up(iocb->ki_pos, PAGE_SIZE);
+	bound[1] = end & ~LUSTRE_ENCRYPTION_MASK ? round_down(end, PAGE_SIZE) :
+						   end;
+	if (bound[0] >= bound[1])
+		bound[0] = bound[1] = end;
+	bound[2] = end;
+
+	for (i = 0; i < ARRAY_SIZE(bound); i++) {
+		size_t left = iov_iter_count(iter);
+		size_t count;
+
+		if (bound[i] <= iocb->ki_pos)
+			continue;
+
+		count = bound[i] - iocb->ki_pos;
+		iov_iter_truncate(iter, count);
+		rc = ll_file_io_generic(env, args, file, CIT_WRITE,
+					&iocb->ki_pos, count);
+		iov_iter_reexpand(iter, iov_iter_count(iter) + left - count);
+		if (rc > 0)
+			written += rc;
+		if (rc < (ssize_t)count)
+			break;
+	}
+
+	if (args->via_range_locked) {
+		range_unlock(&lli->lli_write_tree, &range);
+		args->via_range_locked = 0;
+	}
+
+	return written ? written : rc;
+}
+
 /* Write to a file (through the page cache).*/
 static ssize_t do_file_write_iter(struct kiocb *iocb, struct iov_iter *from,
 				  const struct ll_ioc_io_scope *ios)
@@ -3293,8 +3370,12 @@ static ssize_t do_file_write_iter(struct kiocb *iocb, struct iov_iter *from,
 	args->via_scope = ios;
 	args->via_hybrid_switched = hybrid_switched;
 
-	rc_normal = ll_file_io_generic(env, args, file, CIT_WRITE,
-				       &iocb->ki_pos, iov_iter_count(from));
+	if (ll_dio_enc_split(file, iocb, iov_iter_count(from)))
+		rc_normal = ll_dio_enc_split_write(env, args, file);
+	else
+		rc_normal = ll_file_io_generic(env, args, file, CIT_WRITE,
+					       &iocb->ki_pos,
+					       iov_iter_count(from));
 
 	/* On success, combine bytes written. */
 	if (rc_tiny >= 0 && rc_normal > 0)

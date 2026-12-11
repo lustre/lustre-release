@@ -1710,6 +1710,8 @@ struct vvp_io_args {
 	const struct ll_ioc_io_scope	*via_scope;
 	/* did we switch this IO from BIO to DIO using hybrid IO? */
 	unsigned int	via_hybrid_switched:1;
+	/* the caller holds the range lock over the whole write */
+	unsigned int	via_range_locked:1;
 };
 
 enum lcc_type {
