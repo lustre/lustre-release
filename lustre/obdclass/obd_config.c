@@ -282,6 +282,8 @@ struct nid_stat *obd_nid_stats_get(struct obd_device *obd, struct nid_stat *ns)
 	struct rhlist_head *exports, *pos;
 	struct nid_stat *ns2 = NULL, *tmp;
 
+	/* rhltable accepts duplicate keys: serialize lookup and insert */
+	spin_lock(&obd->obd_nid_lock);
 	rcu_read_lock();
 	exports = rhltable_lookup(&obd->obd_nid_stats_hash, &ns->nid,
 				  nid_stats_hash_params);
@@ -311,6 +313,7 @@ insert_key:
 	}
 unlock:
 	rcu_read_unlock();
+	spin_unlock(&obd->obd_nid_lock);
 
 	return ns2;
 }
