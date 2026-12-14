@@ -1520,6 +1520,25 @@ static int osp_obd_connect(const struct lu_env *env, struct obd_export **exp,
 }
 
 /**
+ * osp_refresh_update_llog() - re-read the update llog after an eviction
+ * @obd: OSP device
+ *
+ * The target that evicted us may have lost the update llog writes it had
+ * not committed (LU-21572).  Have the update llog catalog on it read
+ * again before the next record is added to it.
+ */
+static void osp_refresh_update_llog(struct obd_device *obd)
+{
+	struct llog_ctxt *ctxt;
+
+	ctxt = llog_get_context(obd, LLOG_UPDATELOG_ORIG_CTXT);
+	if (ctxt) {
+		set_bit(LLOG_CTXT_REFRESH, &ctxt->loc_state);
+		llog_ctxt_put(ctxt);
+	}
+}
+
+/**
  * osp_obd_disconnect() - Implementation of obd_ops::o_disconnect
  * @exp: export to be disconnected.
  *
@@ -1747,6 +1766,7 @@ static int osp_import_event(struct obd_device *obd, struct obd_import *imp,
 		CDEBUG(D_HA, "got connected\n");
 		break;
 	case IMP_EVENT_INVALIDATE:
+		osp_refresh_update_llog(obd);
 		if (d->opd_connect_mdt)
 			osp_invalidate_request(d, true);
 

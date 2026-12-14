@@ -56,6 +56,7 @@ struct cat_handle_data {
 	struct list_head	chd_head;
 	struct llog_handle     *chd_current_log;/* currently open log */
 	struct llog_handle     *chd_next_log;	/* llog to be used next */
+	unsigned int		chd_refresh_gen; /* llog_cat_refresh() count */
 };
 
 struct llog_handle;
@@ -345,6 +346,14 @@ int llog_osd_put_cat_list(const struct lu_env *env, struct dt_device *d,
  */
 #define LLOG_CTXT_FLAG_NORMAL_FID	 0x00000004
 
+/* bits in llog_ctxt::loc_state */
+enum llog_ctxt_state {
+	/* the remote target may have lost uncommitted llog updates, e.g.
+	 * it evicted us: re-read the catalog before the next record
+	 */
+	LLOG_CTXT_REFRESH = 0,
+};
+
 struct llog_ctxt {
 	int			 loc_idx; /* my index the obd array of ctxt's */
 	struct obd_device	*loc_obd; /* points back to the containing obd*/
@@ -357,6 +366,7 @@ struct llog_ctxt {
 	struct mutex		 loc_mutex; /* protect loc_imp */
 	atomic_t		 loc_refcount;
 	long			 loc_flags; /* flags, see above defines */
+	unsigned long		 loc_state; /* enum llog_ctxt_state bits */
 	struct dt_object	*loc_dir;
 	struct local_oid_storage *loc_los_nameless;
 	struct local_oid_storage *loc_los_named;

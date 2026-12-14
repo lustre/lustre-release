@@ -218,28 +218,142 @@ out_destroy:
 	RETURN(rc);
 }
 
-static int llog_cat_refresh(const struct lu_env *env,
-			    struct llog_handle *cathandle)
+/**
+ * llog_cat_unlink_log() - remove a plain llog from its catalog's open list
+ * @cathandle: catalog handle
+ * @loghandle: plain llog handle
+ *
+ * Return: true if @loghandle was still in the list, and the caller has to
+ * drop the reference the list held on it.
+ */
+static bool llog_cat_unlink_log(struct llog_handle *cathandle,
+				struct llog_handle *loghandle)
+{
+	bool linked;
+
+	down_write(&cathandle->lgh_lock);
+	if (cathandle->u.chd.chd_current_log == loghandle)
+		cathandle->u.chd.chd_current_log = NULL;
+	linked = !list_empty(&loghandle->u.phd.phd_entry);
+	list_del_init(&loghandle->u.phd.phd_entry);
+	up_write(&cathandle->lgh_lock);
+
+	return linked;
+}
+
+/**
+ * llog_cat_get_log() - get a reference on the current or next plain llog
+ * @cathandle: catalog handle
+ * @plog: &chd_current_log or &chd_next_log of @cathandle
+ *
+ * llog_cat_refresh() and llog_cat_cleanup() may close the handle, so take
+ * the reference under the catalog lock.
+ *
+ * Return: the handle with a reference, or NULL or an error pointer
+ */
+static struct llog_handle *llog_cat_get_log(struct llog_handle *cathandle,
+					    struct llog_handle **plog)
 {
 	struct llog_handle *loghandle;
-	int rc;
 
-	LASSERT(rwsem_is_locked(&cathandle->lgh_lock));
+	down_read(&cathandle->lgh_lock);
+	loghandle = *plog;
+	if (!IS_ERR_OR_NULL(loghandle))
+		loghandle = llog_handle_get(loghandle);
+	up_read(&cathandle->lgh_lock);
 
-	list_for_each_entry(loghandle, &cathandle->u.chd.chd_head,
-			    u.phd.phd_entry) {
-		if (!llog_exist(loghandle))
-			continue;
+	return loghandle;
+}
 
-		down_write(&loghandle->lgh_lock);
-		rc = llog_read_header(env, loghandle, NULL);
-		up_write(&loghandle->lgh_lock);
-		if (rc)
-			goto out;
+/**
+ * llog_cat_refresh() - read a remote catalog and its plain llogs again
+ * @env: execution environment
+ * @cathandle: remote catalog handle
+ * @stale: a plain llog of the catalog was found stale
+ * @gen: chd_refresh_gen when the stale plain llog was found
+ *
+ * If LLOG_CTXT_REFRESH is set, the remote target may have lost updates
+ * of the catalog and its plain llogs that it had not committed, because
+ * it restarted and evicted us instead of replaying them (LU-21572).  Drop
+ * every cached plain llog and read the catalog header again, as a new
+ * open would.  New records go into a new plain llog, and a plain llog is
+ * opened again from disk when its records are cancelled.  A record that
+ * was declared before the refresh goes into the new plain llog, or fails
+ * if there is none yet.
+ *
+ * Otherwise, if @stale and no other thread refreshed the catalog since
+ * @gen, read the headers of the plain llogs and of the catalog again, and
+ * drop the plain llogs that the target no longer has.
+ *
+ * Return: 0 on success, negative errno on failure
+ */
+static int llog_cat_refresh(const struct lu_env *env,
+			    struct llog_handle *cathandle, bool stale,
+			    unsigned int gen)
+{
+	struct cat_handle_data *chd = &cathandle->u.chd;
+	struct llog_ctxt *ctxt = cathandle->lgh_ctxt;
+	struct llog_handle *loghandle, *tmp;
+	LIST_HEAD(dropped);
+	bool evicted;
+	int rc = 0;
+
+	down_write(&cathandle->lgh_lock);
+	evicted = test_and_clear_bit(LLOG_CTXT_REFRESH, &ctxt->loc_state);
+	if (!evicted && (!stale || chd->chd_refresh_gen != gen)) {
+		up_write(&cathandle->lgh_lock);
+		return 0;
+	}
+
+	chd->chd_refresh_gen++;
+	if (evicted) {
+		list_splice_init(&chd->chd_head, &dropped);
+		chd->chd_current_log = NULL;
+		chd->chd_next_log = NULL;
+		/* don't use the attributes OSP cached before */
+		dt_invalidate(env, cathandle->lgh_obj);
+	} else {
+		list_for_each_entry_safe(loghandle, tmp, &chd->chd_head,
+					 u.phd.phd_entry) {
+			if (!llog_exist(loghandle))
+				continue;
+
+			down_write(&loghandle->lgh_lock);
+			rc = llog_read_header(env, loghandle, NULL);
+			up_write(&loghandle->lgh_lock);
+			if (!rc)
+				continue;
+			if (llog_exist(loghandle))
+				goto out;
+
+			/* the target doesn't have it any more */
+			list_move(&loghandle->u.phd.phd_entry, &dropped);
+			if (chd->chd_current_log == loghandle)
+				chd->chd_current_log = NULL;
+			if (chd->chd_next_log == loghandle)
+				chd->chd_next_log = NULL;
+			rc = 0;
+		}
 	}
 
 	rc = llog_read_header(env, cathandle, NULL);
 out:
+	if (rc && evicted)
+		set_bit(LLOG_CTXT_REFRESH, &ctxt->loc_state);
+	up_write(&cathandle->lgh_lock);
+
+	CDEBUG(D_HA, "%s: refresh catalog "DFID", %s, last index %u: rc = %d\n",
+	       loghandle2name(cathandle), PLOGID(&cathandle->lgh_id),
+	       evicted ? "evicted" : "stale", cathandle->lgh_last_idx, rc);
+
+	list_for_each_entry_safe(loghandle, tmp, &dropped, u.phd.phd_entry) {
+		list_del_init(&loghandle->u.phd.phd_entry);
+		/* a reopen must not use the attributes OSP cached before */
+		if (evicted && loghandle->lgh_obj)
+			dt_invalidate(env, loghandle->lgh_obj);
+		llog_close(env, loghandle);
+	}
+
 	return rc;
 }
 
@@ -293,12 +407,11 @@ static int llog_cat_prep_log(const struct lu_env *env,
 	int rc;
 
 	rc = 0;
-	loghandle = *ploghandle;
+	loghandle = llog_cat_get_log(cathandle, ploghandle);
 	if (!IS_ERR_OR_NULL(loghandle)) {
-		loghandle = llog_handle_get(loghandle);
-		if (loghandle && loghandle->lgh_destroyed) {
+		if (loghandle->lgh_destroyed) {
 			llog_handle_put(env, loghandle);
-		} else if (loghandle) {
+		} else {
 			if (!llog_exist(loghandle))
 				rc = llog_cat_declare_create(env, cathandle,
 							     loghandle, th);
@@ -373,6 +486,7 @@ static struct llog_handle *llog_cat_current_log(const struct lu_env *env,
 		.lgl_oi.oi.oi_seq = 0,
 		.lgl_ogen = 0
 	};
+	bool got;
 
 	ENTRY;
 	if (CFS_FAIL_CHECK(OBD_FAIL_MDS_LLOG_CREATE_FAILED2)) {
@@ -381,10 +495,15 @@ static struct llog_handle *llog_cat_current_log(const struct lu_env *env,
 	}
 
 retry:
+	down_read(&cathandle->lgh_lock);
 	loghandle = cathandle->u.chd.chd_current_log;
-	if (!IS_ERR_OR_NULL(loghandle) && llog_handle_get(loghandle)) {
+	got = !IS_ERR_OR_NULL(loghandle) && llog_handle_get(loghandle);
+	up_read(&cathandle->lgh_lock);
+	if (got) {
 		down_write_nested(&loghandle->lgh_lock, LLOGH_LOG);
-		if (!loghandle->lgh_destroyed && !llog_is_full(loghandle))
+		/* llog_cat_refresh() may have dropped it */
+		if (!loghandle->lgh_destroyed && !llog_is_full(loghandle) &&
+		    loghandle == READ_ONCE(cathandle->u.chd.chd_current_log))
 			RETURN(loghandle);
 		up_write(&loghandle->lgh_lock);
 		lid = loghandle->lgh_id;
@@ -462,23 +581,19 @@ retry:
 		rc = llog_cat_new_log(env, cathandle, loghandle, th);
 		if (rc < 0) {
 			up_write(&loghandle->lgh_lock);
-			llog_handle_put(env, loghandle);
-			if (rc == -EEXIST && retried++ == 0)
+			if (rc == -EEXIST && retried++ == 0) {
+				llog_handle_put(env, loghandle);
 				goto retry;
+			}
 			/* When ENOSPC happened no need to drop loghandle
 			 * a new one would be allocated anyway for next llog_add
 			 * so better to stay with the old.
 			 */
-			if (rc != -ENOSPC) {
-				/* nobody should be trying to use this llog */
-				down_write(&cathandle->lgh_lock);
-				if (cathandle->u.chd.chd_current_log ==
-				    loghandle)
-					cathandle->u.chd.chd_current_log = NULL;
-				list_del_init(&loghandle->u.phd.phd_entry);
-				up_write(&cathandle->lgh_lock);
+			/* nobody should be trying to use this llog */
+			if (rc != -ENOSPC &&
+			    llog_cat_unlink_log(cathandle, loghandle))
 				llog_close(env, loghandle);
-			}
+			llog_handle_put(env, loghandle);
 			CERROR("%s: initialization error: rc = %d\n",
 			       loghandle2name(cathandle), rc);
 			RETURN(rc);
@@ -531,11 +646,21 @@ int llog_cat_declare_add_rec(const struct lu_env *env,
 			     struct llog_rec_hdr *rec, struct thandle *th)
 {
 	struct llog_handle *loghandle = NULL;
+	bool remote = dt_object_remote(cathandle->lgh_obj);
+	unsigned int gen;
 	int retries = 5;
 	int rc;
 
 	ENTRY;
 start:
+	if (remote && unlikely(test_bit(LLOG_CTXT_REFRESH,
+					&cathandle->lgh_ctxt->loc_state))) {
+		rc = llog_cat_refresh(env, cathandle, false, 0);
+		if (rc)
+			GOTO(out, rc);
+	}
+	gen = READ_ONCE(cathandle->u.chd.chd_refresh_gen);
+
 	CDEBUG(D_INFO, "Declare adding to "DOSTID" flags %x count %d\n",
 	       POSTID(&cathandle->lgh_id.lgl_oi),
 	       cathandle->lgh_hdr->llh_flags, cathandle->lgh_hdr->llh_count);
@@ -545,14 +670,10 @@ start:
 	if (rc)
 		GOTO(estale, rc);
 
-	loghandle = cathandle->u.chd.chd_current_log;
-	if (IS_ERR_OR_NULL(loghandle)) { /* low chance race, repeat */
+	loghandle = llog_cat_get_log(cathandle,
+				     &cathandle->u.chd.chd_current_log);
+	if (IS_ERR_OR_NULL(loghandle)) /* low chance race, repeat */
 		GOTO(estale, rc = -ESTALE);
-	} else {
-		loghandle = llog_handle_get(loghandle);
-		if (!loghandle)
-			GOTO(estale, rc = -ESTALE);
-	}
 
 	/* For local llog this would always reserves credits for creation */
 	rc = llog_cat_prep_log(env, cathandle, &cathandle->u.chd.chd_next_log,
@@ -566,10 +687,8 @@ start:
 	llog_handle_put(env, loghandle);
 estale:
 	if (rc == -ESTALE) {
-		if (dt_object_remote(cathandle->lgh_obj)) {
-			down_write(&cathandle->lgh_lock);
-			rc = llog_cat_refresh(env, cathandle);
-			up_write(&cathandle->lgh_lock);
+		if (remote) {
+			rc = llog_cat_refresh(env, cathandle, true, gen);
 			if (rc)
 				RETURN(rc);
 		}
@@ -577,7 +696,7 @@ estale:
 		if (retries > 0)
 			goto start;
 	}
-
+out:
 	if (rc)
 		CWARN("%s: declaration failed, catalog "DFID": rc = %d\n",
 		      loghandle2name(cathandle),
@@ -630,6 +749,16 @@ int llog_cat_cancel_arr_rec(const struct lu_env *env,
 	int  rc;
 
 	ENTRY;
+	/* don't write the old headers to a target that evicted us */
+	if (cathandle && cathandle->lgh_obj &&
+	    dt_object_remote(cathandle->lgh_obj) &&
+	    unlikely(test_bit(LLOG_CTXT_REFRESH,
+			      &cathandle->lgh_ctxt->loc_state))) {
+		rc = llog_cat_refresh(env, cathandle, false, 0);
+		if (rc)
+			RETURN(rc);
+	}
+
 	rc = llog_cat_id2handle(env, cathandle, &loghandle, lgl);
 	if (rc) {
 		CDEBUG(D_HA, "%s: can't find llog handle for "DFID": rc = %d\n",
@@ -872,11 +1001,18 @@ int llog_cat_cleanup(const struct lu_env *env, struct llog_handle *cathandle,
 		/* remove destroyed llog from catalog list and
 		 * chd_current_log variable
 		 */
-		down_write(&cathandle->lgh_lock);
-		if (cathandle->u.chd.chd_current_log == loghandle)
-			cathandle->u.chd.chd_current_log = NULL;
-		list_del_init(&loghandle->u.phd.phd_entry);
-		up_write(&cathandle->lgh_lock);
+		if (!llog_cat_unlink_log(cathandle, loghandle)) {
+			/* llog_cat_refresh() dropped it because the target
+			 * lost it or evicted us.  Its index in the catalog
+			 * may name another llog now; if not, processing the
+			 * catalog removes the record of the destroyed llog.
+			 */
+			CDEBUG(D_HA, "%s: keep index %u of catalog "DFID" for dropped llog "DFID"\n",
+			       loghandle2name(cathandle), index,
+			       PLOGID(&cathandle->lgh_id),
+			       PLOGID(&loghandle->lgh_id));
+			return 0;
+		}
 		LASSERT(index == loghandle->u.phd.phd_cookie.lgc_index ||
 			loghandle->u.phd.phd_cookie.lgc_index == 0);
 		/* llog was opened and keep in a list, close it now */
