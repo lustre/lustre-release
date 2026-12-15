@@ -3436,6 +3436,7 @@ static int lod_ost_alloc_qos(const struct lu_env *env, struct lod_object *lo,
 		rc = -EAGAIN;
 	} else if (nfound < lod_comp->llc_stripe_count) {
 		lod_comp->llc_stripe_count = nfound;
+		rc = 0;
 	}
 
 	/* If there are enough OSTs, a component with overstriping requessted

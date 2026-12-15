@@ -1,0 +1,103 @@
+# ---
+# summary: QoS accepts reduced stripe count after OST error
+# jira: LU-21596
+# description: >
+#   QoS could return a stale ENOSPC after accepting a reduced stripe
+#   count. Verify that file creation succeeds with an acceptable
+#   reduced layout and excludes the OST returning the allocation error.
+# keywords: [lod, osp, qos, striping]
+# duration: 4
+# requires:
+#   ostcount: 4
+#   mds1_version: 2.17.63
+#   client_version: 2.17.63
+#   reason: reduced stripe count with an OST error
+# modifies: [fail_loc, tunables]
+# observes: []
+# ...
+
+test_116c() {
+	[ "$PARALLEL" == "yes" ] && skip "skip parallel run"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+
+	local dir="$DIR/$tdir"
+	local qos="lo[vd].$FSNAME-MDT0000-mdtlov.qos_threshold_rr"
+	local old_rr
+	old_rr=$(do_facet $SINGLEMDS "$LCTL get_param -n $qos" | head -1)
+	[ -n "$old_rr" ] || skip "no QoS"
+
+	local old_fail
+	old_fail=$(do_facet $SINGLEMDS "$LCTL get_param -n fail_loc") ||
+		error "cannot read MDS fail_loc"
+	(( old_fail == 0 )) || skip "MDS fail_loc is already set"
+
+	test_mkdir -i 0 -c 1 "$dir" || error "mkdir $dir failed"
+	stack_trap "rm -rf '$dir'"
+	stack_trap "do_facet $SINGLEMDS $LCTL set_param $qos=$old_rr"
+	do_facet $SINGLEMDS "$LCTL set_param $qos=0" ||
+		error "cannot set QoS threshold"
+
+	$LFS setstripe -c -1 -i -1 "$dir" ||
+		error "cannot set all-OST directory layout"
+	dd if=/dev/zero of="$dir/baseline" bs=1 count=1 \
+		conv=fsync status=none || error "baseline write failed"
+
+	local count
+	count=$($LFS getstripe -c "$dir/baseline") ||
+		error "cannot read baseline stripe count"
+	(( count == OSTCOUNT )) ||
+		skip_env "baseline has $count stripes, expected $OSTCOUNT"
+
+	$LFS setstripe -c 1 -o 1 "$dir/control-before" ||
+		error "OST0001 control failed before injection"
+	dd if=/dev/zero of="$dir/control-before" bs=1 count=1 \
+		conv=fsync status=none || error "OST0001 baseline write failed"
+
+	stack_trap "do_facet $SINGLEMDS $LCTL set_param fail_loc=0"
+        #define OBD_FAIL_MDS_OSC_CREATE_FAIL 0x147
+	do_facet $SINGLEMDS "$LCTL set_param fail_loc=0x147" ||
+		error "cannot enable MDS OSC create fault"
+
+	local control_output
+	if control_output=$(LC_ALL=C $LFS setstripe -c 1 -o 1 \
+			"$dir/control-fault" 2>&1); then
+		error "OST0001 create succeeded with fail_loc=0x147"
+	fi
+	[[ $control_output == *"No space left on device"* ]] ||
+		error "OST0001 fault returned unexpected error: $control_output"
+
+	dd if=/dev/zero of="$dir/injected" bs=1 count=1 \
+		conv=fsync status=none ||
+		error "all-OST write failed with one unavailable OST"
+
+	local requested=$count
+	local minimum=$(( requested - requested / 4 ))
+	count=$($LFS getstripe -c "$dir/injected") ||
+		error "cannot read injected stripe count"
+	(( count >= minimum && count < requested )) ||
+		error "got $count stripes, expected $minimum-$((requested - 1))"
+
+	local layout
+	layout=$($LFS getstripe "$dir/injected") ||
+		error "cannot read injected layout"
+	if printf '%s\n' "$layout" | awk '
+		$1 == "obdidx" { in_layout = 1; next }
+		in_layout && $1 ~ /^[0-9]+$/ && $1 == 1 { found = 1 }
+		END { exit !found }
+	'; then
+		error "reduced layout still contains OST0001"
+	fi
+
+	if control_output=$(LC_ALL=C $LFS setstripe -c 1 -o 1 \
+			"$dir/control-still-faulty" 2>&1); then
+		error "OST0001 fault was inactive after all-OST write"
+	fi
+	[[ $control_output == *"No space left on device"* ]] ||
+		error "OST0001 control returned unexpected error: \
+		$control_output"
+
+	do_facet $SINGLEMDS "$LCTL set_param fail_loc=0" ||
+		error "cannot clear MDS OSC create fault"
+	$LFS setstripe -c 1 -o 1 "$dir/control-after" ||
+		error "OST0001 did not recover after clearing the fault"
+}
