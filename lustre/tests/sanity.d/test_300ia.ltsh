@@ -10,7 +10,7 @@
 #   the good layout is reloaded from the MDS, create works again.
 # keywords: [lmv, dne, migrate]
 # duration: 15
-# modifies: [fail_loc, mount]
+# modifies: [fail_loc, mount, tunables]
 # observes: []
 # requires:
 #   mdtcount: 2
@@ -82,6 +82,10 @@ test_300ia() {
 	remount_client $MOUNT
 	stack_trap "remount_client $MOUNT"
 	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+	# statahead could load the layout of the next directory with the bad
+	# layout change of this one, and it would stay cached.  The remount
+	# restores statahead_max.
+	$LCTL set_param llite.*.statahead_max=0
 
 	for c in "${cases[@]}"; do
 		read -r name flags offset <<< "$c"
