@@ -206,6 +206,13 @@ void client_bulk_callback(struct lnet_event *ev)
 	if (ev->type != LNET_EVENT_UNLINK && ev->status == 0) {
 		desc->bd_nob_transferred += ev->mlength;
 		desc->bd_sender = ev->sender;
+	} else if (ev->status == -EREMOTEIO && desc->bd_is_rdma) {
+		/* P2P DMA memory the NI cannot map, a resend would fail too */
+		spin_lock(&req->rq_lock);
+		req->rq_status = -EREMOTEIO;
+		req->rq_err = 1;
+		spin_unlock(&req->rq_lock);
+		desc->bd_failure = 1;
 	} else {
 		/* start reconnect and resend if network error hit */
 		spin_lock(&req->rq_lock);

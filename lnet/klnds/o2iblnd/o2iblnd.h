@@ -1252,7 +1252,7 @@ int kiblnd_dma_map_sg(struct kib_hca_dev *hdev, struct kib_tx *tx)
 				CDEBUG_LIMIT(D_ERROR,
 					     "%s: HCA lacks P2PDMA for P2P mapping\n",
 					     hdev->ibh_ibdev->name);
-				return 0;
+				return -EREMOTEIO;
 			}
 		}
 	}

@@ -2011,7 +2011,13 @@ kiblnd_reply(struct lnet_ni *ni, struct kib_rx *rx, struct lnet_msg *lntmsg)
 	if (rc != 0) {
 		CERROR("Can't setup GET src for %s: rc = %d\n",
 		       libcfs_nidstr(&target->nid), rc);
-		goto failed_1;
+		tx->tx_hstatus = LNET_MSG_STATUS_LOCAL_ERROR;
+		kiblnd_tx_done(tx);
+		/* tell the peer, which would otherwise wait for its timeout */
+		kiblnd_send_completion(rx->rx_conn, IBLND_MSG_GET_DONE, rc,
+				       rx->rx_msg->ibm_u.get.ibgm_cookie);
+		lnet_finalize(lntmsg, rc);
+		return;
 	}
 
 	rc = kiblnd_init_rdma(rx->rx_conn, tx,
