@@ -1,0 +1,70 @@
+# ---
+# summary: write resent while the OST still commits it
+# jira: LU-21602
+# description: >
+#   When the OST takes longer than the client's RPC timeout to commit a
+#   bulk write, the client resends it and the OST answers the resend with
+#   the first send's reply.  The client must accept that reply rather
+#   than wait for the resend's bulk, which is never fetched, and fail the
+#   write with EIO.  Covers a direct I/O write and a buffered write with
+#   a short last page, both too large for short I/O.
+# keywords: [ptlrpc, osc, ofd, resend, dio]
+# requires:
+#   ost1_version: 2.15.55
+#   client_version: 2.17.63.106
+#   reason: commit delay fail point and write resend fix
+# modifies: [fail_loc, tunables]
+# observes: [debug_log]
+# ...
+
+test_201() {
+	remote_ost_nodsh && skip "remote OST with nodsh"
+
+	local osc="osc.$FSNAME-OST0000-osc-[^mM]*"
+	local resends=$($LCTL get_param -n $osc.resend_count | head -n1)
+	local at_cli=$($LCTL get_param -n at_max)
+	local at_ost=$(do_facet ost1 "$LCTL get_param -n at_max")
+	local delay=30
+
+	dd if=/dev/urandom of=$TMP/$tfile bs=1M count=1 ||
+		error "(0) cannot make source data"
+	dd if=/dev/urandom of=$TMP/$tfile.short bs=2097151 count=1 ||
+		error "(1) cannot make short source data"
+	stack_trap "rm -f $TMP/$tfile $TMP/$tfile.short"
+
+	$LFS setstripe -i 0 -c 1 $DIR/$tfile || error "(2) setstripe failed"
+	$LFS setstripe -i 0 -c 1 $DIR/$tfile.short ||
+		error "(3) setstripe for short page failed"
+	stack_trap "rm -f $DIR/$tfile.short"
+	stack_trap "wait_osc_import_ready client ost1"
+	# the OST commits the write after the client has resent it
+	$LCTL set_param at_max=10 $osc.resend_count=1
+	stack_trap "$LCTL set_param at_max=$at_cli $osc.resend_count=$resends"
+	do_facet ost1 "$LCTL set_param at_max=10"
+	stack_trap "do_facet ost1 $LCTL set_param at_max=$at_ost"
+	#define OBD_FAIL_OFD_COMMITRW_DELAY 0x1e1
+	do_facet ost1 "$LCTL set_param fail_loc=0x1e1 fail_val=$delay"
+	stack_trap "do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0"
+
+	# too large for short I/O, so every send of the write has a bulk
+	do_facet ost1 "$LCTL clear"
+	dd if=$TMP/$tfile of=$DIR/$tfile bs=1M count=1 oflag=direct ||
+		error "(4) write resent during a slow commit failed"
+	do_facet ost1 "$LCTL dk" |
+		grep -q "Found duplicate req in processing" ||
+		error "(5) write was not resent during its commit"
+
+	do_facet ost1 "$LCTL clear"
+	dd if=$TMP/$tfile.short of=$DIR/$tfile.short bs=2097151 count=1 \
+		conv=fsync ||
+		error "(6) short last page write resent during commit failed"
+	do_facet ost1 "$LCTL dk" |
+		grep -q "Found duplicate req in processing" ||
+		error "(7) short last page write was not resent during commit"
+
+	do_facet ost1 "$LCTL set_param fail_loc=0 fail_val=0"
+	cancel_lru_locks osc
+	cmp $TMP/$tfile $DIR/$tfile || error "(8) data differs after resend"
+	cmp $TMP/$tfile.short $DIR/$tfile.short ||
+		error "(9) short page data differs after resend"
+}

@@ -2434,7 +2434,13 @@ int ptlrpc_check_set(const struct lu_env *env, struct ptlrpc_request_set *set)
 		}
 
 		LASSERT(req->rq_phase == RQ_PHASE_BULK);
-		if (ptlrpc_client_bulk_active(req))
+		/*
+		 * The reply to a resent write can come from an earlier send
+		 * whose bulk was fetched, so do not wait for this send's.
+		 */
+		if (ptlrpc_client_bulk_active(req) &&
+		    (!req->rq_bulk->bd_fetched ||
+		     !ptlrpc_unregister_bulk(req, 1)))
 			continue;
 
 		if (req->rq_bulk->bd_failure) {

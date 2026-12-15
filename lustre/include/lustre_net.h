@@ -1438,6 +1438,7 @@ struct ptlrpc_bulk_desc {
 	int			bd_max_iov;	/* allocated size of bd_iov */
 	int			bd_nob;		/* # bytes covered */
 	int			bd_nob_transferred; /* # bytes GOT/PUT */
+	int			bd_nob_registered; /* bytes in MDs */
 	unsigned int		bd_iop_len;	/* md iop bytes */
 	/* Interop only: MD0 shrink, in units of PTLRPC_BULK_INTEROP_PAGE_SIZE,
 	 * range [0, IOOBJ_OFFSET_MASK].  Old peers charge the first MD for the
@@ -1447,6 +1448,8 @@ struct ptlrpc_bulk_desc {
 	 * pre-2.16.60 server and sends it there.  Zero otherwise.
 	 */
 	unsigned short		bd_md_offset;
+	/* a send of this write had all of its bulk fetched */
+	bool			bd_fetched;
 
 	__u64			bd_last_mbits;
 

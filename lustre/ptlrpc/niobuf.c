@@ -337,8 +337,11 @@ void ptlrpc_abort_bulk(struct ptlrpc_bulk_desc *desc)
 int ptlrpc_register_bulk(struct ptlrpc_request *req)
 {
 	struct ptlrpc_bulk_desc *desc = req->rq_bulk;
+	struct bio_vec *vec = desc->bd_enc_vec ?
+			      desc->bd_enc_vec : desc->bd_vec;
 	struct lnet_processid peer;
 	int rc = 0;
+	int i;
 	int posted_md;
 	int total_md;
 	__u64 mbits;
@@ -358,13 +361,18 @@ int ptlrpc_register_bulk(struct ptlrpc_request *req)
 	LASSERT(ptlrpc_is_bulk_op_passive(desc->bd_type));
 
 	/* cleanup the state of the bulk for it will be reused */
-	if (req->rq_resend || req->rq_send_state == LUSTRE_IMP_REPLAY)
-		desc->bd_nob_transferred = 0;
-	else if (desc->bd_nob_transferred != 0)
+	if (req->rq_resend || req->rq_send_state == LUSTRE_IMP_REPLAY) {
+		if (!desc->bd_fetched)
+			desc->bd_nob_transferred = 0;
+	} else if (desc->bd_nob_transferred != 0) {
 		/* If network failed after RPC was sent, this condition could
 		 * happen. Rather than assert (was here before), return EIO err
 		 */
 		RETURN(-EIO);
+	}
+	desc->bd_nob_registered = 0;
+	for (i = 0; i < desc->bd_iov_count; i++)
+		desc->bd_nob_registered += vec[i].bv_len;
 
 	desc->bd_failure = 0;
 
