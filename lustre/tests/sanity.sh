@@ -7585,51 +7585,87 @@ test_44i() {
 run_test 44i "fiemap SYNC on a sparse DoM file drops the DoM lock"
 
 dirty_osc_total() {
-	tot=0
-	for d in `lctl get_param -n ${OSC}.*.cur_dirty_bytes`; do
-		tot=$(($tot + $d))
+	local dirty
+	local bytes
+	local total=0
+
+	dirty=$($LCTL get_param -n "$OSC.*.cur_dirty_bytes") || return
+	for bytes in $dirty; do
+		total=$((total + bytes))
 	done
-	echo $tot
+	echo "$total"
 }
-do_dirty_record() {
-	before=`dirty_osc_total`
-	echo executing "\"$*\""
-	eval $*
-	after=`dirty_osc_total`
-	echo before $before, after $after
-}
+
 test_45() {
-	[ $PARALLEL == "yes" ] && skip "skip parallel run"
+	[[ $PARALLEL == yes ]] && skip "skip parallel run"
 
-	f="$DIR/f45"
+	local file=$DIR/$tfile
+	local action attempt before after stats start pid
+
 	# Obtain grants from OST if it supports it
-	echo blah > ${f}_grant
+	echo blah > "${file}_grant" || error "grant warmup write failed"
 	stop_writeback
-	sync
+	sync || error "sync after grant warmup failed"
 
-	# cur_dirty_bytes is related and modified by the OSC cache granting
-	# code. It is possible for the grants to be freed during async IO
-	# completion resulting in 0 vs 0 comparisons for truncates and sync.
-	# Since it can't be reliably proven that the operation did lower the
-	# count, the comparisons are changed to >= (ge) rather than > (gt).
-	#
-	# N.B. This whole test seems flawed as the process doesn't hold file
-	# descriptors, syscalls are not explicit, and dirty data is subject to
-	# async changes outside of the MM subsystem. Some consideration should
-	# be given to removing/rewriting this test.
-	do_dirty_record "echo blah > $f"
-	(( before == after )) && error "write wasn't cached"
-	do_dirty_record "> $f"
-	(( before >= after )) || error "truncate didn't lower dirty count"
-	do_dirty_record "echo blah > $f"
-	(( before == after )) && error "write wasn't cached"
-	do_dirty_record "sync"
-	(( after == 0 )) || error "writeback didn't zero dirty count"
-	do_dirty_record "echo blah > $f"
-	(( before == after )) && error "write wasn't cached"
-	do_dirty_record "cancel_lru_locks osc"
-	(( before >= after )) ||
-		error "lock cancellation didn't lower dirty count"
+	# OBD_FAIL_OSC_DELAY_IO 0x414 holds the RPC until we sample
+	# dirty bytes.
+	stack_trap "$LCTL set_param -n fail_loc=0 fail_val=0"
+	$LCTL set_param -n fail_val=30 fail_loc=0x414 ||
+		error "cannot hold OSC writeback"
+	echo blah > "$file" || error "write to $file failed"
+	sync &
+	pid=$!
+
+	for ((start = SECONDS; SECONDS - start < 10; )); do
+		stats=$($LCTL get_param -n "$OSC.*.rpc_stats") ||
+			error "cannot read OSC RPC statistics"
+		grep -Eq 'write RPCs in flight:[[:space:]]*[1-9]' \
+			<<< "$stats" && break
+		sleep 0.1
+	done
+	if ! grep -Eq 'write RPCs in flight:[[:space:]]*[1-9]' \
+			<<< "$stats"; then
+		$LCTL set_param -n fail_loc=0 fail_val=0 ||
+			error "cannot release OSC writeback"
+		wait "$pid" || error "sync after write failed"
+		error "no write RPC reached OSC delay"
+	fi
+
+	before=$(dirty_osc_total) || error "cannot read dirty bytes"
+	(( before > 0 )) || error "held write has no dirty charge"
+	$LCTL set_param -n fail_loc=0 fail_val=0 ||
+		error "cannot release OSC writeback"
+	wait "$pid" || error "sync after write failed"
+	after=$(dirty_osc_total) || error "cannot read dirty bytes"
+	echo "sync: dirty bytes $before -> $after"
+	(( after == 0 )) || error "sync didn't zero dirty count"
+
+	for action in truncate cancel; do
+		# Retry if writeback drained the file before the sample.
+		for ((attempt = 0; attempt < 3; attempt++)); do
+			echo blah > "$file" || error "write to $file failed"
+			before=$(dirty_osc_total) ||
+				error "cannot read dirty bytes"
+			(( before > 0 )) && break
+		done
+		if (( before == 0 )); then
+			echo "$action: dirty data drained before sampling"
+			continue
+		fi
+
+		case $action in
+		truncate) : > "$file" || error "truncate $file failed" ;;
+		cancel)
+			local lru_param="ldlm.namespaces.*osc*.lru_size"
+
+			$LCTL set_param -t4 -n "$lru_param=clear" ||
+				error "lock cancellation failed"
+			;;
+		esac
+		after=$(dirty_osc_total) || error "cannot read dirty bytes"
+		echo "$action: dirty bytes $before -> $after"
+		(( after < before )) || error "$action didn't lower dirty count"
+	done
 	start_writeback
 }
 run_test 45 "osc io page accounting"
