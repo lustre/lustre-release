@@ -1096,6 +1096,12 @@ enqueue_base:
 			/* hide error for AGL request */
 			result = 0;
 		}
+	} else if (result < 0 && result != -ENOLCK &&
+		   oscl->ols_flags & LDLM_FL_NDELAY) {
+		/* as osc_lock_upcall() does, so FLR tries the next mirror;
+		 * -ENOLCK is a group lock not held, which no mirror fixes
+		 */
+		result = -EAGAIN;
 	}
 
 out:
