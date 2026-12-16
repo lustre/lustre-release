@@ -231,6 +231,8 @@ struct lnet_libmd {
 	struct lnet_rsp_tracker *md_rspt_ptr;
 	lnet_handler_t		 md_handler;
 	struct lnet_handle_md	 md_bulk_handle;
+	/* provider of the P2P DMA pages, see lnet_p2p_provider() */
+	struct device		*md_p2pdev;
 	struct bio_vec		 md_kiov[LNET_MAX_IOV];
 };
 

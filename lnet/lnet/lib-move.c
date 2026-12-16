@@ -1507,8 +1507,14 @@ lnet_get_best_ni(struct lnet_net *local_net, struct lnet_ni *best_ni,
 	struct page *page = lnet_get_first_page(&md, offset);
 	bool is_p2p = lnet_md_is_p2p(md);
 
-	if (is_p2p)
+	if (is_p2p) {
 		lnet_get_device_id(page, &dev_id);
+		/* the first page need not be P2P in a mixed bulk */
+		if (md->md_p2pdev) {
+			dev_id.ldi_type = LNET_DEV_TYPE_P2P;
+			dev_id.ldi_p2pdev = md->md_p2pdev;
+		}
+	}
 
 	/*
 	 * If there is no peer_ni that we can send to on this network,

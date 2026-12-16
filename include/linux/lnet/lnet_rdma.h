@@ -101,6 +101,10 @@ int lnet_rdma_unmap_sg(struct device *dev,
 		       enum dma_data_direction direction);
 bool lnet_is_rdma_only_page(struct page *page);
 void lnet_get_device_id(struct page *page, struct lnet_device_id *id);
+struct device *lnet_p2p_provider(struct page *page);
+struct device *lnet_p2p_provider_kiov(struct bio_vec *kiov,
+				      unsigned int niov);
+void lnet_p2p_providers_fini(void);
 
 /* DMA_ATTR_NO_WARN was added to kernel v4.8-11962-ga9a62c9 */
 #ifndef DMA_ATTR_NO_WARN

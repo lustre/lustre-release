@@ -121,6 +121,8 @@ lnet_get_dev_prio(struct device *dev, struct lnet_device_id *dev_id)
 	if (dev_id->ldi_type == LNET_DEV_TYPE_P2P) {
 		int p2p_dist;
 
+		if (!dev_id->ldi_p2pdev)
+			return UINT_MAX;
 		p2p_dist = pci_p2pdma_distance(to_pci_dev(dev_id->ldi_p2pdev),
 					       dev, false);
 		if (p2p_dist < 0)
@@ -144,35 +146,152 @@ lnet_get_dev_prio(struct device *dev, struct lnet_device_id *dev_id)
 EXPORT_SYMBOL(lnet_get_dev_prio);
 
 #ifdef HAVE_IS_PCI_P2PDMA_PAGE
+/*
+ * PCI devices found providing P2P DMA memory, each held until LNet is
+ * unloaded so that a pointer handed out stays valid.
+ * struct pci_p2pdma_pagemap is private to the kernel and RHEL backports
+ * change its layout without changing the version, so the provider is
+ * found from the page's address instead.
+ */
+struct lnet_p2p_provider {
+	struct list_head	 lpp_list;
+	struct pci_dev		*lpp_pdev;
+};
 
-#ifndef HAVE_PAGE_PGMAP
-#define page_pgmap(page) ((page)->pgmap)
-#endif
-static inline struct device *lnet_get_p2p_dev(struct page *page)
+static LIST_HEAD(lnet_p2p_providers);
+static DEFINE_SPINLOCK(lnet_p2p_lock);
+
+static bool lnet_p2p_dev_has(struct pci_dev *pdev, phys_addr_t phys)
 {
-	struct dev_pagemap *pgmap = page_pgmap(page);
+	int bar;
 
-#ifdef HAVE_P2PDMA_PROVIDER
-	struct {
-		struct dev_pagemap pgmap;
-		struct p2pdma_provider *mem;
-	} *p2p = container_of(pgmap, typeof(*p2p), pgmap);
-	return p2p->mem->owner;
-#elif KERNEL_VERSION(6, 7, 0) <= LINUX_VERSION_CODE
-	struct {
-		struct pci_dev *provider;
-		u64 bus_offset;
-		struct dev_pagemap pgmap;
-	} *p2p = container_of(pgmap, typeof(*p2p), pgmap);
-	return &p2p->provider->dev;
+#ifdef CONFIG_PCI_P2PDMA
+	if (!READ_ONCE(pdev->p2pdma))
+		return false;
 #else
-	struct {
-		struct dev_pagemap pgmap;
-		struct pci_dev *provider;
-		u64 bus_offset;
-	} *p2p = container_of(pgmap, typeof(*p2p), pgmap);
-	return &p2p->provider->dev;
+	return false;
 #endif
+
+	for (bar = 0; bar <= PCI_STD_RESOURCE_END; bar++) {
+		struct resource *res = &pdev->resource[bar];
+
+		if ((resource_type(res) & IORESOURCE_MEM) &&
+		    phys >= res->start && phys <= res->end)
+			return true;
+	}
+
+	return false;
+}
+
+static struct pci_dev *lnet_p2p_cached(phys_addr_t phys)
+{
+	struct lnet_p2p_provider *lpp;
+	struct pci_dev *pdev = NULL;
+
+	spin_lock(&lnet_p2p_lock);
+	list_for_each_entry(lpp, &lnet_p2p_providers, lpp_list) {
+		if (lnet_p2p_dev_has(lpp->lpp_pdev, phys)) {
+			pdev = lpp->lpp_pdev;
+			break;
+		}
+	}
+	spin_unlock(&lnet_p2p_lock);
+
+	return pdev;
+}
+
+/**
+ * lnet_p2p_provider() - PCI device that provides a P2P DMA page
+ * @page: a page for which is_pci_p2pdma_page() is true
+ *
+ * May sleep on the first lookup of a device.
+ *
+ * Return: the provider's device, valid until LNet is unloaded, or NULL
+ */
+struct device *lnet_p2p_provider(struct page *page)
+{
+	phys_addr_t phys = page_to_phys(page);
+	struct lnet_p2p_provider *lpp, *tmp;
+	struct pci_dev *pdev;
+	bool dup = false;
+
+	pdev = lnet_p2p_cached(phys);
+	if (pdev)
+		return &pdev->dev;
+
+	might_sleep();
+	pdev = NULL;
+	for_each_pci_dev(pdev) {
+		if (lnet_p2p_dev_has(pdev, phys))
+			break;
+	}
+	if (!pdev)
+		return NULL;
+
+	LIBCFS_ALLOC(lpp, sizeof(*lpp));
+	if (!lpp) {
+		pci_dev_put(pdev);
+		return NULL;
+	}
+	lpp->lpp_pdev = pdev;
+
+	/* another thread may have added it since the lookup above */
+	spin_lock(&lnet_p2p_lock);
+	list_for_each_entry(tmp, &lnet_p2p_providers, lpp_list) {
+		if (tmp->lpp_pdev == pdev) {
+			dup = true;
+			break;
+		}
+	}
+	if (!dup)
+		list_add(&lpp->lpp_list, &lnet_p2p_providers);
+	spin_unlock(&lnet_p2p_lock);
+
+	if (dup) {
+		pci_dev_put(pdev);
+		LIBCFS_FREE(lpp, sizeof(*lpp));
+	}
+
+	return &pdev->dev;
+}
+EXPORT_SYMBOL(lnet_p2p_provider);
+
+void lnet_p2p_providers_fini(void)
+{
+	struct lnet_p2p_provider *lpp, *tmp;
+
+	list_for_each_entry_safe(lpp, tmp, &lnet_p2p_providers, lpp_list) {
+		list_del(&lpp->lpp_list);
+		pci_dev_put(lpp->lpp_pdev);
+		LIBCFS_FREE(lpp, sizeof(*lpp));
+	}
+}
+
+/* provider of the first P2P DMA page in @kiov */
+struct device *lnet_p2p_provider_kiov(struct bio_vec *kiov, unsigned int niov)
+{
+	unsigned int i;
+
+	for (i = 0; i < niov; i++)
+		if (kiov[i].bv_page && is_pci_p2pdma_page(kiov[i].bv_page))
+			return lnet_p2p_provider(kiov[i].bv_page);
+
+	return NULL;
+}
+#else
+struct device *lnet_p2p_provider(struct page *page)
+{
+	return NULL;
+}
+EXPORT_SYMBOL(lnet_p2p_provider);
+
+struct device *lnet_p2p_provider_kiov(struct bio_vec *kiov, unsigned int niov)
+{
+	return NULL;
+}
+
+void lnet_p2p_providers_fini(void)
+{
 }
 #endif /* HAVE_IS_PCI_P2PDMA_PAGE */
 
@@ -188,8 +307,9 @@ void lnet_get_device_id(struct page *page, struct lnet_device_id *id)
 
 #ifdef HAVE_IS_PCI_P2PDMA_PAGE
 	if (is_pci_p2pdma_page(page)) {
+		/* the caller fills in the provider, see lnet_md_build() */
 		id->ldi_type = LNET_DEV_TYPE_P2P;
-		id->ldi_p2pdev = lnet_get_p2p_dev(page);
+		id->ldi_p2pdev = NULL;
 		return;
 	}
 #endif

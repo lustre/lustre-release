@@ -20,6 +20,7 @@
 
 #include <linux/libcfs/libcfs.h>
 #include <linux/lnet/lib-lnet.h>
+#include <linux/lnet/lnet_rdma.h>
 #include <uapi/linux/lustre/lustre_ver.h>
 #include "lock.h"
 #include "udsp.h"
@@ -3362,6 +3363,7 @@ void lnet_lib_exit(void)
 	int i;
 
 	LASSERT(the_lnet.ln_refcount == 0);
+	lnet_p2p_providers_fini();
 	lnet_unregister_lnd(&the_lolnd);
 	for (i = 0; i < NUM_LNDS; i++)
 		LASSERT(!the_lnet.ln_lnds[i]);

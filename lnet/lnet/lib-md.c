@@ -14,6 +14,7 @@
 #define DEBUG_SUBSYSTEM S_LNET
 
 #include <linux/lnet/lib-lnet.h>
+#include <linux/lnet/lnet_rdma.h>
 
 /* must be called with lnet_res_lock held */
 void
@@ -150,6 +151,7 @@ lnet_md_build(const struct lnet_md *umd, int unlink)
 	lmd->md_offset = 0;
 	lmd->md_max_size = umd->umd_max_size;
 	lmd->md_options = umd->umd_options;
+	lmd->md_p2pdev = NULL;
 	lmd->md_user_ptr = umd->umd_user_ptr;
 	lmd->md_handler = NULL;
 	lmd->md_threshold = umd->umd_threshold;
@@ -226,6 +228,11 @@ lnet_md_build(const struct lnet_md *umd, int unlink)
 		}
 		lmd->md_options |= LNET_MD_KIOV;
 	}
+
+	/* found here, where it may sleep, for NI selection to use */
+	if (lmd->md_flags & LNET_MD_FLAG_P2PDMA)
+		lmd->md_p2pdev = lnet_p2p_provider_kiov(lmd->md_kiov,
+							lmd->md_niov);
 
 	return lmd;
 }
