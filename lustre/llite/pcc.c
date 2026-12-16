@@ -5096,6 +5096,13 @@ static int pcc_attach_data_archive(struct file *file, struct inode *inode,
 	if (ret < 0)
 		GOTO(out_fput, rc = ret);
 	/*
+	 * The data must be written before the caller marks the copy valid.
+	 * No fsync: the journal commits the xattr after the block mapping.
+	 */
+	rc = filemap_write_and_wait(pcc_file->f_mapping);
+	if (rc)
+		GOTO(out_fput, rc);
+	/*
 	 * It must to truncate the PCC copy to the same size of the Lustre
 	 * copy after copy data. Otherwise, it may get wrong file size after
 	 * re-attach a file. See LU-13023 for details.
