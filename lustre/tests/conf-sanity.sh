@@ -2374,9 +2374,16 @@ test_43b() { # LU-5690
 
 	load_modules
 	local client_ip=$(host_nids_address $HOSTNAME $NETTYPE)
-	local host=${client_ip//*./}
-	local net=${client_ip/%$host/}
-	local nosquash_nids=$(h2nettype $net[$host,$host,$host])
+	local nosquash_nids
+
+	# only IPv4 addresses have an expr_list, so use one on IPv6 too
+	if ip_is_v4 "$client_ip"; then
+		local host=${client_ip##*.}
+
+		nosquash_nids="${client_ip%.*}.[$host,$host,$host]@$NETTYPE"
+	else
+		nosquash_nids="192.0.2.[1,2,3]@$NETTYPE"
+	fi
 
 	add $fs2mgs $(mkfs_opts mgs $fs2mgsdev) --fsname=$fsname \
 		--param mdt.root_squash=$RUNAS_ID:$RUNAS_ID \
