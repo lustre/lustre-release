@@ -17,7 +17,8 @@
 #
 # Subtests in lustre/tests/SUITE.d/*.ltsh files (see lustre/tests/README-ltsh.md) belong to
 # SUITE and have no run_test lines.  These files are small, so any change to one counts for
-# all of its test_N() subtests.
+# all of its test_N() subtests, except a change only to comments and blank lines, such as
+# the YAML header.  A commit whose other paths are all non-functional then skips testing.
 #
 # The analysis reads the pre- and post-image blobs from the repository, it does not need a
 # checkout and does not run anything from the tree being analyzed.
@@ -57,6 +58,9 @@ NON_TESTABLE_NAMES    = [ "ChangeLog", "README", ".gitignore" ]
 NON_TESTABLE_EXACT    = [ ".editorconfig", ".gitreview", ".mailmap", "COPYING", "MAINTAINERS",
                           "Vagrantfile", "requirements.txt" ]
 
+# modified .ltsh files with only comments and blank lines changed, set by affected_files()
+COMMENT_ONLY = set()
+
 
 def run(argv):
     return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -77,12 +81,22 @@ def blob_lines(repo, rev, path):
     return proc.stdout.splitlines() if proc.returncode == 0 else []
 
 
+def code_lines(lines):
+    # the lines of a .ltsh file that are not blank or start with "#", also in a here-document
+    return [ line for line in lines if line.strip() and not line.lstrip().startswith("#") ]
+
+
 def affected_files(repo, rev):
     changes = { "m": [ ], "a": [ ], "d": [ ] }
     out = git(repo, "diff-tree", "--no-commit-id", "--no-renames", "--name-status", "-r", rev)
     for line in out.splitlines():
         status, path = line.split("\t", 1)
         changes[{ "A": "a", "D": "d" }.get(status[0], "m")].append(path)
+    # a change to only the comments of a .ltsh file, e.g. its YAML header, runs no subtests
+    for path in changes["m"]:
+        if LTSH_RE.match(path) and code_lines(blob_lines(repo, rev + "^", path)) == \
+                code_lines(blob_lines(repo, rev, path)):
+            COMMENT_ONLY.add(path)
     return changes
 
 
@@ -189,6 +203,8 @@ def suite_path(path):
 def updated_tests(repo, rev, affected):
     tests = {}
     for path in affected["m"] + affected["a"]:
+        if path in COMMENT_ONLY:
+            continue
         ltsh = LTSH_RE.match(path)
         if ltsh:
             suite, names = ltsh.group(1), ltsh_tests(repo, rev, path)
@@ -214,7 +230,8 @@ def only_non_testable_paths(affected):
     for path in paths:
         if any(path.startswith(p) for p in ALWAYS_TEST_PREFIXES):
             return False
-        if path not in NON_TESTABLE_EXACT and \
+        if path not in COMMENT_ONLY and \
+                path not in NON_TESTABLE_EXACT and \
                 os.path.basename(path) not in NON_TESTABLE_NAMES and \
                 not path.endswith(tuple(NON_TESTABLE_SUFFIXES)) and \
                 not any(path.startswith(p) for p in NON_TESTABLE_PREFIXES):

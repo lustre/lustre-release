@@ -21,6 +21,9 @@ script.  This keeps suites readable and reduces merge conflicts.
   one patch.  Split large groups like sanity.sh test_27* or test_56*
   over several files: every subtest in a changed file is run again by
   the subtest-change test sessions.
+- A change only to comments and blank lines, such as the header, runs
+  no subtest again, so headers can be added or updated cheaply.  A
+  patch that changes nothing else skips testing.
 - File subtests can use helpers that stay in the suite script.
 - Do not call `run_test`.  The framework does it.
 - No `#!` line and no SPDX line.  `prepare-commit-msg` runs shellcheck
@@ -130,10 +133,12 @@ Under `subtests:`, subtests with only a summary take one line each:
     #   0b: chmod 0755 the mount point
 
 Supported YAML: block mappings, `- item` or `[a, b]` lists, plain or
-quoted values, `|` and `>` text blocks, `#` comments.  Quote values
-that start with one of `` <>[{`*&!%@| `` or a quote, or contain `: ` or
-` #`.  In single quotes, write a `'` as `''`.  Headers are valid YAML,
-so other tools can read them with a YAML library.
+quoted values, `|` and `>` text blocks, `#` comments.  A blank line
+ends the comment block, and so the header: write an empty line in a
+header or `|` text as `#`.  Quote values that start with one of
+`` <>[{`*&!%@| `` or a quote, or contain `: ` or ` #`.  In single
+quotes, write a `'` as `''`.  Headers are valid YAML, so other tools
+can read them with a YAML library.
 
 ## Fields
 

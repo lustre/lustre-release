@@ -123,15 +123,25 @@ run_test 123b "open after foo is set does not fail"
 ## Subtest files
 
 New subtests go in their own file, `lustre/tests/$TESTSUITE.d/test_NNN.ltsh`,
-not in `$TESTSUITE.sh`.  `lustre/tests/README-ltsh.md` describes the
-format and every header field; read it first.
+not in `$TESTSUITE.sh`.  A patch that changes a subtest still in
+`$TESTSUITE.sh` also moves it to a file, as below, in the same patch.
+The move hides the change in the diff, so say in the commit message
+what changed in the subtest, and check it with `git show
+--color-moved`.  `lustre/tests/README-ltsh.md` describes the format
+and every header field; read it first.
 
 - A file holds one subtest, or a handful of strongly-related ones that
   use the same helpers or were added by one patch (230i and 230j), with
   no `run_test` line: the framework runs file subtests in number order
   between those of the suite.  Split large groups like sanity.sh
   test_27* or test_56* over several files, since every subtest in a
-  changed file is run again.
+  changed file is run again.  A change only to comments or the header
+  runs none of them, and skips testing if nothing else changed.  So
+  before pushing a header change, check it yourself: `awk -f
+  lustre/tests/ltsh.awk <file>` must print no `_error` line, and if
+  `requires:`, `start:`, `end:`, `expect:`, `slow:`, `fsck:`,
+  `modifies:` or `observes:` changed, run the subtests in a VM in a
+  configuration they still run in, and one they should now skip.
 - The YAML header at the top gives `summary:` (the `run_test`
   description), `jira:` (the patch's ticket), `keywords:` (commit
   components and features, e.g. `[lmv, dne, recovery]`), `duration:`
@@ -218,8 +228,9 @@ To move a subtest from `$TESTSUITE.sh` to a file:
 - Use `fallocate` for large files only where `check_set_fallocate`
   allows and the contents don't matter.
 - When a patch already modifies a subtest for another reason, also clean
-  up the rest of that subtest to this style: the review-dne-subtest-change
-  sessions will test the whole subtest anyway.
+  up the rest of that subtest to this style and move it to a `.ltsh`
+  file: the review-dne-subtest-change sessions will test the whole
+  subtest anyway.
 
 ## Version checks for interop
 

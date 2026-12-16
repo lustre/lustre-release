@@ -114,6 +114,7 @@ function start_doc() {
 		    ": header not followed by test_NNN()")
 	doc++
 	state = 1
+	cut = 0
 	depth = 0
 	split("", pval)
 	pcount = 0
@@ -132,9 +133,17 @@ BEGIN { squote = "\047" }
 		flush_block()
 		state = 2
 		pend = NR - 1
+		# a "..." in the next comment block shows the blank line was
+		# inside the header
+		cut = /^[ \t]*$/ ? NR : 0
+		cut_seen = 0
 	}
-	if (/^[ \t]*$/)
+	if (/^[ \t]*$/) {
+		if (cut_seen)
+			cut = 0
 		next
+	}
+	cut = 0
 	# a first header just before a test_NNN() without "subtests:" is
 	# that subtest's header, so it cannot also hold the file defaults
 	if (!code && doc == 1 && /^test_[A-Za-z0-9_]+ *\(\)/) {
@@ -159,6 +168,12 @@ BEGIN { squote = "\047" }
 	sub(/^# ?/, "", line)
 }
 state != 1 {
+	if (cut && line ~ /^\.\.\.[ \t]*$/) {
+		put("_error" cut, "line " cut ": blank line ends the header " \
+		    "before \"...\" on line " NR ", use \"#\" instead")
+		cut = 0
+	}
+	cut_seen = cut != 0
 	if (line !~ /^---[ \t]*$/)
 		next
 	# the first header must be in the first comment block

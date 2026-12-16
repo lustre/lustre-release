@@ -1,0 +1,10 @@
+# ---
+# summary: blank line inside a header is a header error
+# expect: must_fail
+
+# keywords: [ltsh]
+# ...
+
+test_9() {
+	:
+}
