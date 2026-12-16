@@ -3937,6 +3937,32 @@ AC_DEFUN([LC_HAVE_D_MAKE_PERSISTENT],[
 ]) # LC_HAVE_D_MAKE_PERSISTENT
 
 #
+## LC_HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE
+#
+# Linux commit v6.18-rc1-14-gfe497f0759e0
+#   VFS: change vfs_mkdir() to unlock on failure.
+#
+# The unlock cannot be detected at build time, so test the one-argument
+# end_creating() from the same commit instead.
+#
+AC_DEFUN([LC_SRC_HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE],[
+	LB2_LINUX_TEST_SRC([vfs_mkdir_unlocks_on_failure], [
+		#include <linux/namei.h>
+	],[
+		struct dentry *dentry = NULL;
+
+		end_creating(dentry);
+	],[-Werror])
+])
+AC_DEFUN([LC_HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE],[
+	LB2_MSG_LINUX_TEST_RESULT([if vfs_mkdir() unlocks parent on failure],
+	[vfs_mkdir_unlocks_on_failure], [
+		AC_DEFINE(HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE, 1,
+			  [vfs_mkdir() unlocks parent on failure])
+	])
+]) # LC_HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE
+
+#
 # LC_HAVE_POSIX_ACL_TO_XATTR_ALLOC_BUFFER
 #
 # Linux commit v6.19-rc1-31-g6cbfdf89470ef
@@ -4358,6 +4384,7 @@ AC_DEFUN([LC_PROG_LINUX_SRC], [
 	LC_SRC_HAVE_FILEMAP_ALLOC_FOLIO_NUMA
 	LC_SRC_HAVE_KILL_LITTER_SUPER
 	LC_SRC_HAVE_D_MAKE_PERSISTENT
+	LC_SRC_HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE
 
 	# 7.0
 	LC_SRC_HAVE_POSIX_ACL_TO_XATTR_ALLOC_BUFFER
@@ -4601,6 +4628,7 @@ AC_DEFUN([LC_PROG_LINUX_RESULTS], [
 	LC_HAVE_FILEMAP_ALLOC_FOLIO_NUMA
 	LC_HAVE_KILL_LITTER_SUPER
 	LC_HAVE_D_MAKE_PERSISTENT
+	LC_HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE
 
 	# 7.0
 	LC_HAVE_POSIX_ACL_TO_XATTR_ALLOC_BUFFER

@@ -1,0 +1,46 @@
+# ---
+# summary: PCC auto attach leaves the parent unlocked after a mkdir failure
+# jira: LU-21635
+# description: >
+#   Since Linux v6.19 vfs_mkdir() unlocks the parent directory on failure,
+#   and pcc_mkdir() unlocked it a second time.  After one failed PCC
+#   attach, every later access to that PCC directory hung.  Make the
+#   mkdir of the first PCC directory fail with EPERM on an immutable PCC
+#   root during an auto attach, then check that the root can be locked.
+# keywords: [llite, pcc]
+# requires:
+#   client_version: 2.17.90
+#   reason: PCC mkdir failure handling for Linux v6.19
+# modifies: [mount, tunables]
+# observes: []
+# ...
+
+test_126() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local file=$DIR/$tfile
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT $LCTL pcc add $MOUNT $mntpt \
+		-p "fname={$tfile}\ roid=1\ pccro=1" ||
+		error "add PCC backend $mntpt failed"
+	stack_trap "cleanup_pcc_mapping $SINGLEAGT"
+	do_facet $SINGLEAGT "echo hello > $file" || error "write $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT chattr +i $mntpt || error "chattr +i $mntpt failed"
+	stack_trap "do_facet $SINGLEAGT chattr -i $mntpt"
+
+	# the auto attach of the read fails to mkdir; if that left the lock
+	# of $mntpt broken, the read or chattr hangs here and can't be killed
+	do_facet $SINGLEAGT cat $file > /dev/null || error "read $file failed"
+	check_lpcc_state $file "none"
+	do_facet $SINGLEAGT chattr -i $mntpt || error "chattr -i $mntpt failed"
+
+	# with $mntpt writable again, the next read attaches the file
+	check_file_data $SINGLEAGT $file "hello"
+	wait_readonly_attach_fini $file
+	check_file_data $SINGLEAGT $(lpcc_fid2path $mntpt $file) "hello"
+}

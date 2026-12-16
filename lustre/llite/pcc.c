@@ -4301,7 +4301,15 @@ static int pcc_inode_remove(struct inode *inode, struct dentry *pcc_dentry)
 	return rc;
 }
 
-/* Create directory under base if directory does not exist */
+/**
+ * pcc_mkdir() - create a directory in the PCC backend if it does not exist
+ * @base: parent directory
+ * @name: name of the directory
+ * @mode: mode of a new directory
+ *
+ * Context: Takes and releases the inode lock of @base.
+ * Return: the dentry of the directory, or an ERR_PTR() on failure
+ */
 static struct dentry *
 pcc_mkdir(struct dentry *base, const char *name, umode_t mode)
 {
@@ -4317,6 +4325,9 @@ pcc_mkdir(struct dentry *base, const char *name, umode_t mode)
 		goto out;
 
 	dentry = ll_vfs_mkdir(&nop_mnt_idmap, dir, dentry, mode);
+	/* ll_vfs_mkdir() has already unlocked @dir on failure */
+	if (IS_ERR(dentry))
+		return dentry;
 out:
 	inode_unlock(dir);
 	return dentry;

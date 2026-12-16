@@ -122,7 +122,20 @@ struct dentry *osd_lookup_noperm(struct osd_device *dev, struct qstr *qstr,
 	return osd_lookup_noperm_common(dev, qstr, base, OI_LOCKED);
 }
 
-/* utility to make a directory */
+/**
+ * simple_mkdir() - look up or create an internal directory
+ * @env: execution environment
+ * @osd: OSD device
+ * @dir: parent directory
+ * @fid: FID to set on the directory, or NULL for an IGIF
+ * @name: name of the directory
+ * @compat: LMA compat flags to set
+ * @mode: mode of the directory
+ * @created: set to whether the directory was created, if not NULL
+ *
+ * Context: The caller must not hold the inode lock of @dir.
+ * Return: the dentry of the directory, or an ERR_PTR() on failure
+ */
 static struct dentry *
 simple_mkdir(const struct lu_env *env, struct osd_device *osd,
 	     struct dentry *dir, const struct lu_fid *fid,
@@ -187,9 +200,12 @@ simple_mkdir(const struct lu_env *env, struct osd_device *osd,
 		RETURN(dchild);
 	}
 
+	inode_lock(dir->d_inode);
 	dentry = ll_vfs_mkdir(&nop_mnt_idmap, dir->d_inode, dchild, mode);
+	/* ll_vfs_mkdir() has already unlocked @dir on failure */
 	if (IS_ERR(dentry))
 		GOTO(out_err, err = PTR_ERR(dentry));
+	inode_unlock(dir->d_inode);
 
 	inode = dchild->d_inode;
 	if (created)

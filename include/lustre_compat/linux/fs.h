@@ -78,14 +78,29 @@ static inline void d_make_discardable(struct dentry *dentry)
 	vfs_mkdir((id), (inode), (dentry), (mode))
 #endif /* HAVE_VFS_MKDIR_DELEGATE */
 
+/*
+ * The caller holds @inode locked.  Since v6.19 vfs_mkdir() unlocks it on
+ * failure, so do the same on older kernels for one behaviour everywhere.
+ */
 #ifdef HAVE_VFS_MKDIR_RETURNS_DENTRY
+#ifdef HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE
 #define ll_vfs_mkdir(id, inode, dentry, mode)	\
 	VFS_MKDIR_DELEGATE((id), (inode), (dentry), (mode))
 #else
-#define ll_vfs_mkdir(i, inode, dentry, mode) ({				\
-	int rc = VFS_MKDIR_DELEGATE((i), (inode), (dentry), (mode));	\
+#define ll_vfs_mkdir(id, inode, dentry, mode) ({			\
+	typeof(dentry) __de = VFS_MKDIR_DELEGATE((id), (inode),		\
+						 (dentry), (mode));	\
+	if (IS_ERR(__de))						\
+		inode_unlock((inode));					\
+	__de;								\
+})
+#endif /* HAVE_VFS_MKDIR_UNLOCKS_ON_FAILURE */
+#else
+#define ll_vfs_mkdir(id, inode, dentry, mode) ({			\
+	int rc = VFS_MKDIR_DELEGATE((id), (inode), (dentry), (mode));	\
 	if (rc) {							\
 		dput((dentry));						\
+		inode_unlock((inode));					\
 		dentry = ERR_PTR(rc);					\
 	}								\
 	(dentry);							\

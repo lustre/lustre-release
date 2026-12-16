@@ -1,0 +1,72 @@
+# ---
+# summary: OST keeps O/ unlocked after a failed sequence directory mkdir
+# jira: LU-21635
+# description: >
+#   vfs_mkdir() needs the parent directory locked, but osd-ldiskfs made its
+#   internal directories after dropping the lock taken for the lookup.
+#   Since Linux v6.19 vfs_mkdir() unlocks the parent on failure, so a
+#   failed mkdir released a lock that was not held, and the next access to
+#   that directory hung.  Make the mkdir of a new FID sequence directory
+#   under O/ fail with EPERM on an immutable O/, and check that the next
+#   sequence load can take the O/ lock again and fail the same way.
+# keywords: [osd-ldiskfs, ofd, osp, precreate]
+# start: stopped
+# end: formatted
+# requires:
+#   fstype: [ldiskfs]
+#   ost1_version: 2.17.90
+#   client_version: 2.17.90
+#   reason: osd-ldiskfs mkdir parent locking for Linux v6.19
+# modifies: [tunables]
+# observes: [console]
+# ...
+
+test_803() {
+	local dev=$(ostdevname 1)
+	local ost=$(ostname_from_index 0)
+	local msg="find FID Sequence"
+	local cmd="dmesg | grep -v 'DEBUG MARKER:' | grep -c '$msg'"
+	local mdtosc
+	local flags
+	local count
+	local rl
+
+	# not "start: formatted", which may stop the OST before it made the
+	# directory of the new sequence of MDT0000.  With an immutable O/ the
+	# MDT would then deactivate the import on reconnect.
+	reformat
+	start_mgsmds || error "MDS start failed"
+	start_ost || error "OST start failed"
+	mdtosc=$(get_mdtosc_proc_path mds1 $ost)
+	wait_update_facet_cond mds1 \
+		"$LCTL get_param -n osp.$mdtosc.prealloc_last_id" -gt 1 ||
+		error "no objects precreated on $ost"
+	stop_ost || error "OST stop failed"
+	stop_mds || error "MDS stop failed"
+
+	flags=$(do_facet ost1 "$DEBUGFS -R 'stat /O' $dev 2>/dev/null" |
+		sed -n 's/.*Flags: \(0x[0-9a-f]*\).*/\1/p')
+	[[ -n "$flags" ]] || error "no flags of /O on $dev"
+	# EXT4_IMMUTABLE_FL: a new sequence directory can't be made in O/
+	do_facet ost1 "$DEBUGFS -w -R 'sif /O flags $((flags | 0x10))' $dev" ||
+		error "set immutable flag on /O of $dev failed"
+
+	# the MDT connects to the OST with an empty precreate pool, so it asks
+	# for objects in a new sequence, whose mkdir in O/ fails
+	start_mds || error "MDS start failed"
+	do_facet mds1 $LCTL set_param osp.$mdtosc.prealloc_force_new_seq=1 ||
+		error "set prealloc_force_new_seq failed"
+	count=$(do_facet ost1 "$cmd")
+	start_ost || error "OST start failed"
+	# every failed retry must reach dmesg
+	rl=$(do_facet ost1 $LCTL get_param -n console_ratelimit)
+	do_facet ost1 $LCTL set_param console_ratelimit=0
+	stack_trap "do_facet ost1 $LCTL set_param console_ratelimit=$rl"
+
+	# a second failed sequence load means the first one left the O/ lock
+	# intact; with a broken lock the next access to O/ hangs instead, and
+	# the umount of ost1 in the cleanup hangs waiting for it
+	wait_update_cond $(facet_active_host ost1) "$cmd" \
+		-gt $((count + 1)) 300 ||
+		error "no second failed sequence load on $ost"
+}
