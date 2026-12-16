@@ -1,0 +1,134 @@
+# ---
+# jira: LU-21602
+# description: >
+#   Direct I/O from PCI P2P DMA memory (LU-19848, LU-20438).  These need
+#   a client with P2P memory (an NVMe CMB, a GPU, or an emulated device
+#   in a VM) and o2ib between the client and the OSTs, and skip without
+#   them, so Autotest skips them.  They also skip when the client or an
+#   OSS has a network other than o2ib, or reaches the OSTs through a
+#   router, which P2P DMA does not handle yet.
+# keywords: [p2pdma, dio, llite, o2iblnd]
+# requires:
+#   client_version: 2.17.63.109
+#   reason: P2P DMA fixes in LU-21602
+# subtests:
+#   398za:
+#     summary: P2P DMA direct I/O to and from device memory
+#     modifies: []
+#     observes: [stats]
+#   398zb:
+#     summary: a bad P2P DMA mapping fails the I/O
+#     description: >
+#       The OST holds the failed transfers' extent locks until its bulk
+#       timeout, so the I/O after them uses another file.
+#     modifies: [fail_loc]
+#     observes: []
+#   398zc:
+#     summary: llite.*.p2pdma=0 refuses P2P DMA I/O
+#     modifies: [tunables]
+#     observes: []
+# ...
+
+# Set P2P_DEV to the PCI address of P2P memory on this client with
+# 4 MiB free, the most a subtest maps, or skip
+p2pdma_398z_setup() {
+	local nets
+	local net
+
+	declare -g P2P_DEV
+
+	P2P_DEV=$($P2PDMA_IO -l 2>/dev/null |
+		awk '/ published=1 / && $4 ~ /^available=/ &&
+		     substr($4, 11) + 0 >= 4194304 { print $1; exit }')
+	[[ -n $P2P_DEV ]] || skip "no P2P DMA memory on this client"
+	remote_ost_nodsh && skip "remote OST with nodsh"
+
+	nets=$($LCTL list_nids | sed 's/.*@//' | sort -u | xargs)
+	for net in $nets; do
+		[[ $net == o2ib* ]] || skip "client has a $net network"
+	done
+	for net in $(do_nodes $(comma_list $(osts_nodes)) $LCTL list_nids |
+		     sed 's/.*@//' | sort -u); do
+		[[ " $nets " == *" $net "* ]] ||
+			skip "an OSS has a $net network the client does not"
+	done
+}
+
+# This client's LNet P2P DMA bulk counts, as "send recv"
+p2pdma_398z_counts() {
+	$LNETCTL stats show 2>/dev/null |
+		awk '/p2pdma_send_count:/ { s = $2 }
+		     /p2pdma_recv_count:/ { r = $2 }
+		     END { print s + 0, r + 0 }'
+}
+
+test_398za() {
+	local before
+	local after
+
+	p2pdma_398z_setup
+
+	$LFS setstripe -c -1 -S 1M $DIR/$tfile || error "(0) setstripe failed"
+	stack_trap "rm -f $DIR/$tfile"
+	read -r -a before <<< "$(p2pdma_398z_counts)"
+	$P2PDMA_IO -d $P2P_DEV -w -s 4M -c 4 $DIR/$tfile ||
+		error "(1) P2P write failed"
+	$P2PDMA_IO -d $P2P_DEV -r -s 4M -c 4 $DIR/$tfile ||
+		error "(2) P2P read failed"
+	read -r -a after <<< "$(p2pdma_398z_counts)"
+	cancel_lru_locks osc
+	$P2PDMA_IO -M -r -s 4M -c 4 $DIR/$tfile ||
+		error "(3) data differs when read into ordinary memory"
+	(( ${after[0]} > ${before[0]} && ${after[1]} > ${before[1]} )) ||
+		error "(4) P2P DMA counts ${before[*]} -> ${after[*]}"
+}
+
+test_398zb() {
+	p2pdma_398z_setup
+
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "(0) setstripe failed"
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile.2 || error "(0) setstripe failed"
+	$P2PDMA_IO -d $P2P_DEV -w -s 1M $DIR/$tfile ||
+		error "(1) P2P write failed"
+
+	stack_trap "$LCTL set_param fail_loc=0"
+	$LCTL set_param fail_loc=O2IBLND_FAIL_P2P_MAP,once ||
+		error "(2) cannot set fail_loc"
+	timeout 100 $P2PDMA_IO -d $P2P_DEV -w -E EREMOTEIO -s 1M $DIR/$tfile ||
+		error "(3) bad P2P write mapping not reported"
+	$LCTL set_param fail_loc=O2IBLND_FAIL_P2P_MAP,once ||
+		error "(4) cannot set fail_loc"
+	timeout 100 $P2PDMA_IO -d $P2P_DEV -r -E EREMOTEIO -s 1M $DIR/$tfile ||
+		error "(5) bad P2P read mapping not reported"
+	$LCTL set_param fail_loc=0
+
+	$P2PDMA_IO -d $P2P_DEV -w -s 1M $DIR/$tfile.2 ||
+		error "(6) P2P write after the failures failed"
+	$P2PDMA_IO -d $P2P_DEV -r -s 1M $DIR/$tfile.2 ||
+		error "(7) P2P read after the failures failed"
+}
+
+test_398zc() {
+	local saved
+
+	p2pdma_398z_setup
+
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "(0) setstripe failed"
+	stack_trap "rm -f $DIR/$tfile"
+	saved=$($LCTL get_param -n llite.*.p2pdma | head -n 1)
+	stack_trap "$LCTL set_param llite.*.p2pdma=$saved"
+	$LCTL set_param llite.*.p2pdma=0 || error "(1) cannot set p2pdma=0"
+
+	$P2PDMA_IO -M -w -s 1M -c 2 $DIR/$tfile ||
+		error "(2) direct write from RAM failed with p2pdma=0"
+	$P2PDMA_IO -d $P2P_DEV -w -E EREMOTEIO -s 1M -c 2 $DIR/$tfile ||
+		error "(3) P2P write not refused with p2pdma=0"
+	$P2PDMA_IO -d $P2P_DEV -r -E EREMOTEIO -s 1M -c 2 $DIR/$tfile ||
+		error "(4) P2P read not refused with p2pdma=0"
+
+	$LCTL set_param llite.*.p2pdma=1 || error "(5) cannot set p2pdma=1"
+	$P2PDMA_IO -d $P2P_DEV -w -s 1M -c 2 $DIR/$tfile ||
+		error "(6) P2P write failed with p2pdma=1"
+	$P2PDMA_IO -d $P2P_DEV -r -s 1M -c 2 $DIR/$tfile ||
+		error "(7) P2P read failed with p2pdma=1"
+}

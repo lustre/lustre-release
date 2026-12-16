@@ -82,6 +82,7 @@
 /openunlink
 /orphan_linkea_check
 /ostactive
+/p2pdma_io
 /parse_foreign_dir
 /parse_foreign_file
 /pcc_mmap_race

@@ -82,7 +82,7 @@ THETESTS += foreign_symlink_striping lov_getstripe_old io_scope io_uring_probe
 THETESTS += fadvise_dontneed_helper llapi_root_test llapi_pool_test aheadmany
 THETESTS += llapi_scan_test llapi_scan_device_test llapi_lfu_test
 THETESTS += monitor_lustrefs test_parity_read lod_rr_test
-THETESTS += dio_mprotect_race
+THETESTS += dio_mprotect_race p2pdma_io
 
 if LIBAIO
 THETESTS += aiocp

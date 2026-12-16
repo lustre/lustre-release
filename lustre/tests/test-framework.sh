@@ -566,6 +566,7 @@ init_test_env() {
 	export MCREATE=${MCREATE:-mcreate}
 	export MULTIOP=${MULTIOP:-multiop}
 	export MMAP_CAT=${MMAP_CAT:-mmap_cat}
+	export P2PDMA_IO=${P2PDMA_IO:-p2pdma_io}
 	export STATX=${STATX:-statx}
 	# Ubuntu, at least, has a truncate command in /usr/bin
 	# so fully path our truncate command.
