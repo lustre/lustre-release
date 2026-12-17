@@ -3015,7 +3015,8 @@ int pcc_file_open(struct inode *inode, struct file *file)
 		if (pcc_may_auto_attach(inode, PIT_OPEN))
 			rc = pcc_try_auto_attach(inode, &cached, PIT_OPEN);
 
-		if (rc == 0 && !cached && pcc_inode_permission(inode))
+		if (rc == 0 && !cached &&
+		    pcc_inode_permission(inode))
 			rc = pcc_try_readonly_open_attach(inode, file, &cached);
 
 		if (rc < 0)
@@ -3203,7 +3204,8 @@ out_free:
 }
 
 ssize_t pcc_file_read_iter(struct kiocb *iocb,
-			   struct iov_iter *iter, bool *cached)
+			   struct iov_iter *iter,
+			   const struct ll_ioc_io_scope *ios, bool *cached)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
@@ -3214,6 +3216,20 @@ ssize_t pcc_file_read_iter(struct kiocb *iocb,
 	int rc = 0;
 
 	ENTRY;
+	if (ios->ios_scope != LL_IO_SCOPE_FILE) {
+		struct pcc_file *pccf = ll_file2pccf(file);
+
+		/* PCC mmap() must not rehost the mapping under this read */
+		if (!READ_ONCE(pccf->pccf_fallback)) {
+			pcc_inode_lock(inode);
+			if (!pccf->pccf_fallback)
+				pcc_file_fallback_set(ll_i2info(inode), pccf);
+			pcc_inode_unlock(inode);
+		}
+		*cached = false;
+		RETURN(0);
+	}
+
 	/*
 	 * Direct IO with O_CIPHERTEXT reads the data as stored on the OSTs,
 	 * to the end of the last encryption unit, so do not read the PCC
@@ -3437,12 +3453,20 @@ ssize_t pcc_file_splice_read(struct file *in_file, loff_t *ppos,
 {
 	struct inode *inode = file_inode(in_file);
 	struct file *pcc_file;
+	struct ll_ioc_io_scope ios;
 	ktime_t kstart = ktime_get();
 	bool cached = false;
 	ssize_t result;
 
 	ENTRY;
 	in_file->f_ra.ra_pages = 0;
+	ll_io_scope_snapshot(in_file, &ios);
+	if (ios.ios_scope != LL_IO_SCOPE_FILE) {
+		result = do_sys_splice_read(in_file, ppos, pipe,
+					    count, flags);
+		GOTO(out, result);
+	}
+
 	pcc_file = pcc_file_reopen(inode, in_file, PIT_SPLICE_READ);
 	if (!pcc_file) {
 		result = do_sys_splice_read(in_file, ppos, pipe,

@@ -3059,9 +3059,14 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 	 * TODO: for RO-PCC (readonly PCC), fall back to normal read
 	 * path: read data from data copy on OSTs.
 	 */
-	result = pcc_file_read_iter(iocb, to, &cached);
+	result = pcc_file_read_iter(iocb, to, ios, &cached);
 	if (cached)
 		GOTO(out, result);
+
+	/* the page cache shared with the PCC copy holds its data */
+	if (ios->ios_scope != LL_IO_SCOPE_FILE &&
+	    ll_mapping_has_pcc_aops(file_inode(file)))
+		GOTO(out, result = -EBUSY);
 
 	/* The PCC copy a_ops set for mmap() may have no ->direct_IO.  Read
 	 * through the page cache shared with the PCC copy instead.

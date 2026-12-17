@@ -1,0 +1,46 @@
+# ---
+# jira: LU-21616
+# keywords: [pcc, dio, open]
+# modifies: [tunables]
+# subtests:
+#   145: O_DIRECT read starts a PCC-RO open attach
+# ...
+
+test_145() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local src=$TMP/$tfile.src
+	local expected
+	local actual
+	local state
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\\ roid=$HSM_ARCHIVE_NUMBER\\ pccro=1"
+	stack_trap "rm -f $file; do_facet $SINGLEAGT rm -f $src"
+	do_facet $SINGLEAGT $LFS setstripe -c 1 $file ||
+		error "(1) setstripe failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(2) project ID failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$src \
+		bs=1M count=4 status=none || error "(3) write failed"
+	expected=$(do_facet $SINGLEAGT sha256sum $src | cut -d' ' -f1)
+	do_facet $SINGLEAGT dd if=$src of=$file \
+		bs=1M status=none || error "(4) copy failed"
+	check_lpcc_state $file "none"
+	do_facet $SINGLEAGT dd if=$file of=/dev/null \
+		iflag=direct bs=1M status=none || error "(5) direct read failed"
+	state=$(do_facet $SINGLEAGT $LFS pcc state $file)
+	[[ $state == *attaching* || $state == *"type: readonly"* ]] ||
+		error "(6) direct open did not start PCC-RO attach"
+	wait_readonly_attach_fini $file
+	check_lpcc_state $file "readonly"
+	actual=$(do_facet $SINGLEAGT sha256sum $file | cut -d' ' -f1)
+	[[ $actual == "$expected" ]] ||
+		error "(7) cached direct read changed data"
+}
