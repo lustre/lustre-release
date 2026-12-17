@@ -2105,6 +2105,26 @@ ldlm_cancel_aged_no_wait_policy(struct ldlm_namespace *ns,
 	return ldlm_cancel_no_wait_policy(ns, lock, added, min);
 }
 
+/**
+ * ldlm_lru_batch_fill() - Check if @lock may fill an aged-lock cancel batch
+ * @ns: Pointer to the LDLM namespace
+ * @lock: LDLM lock to check
+ *
+ * Once an aged lock is chosen for cancel, more locks are cancelled with it to
+ * fill a batch.  Only take locks that will age out soon anyway (idle for 7/8
+ * of lru_max_age), so that a single stale lock does not cancel recently used
+ * locks.  An LRU over lru_size is shrunk by the caller passing @min instead.
+ *
+ * Return: %true if @lock may be cancelled to fill the batch
+ */
+static bool ldlm_lru_batch_fill(struct ldlm_namespace *ns,
+				struct ldlm_lock *lock)
+{
+	return ktime_after(ktime_get(),
+			   ktime_add(lock->l_last_used,
+				     ns->ns_max_age - ns->ns_max_age / 8));
+}
+
 typedef enum ldlm_policy_res
 (*ldlm_cancel_lru_policy_t)(struct ldlm_namespace *ns, struct ldlm_lock *lock,
 			    int added, int min);
@@ -2138,7 +2158,9 @@ ldlm_cancel_lru_policy(struct ldlm_namespace *ns, enum ldlm_lru_flags lru_flags)
  *   locally;
  * - also cancel locally unused aged locks;
  * - do not cancel more than @max locks;
- * - if some locks are cancelled, try to cancel at least @batch locks
+ * - if some locks are cancelled, try to cancel at least @batch locks; when
+ *   only aged locks are cancelled (@min == 0), fill the batch only with locks
+ *   that are close to aged
  * - GET the found locks and add them into the @cancels list.
  *
  * A client lock can be added to the l_bl_ast list only when it is marked
@@ -2174,6 +2196,8 @@ static int ldlm_prepare_lru_list(struct ldlm_namespace *ns,
 {
 	ldlm_cancel_lru_policy_t pf;
 	int added = 0;
+	int need_min;
+	int cancel_min;
 	int no_wait = lru_flags & LDLM_LRU_FLAG_NO_WAIT;
 
 	ENTRY;
@@ -2198,6 +2222,8 @@ static int ldlm_prepare_lru_list(struct ldlm_namespace *ns,
 	/* If at least 1 lock is to be cancelled, cancel at least @batch locks */
 	if (min && min < batch)
 		min = batch;
+	/* @min grows to @batch below only for locks that are close to aged */
+	need_min = min;
 
 	pf = ldlm_cancel_lru_policy(ns, lru_flags);
 	LASSERT(pf != NULL);
@@ -2266,7 +2292,10 @@ static int ldlm_prepare_lru_list(struct ldlm_namespace *ns,
 		 * their weight. Big extent locks will stay in
 		 * the cache.
 		 */
-		result = pf(ns, lock, added, min);
+		cancel_min = min;
+		if (min > need_min && !ldlm_lru_batch_fill(ns, lock))
+			cancel_min = need_min;
+		result = pf(ns, lock, added, cancel_min);
 		if (result == LDLM_POLICY_KEEP_LOCK) {
 			ldlm_lock_put(lock);
 			break;

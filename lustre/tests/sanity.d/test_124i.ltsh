@@ -1,0 +1,66 @@
+# ---
+# summary: aged lock cancel does not take young locks with it
+# jira: LU-21656
+# description: >
+#   When the client LRU found one lock idle longer than lru_max_age, it
+#   cancelled a full lru_cancel_batch of the following unused locks with
+#   it, however recently they were used and even when the LRU was far
+#   below lru_size.  Age one group of MDC locks past lru_max_age, keep a
+#   second group young, and check that cancelling the aged locks leaves
+#   the young ones cached.
+# keywords: [ldlm, lru, mdc]
+# duration: 45
+# requires:
+#   client_version: 2.17.90.1
+#   reason: young locks cancelled with aged locks
+# modifies: [tunables]
+# observes: [locks]
+# ...
+
+test_124i() {
+	local nsdir="ldlm.namespaces.*-MDT0000-mdc-*"
+	local max_age=30
+	local nr=8
+	local i
+
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $tdir failed"
+	for ((i = 0; i <= nr + 1; i++)); do
+		touch $DIR/$tdir/file$i || error "touch file$i failed"
+	done
+
+	# no lru_resize, so that only lock age (not SLV) cancels locks,
+	# and an LRU far below lru_size
+	lru_resize_disable mdc 10000
+	$LCTL set_param -n $nsdir.lru_max_age=${max_age}s
+	# statahead could take locks on the other files early
+	local sa_max=$($LCTL get_param -n llite.*.statahead_max | head -n 1)
+
+	$LCTL set_param -n llite.*.statahead_max=0
+	stack_trap "$LCTL set_param -n llite.*.statahead_max=$sa_max"
+
+	cancel_lru_locks mdc
+	stat $DIR/$tdir/file0 > /dev/null || error "stat file0 failed"
+	local aged=$($LCTL get_param -n $nsdir.lock_unused_count)
+
+	# take the young locks well before the first locks age out, and
+	# check them while they are well below lru_max_age
+	sleep $((max_age * 2 / 3))
+	for ((i = 1; i <= nr; i++)); do
+		stat $DIR/$tdir/file$i > /dev/null ||
+			error "stat file$i failed"
+	done
+	local before=$($LCTL get_param -n $nsdir.lock_unused_count)
+
+	echo "aged=$aged young=$((before - aged))"
+	(( before - aged >= nr )) || error "only $before locks cached"
+
+	sleep $((max_age / 3 + 1))
+	# a lock decref runs the LRU scan, if the pool thread has not yet
+	stat $DIR/$tdir/file$((nr + 1)) > /dev/null ||
+		error "stat file$((nr + 1)) failed"
+	local after=$($LCTL get_param -n $nsdir.lock_unused_count)
+
+	echo "after=$after"
+	(( after >= before - aged )) ||
+		error "$((before - after)) locks cancelled, only $aged aged"
+}
