@@ -1836,6 +1836,7 @@ static int pcc_try_dataset_attach(struct inode *inode, __u32 gen,
 	char pathname[PCC_DATASET_MAX_PATH];
 	loff_t encsize = -1;
 	__u32 pcc_gen;
+	bool valid;
 	int rc;
 
 	ENTRY;
@@ -1868,9 +1869,12 @@ static int pcc_try_dataset_attach(struct inode *inode, __u32 gen,
 		/* ignore this error */
 		GOTO(out_put_pcc_dentry, rc = 0);
 
+	/* a PCC-RO copy is valid only while the client holds its layout */
+	valid = pcc_gen == gen &&
+		(type != LU_PCC_READONLY || gen == ll_layout_version_get(lli));
 	rc = 0;
 	/* The file is still valid cached in PCC, attach it immediately. */
-	if (pcc_gen == gen) {
+	if (valid) {
 		if (IS_ENCRYPTED(inode) && type == LU_PCC_READONLY) {
 			rc = pcc_encsize_xattr_get(pcc_dentry, &encsize);
 			if (rc < 0) {
@@ -2951,6 +2955,7 @@ int pcc_file_open(struct inode *inode, struct file *file)
 	if (!S_ISREG(inode->i_mode))
 		RETURN(0);
 
+	CFS_FAIL_TIMEOUT(CFS_FAIL_NAMED(LLITE_PCC_OPEN_PAUSE), cfs_fail_val);
 	pcc_inode_lock(inode);
 	pcci = ll_i2pcci(inode);
 
@@ -5175,6 +5180,8 @@ static int pcc_layout_rdonly_set(struct inode *inode, __u32 *gen, bool *cached)
 		.cl_is_rdonly = false,
 	};
 	int retries = 0;
+	int refreshes = 0;
+	int sets = 0;
 	int rc;
 
 	ENTRY;
@@ -5211,6 +5218,9 @@ repeat:
 	if (!clt.cl_is_rdonly) {
 		const struct cred *old_cred;
 
+		if (sets++ == 2)
+			RETURN(-EAGAIN);
+
 		/*
 		 * The MDS checks write permission for the layout change, but
 		 * pcc_mode allows a user who can only read the file to attach
@@ -5226,9 +5236,25 @@ repeat:
 			RETURN(rc);
 
 		clear_bit(LLIF_PCC_RO_REFUSED, &lli->lli_flags);
+		CFS_FAIL_TIMEOUT(CFS_FAIL_NAMED(LLITE_PCCRO_SET_PAUSE),
+				 cfs_fail_val);
 		rc = ll_layout_refresh(inode, gen);
+		if (rc)
+			RETURN(rc);
+
+		/* a writer may have cleared it again before the refresh */
+		goto repeat;
 	} else { /* Readonly layout */
 		struct pcc_inode *pcci;
+
+		/* a kept copy is reused only under a held layout lock */
+		if (ll_layout_version_get(lli) == CL_LAYOUT_GEN_NONE &&
+		    refreshes++ < 2) {
+			rc = ll_layout_refresh(inode, gen);
+			if (rc)
+				RETURN(rc);
+			goto repeat;
+		}
 
 		*gen = clt.cl_layout_gen;
 		/*
@@ -5317,6 +5343,9 @@ static int pcc_readonly_attach(struct file *file,
 		pcci->pcci_path.mnt = mntget(dataset->pccd_path.mnt);
 		pcci->pcci_path.dentry = dentry;
 		pcci->pcci_type = LU_PCC_READONLY;
+		down_read(&super->pccs_rw_sem);
+		pcc_inode_dsflags_set(lli, dataset);
+		up_read(&super->pccs_rw_sem);
 	}
 	attached = true;
 	rc = pcc_layout_xattr_set(pcci, gen);

@@ -1,0 +1,51 @@
+# ---
+# jira: LU-21612
+# keywords: [pcc, llite]
+# modifies: [mount, tunables]
+# subtests:
+#   128: a PCC-RO copy reattached while the file is open can auto attach
+# ...
+
+test_128() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local file3=$MOUNT3/$tfile
+	local param="projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	local agt=$(facet_active_host $SINGLEAGT)
+	local attach
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	do_node $agt "! grep -q ' $MOUNT3 ' /proc/mounts" ||
+		skip "$MOUNT3 is already mounted"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+	zconf_mount $agt $MOUNT3 || error "(1) mount $MOUNT3 failed"
+	stack_trap "zconf_umount $agt $MOUNT3"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file bs=1M count=1 ||
+		error "(2) write $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "(3) RO-PCC attach $file failed"
+
+	# the open keeps the PCC inode after the writer detaches the copy
+	rmultiop_start $agt $file o_c || error "(4) open $file failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file3 bs=1M count=1 \
+		conv=notrunc || error "(5) write $file3 failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "(6) RO-PCC reattach $file failed"
+	rmultiop_stop $agt || error "(7) close $file failed"
+
+	# the copy is kept on layout lock cancel and auto attached on open
+	attach=$(calc_stats_facet llite.*.stats pcc_auto_attach)
+	do_facet $SINGLEAGT $LCTL set_param ldlm.namespaces.*mdc*.lru_size=clear
+	do_facet $SINGLEAGT cat $file > /dev/null || error "(8) read failed"
+	check_lpcc_state $file "readonly"
+	(( $(calc_stats_facet llite.*.stats pcc_auto_attach) == attach + 1 )) ||
+		error "(9) the reattached copy was not auto attached"
+}

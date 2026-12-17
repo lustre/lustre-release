@@ -1,0 +1,66 @@
+# ---
+# jira: LU-21612
+# keywords: [pcc, llite]
+# modifies: [fail_loc, tunables]
+# subtests:
+#   123: a PCC-RO copy is not reattached after its layout lock is lost
+# ...
+
+test_123() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local param="projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	local agt=$(facet_active_host $SINGLEAGT)
+	local sum1
+	local sum2
+	local pid
+	local i
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	[[ "$agt" != "$HOSTNAME" ]] ||
+		skip "needs the PCC agent on a client other than $HOSTNAME"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+
+	# written here, cached and read on the agent
+	dd if=/dev/urandom of=$file bs=1M count=1 || error "(1) write failed"
+	stack_trap "rm -f $file"
+	$LFS project -p 100 $file || error "(2) set project ID on $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "(3) RO-PCC attach $file failed"
+	# keep the copy and its xattr, still valid for this layout
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "(4) RO-PCC detach $file failed"
+	check_lpcc_state $file "none"
+
+	# a write here revokes the agent's layout lock while an open there
+	# is about to reattach the copy
+	do_facet $SINGLEAGT $LCTL set_param \
+		fail_loc=LLITE_PCC_OPEN_PAUSE,once fail_val=3 ||
+		error "set fail_loc=LLITE_PCC_OPEN_PAUSE failed"
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param fail_loc=0 fail_val=0"
+	do_facet $SINGLEAGT cat $file > /dev/null &
+	pid=$!
+	# the fail point sets CFS_FAILED when it is reached
+	for ((i = 0; i < 50; i++)); do
+		(( $(do_facet $SINGLEAGT $LCTL get_param -n fail_loc) &
+		   0x40000000 )) && break
+		sleep 0.2
+	done
+	(( i < 50 )) || error "(4a) the open did not pause"
+	dd if=/dev/urandom of=$file bs=1M count=1 conv=notrunc ||
+		error "(5) write failed"
+	wait $pid || error "(6) read $file on $agt failed"
+
+	dd if=/dev/urandom of=$file bs=1M count=1 conv=notrunc ||
+		error "(7) write failed"
+	sum1=$(md5sum < $file)
+	sum2=$(do_facet $SINGLEAGT "md5sum < $file")
+	[[ "$sum2" == "$sum1" ]] ||
+		error "(8) $agt reads a stale PCC copy: $sum2 != $sum1"
+}

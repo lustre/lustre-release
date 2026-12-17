@@ -1,0 +1,72 @@
+# ---
+# jira: LU-21612
+# keywords: [pcc, llite]
+# modifies: [fail_loc, mount, tunables]
+# subtests:
+#   122: a PCC-RO attach racing with a write does not keep a stale copy
+# ...
+
+test_122() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local file3=$MOUNT3/$tfile
+	local param="projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	local agt=$(facet_active_host $SINGLEAGT)
+	local sum1
+	local sum3
+	local pid
+	local i
+	local rc
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	do_node $agt "! grep -q ' $MOUNT3 ' /proc/mounts" ||
+		skip "$MOUNT3 is already mounted"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+	zconf_mount $agt $MOUNT3 || error "(1) mount $MOUNT3 failed"
+	stack_trap "zconf_umount $agt $MOUNT3"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file bs=1M count=1 ||
+		error "(2) write $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "(3) RO-PCC attach $file failed"
+	# the writer clears PCC-RO; the file keeps its PCC mirror
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file3 bs=1M count=1 \
+		conv=notrunc || error "(4) write $file3 failed"
+	check_lpcc_state $file "none"
+
+	# the writer clears PCC-RO again between the attach setting it and
+	# the attach reading the layout back
+	do_facet $SINGLEAGT $LCTL set_param \
+		fail_loc=LLITE_PCCRO_SET_PAUSE,once fail_val=3 ||
+		error "set fail_loc=LLITE_PCCRO_SET_PAUSE failed"
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param fail_loc=0 fail_val=0"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file &
+	pid=$!
+	# the fail point sets CFS_FAILED when it is reached
+	for ((i = 0; i < 50; i++)); do
+		(( $(do_facet $SINGLEAGT $LCTL get_param -n fail_loc) &
+		   0x40000000 )) && break
+		sleep 0.2
+	done
+	(( i < 50 )) || error "(4a) the attach did not pause"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file3 bs=1M count=1 \
+		conv=notrunc || error "(5) write $file3 failed"
+	wait $pid
+	rc=$?
+	echo "attach during the write: rc = $rc"
+	do_facet $SINGLEAGT $LFS getstripe -v $file | grep lcm_flags
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file3 bs=1M count=1 \
+		conv=notrunc || error "(6) write $file3 failed"
+	sum3=$(do_facet $SINGLEAGT md5sum $file3 | cut -d' ' -f1)
+	sum1=$(do_facet $SINGLEAGT md5sum $file | cut -d' ' -f1)
+	[[ "$sum1" == "$sum3" ]] ||
+		error "(7) $file reads a stale PCC copy: $sum1 != $sum3"
+}
