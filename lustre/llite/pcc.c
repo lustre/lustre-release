@@ -2199,6 +2199,7 @@ static int pcc_try_readonly_open_attach(struct inode *inode, struct file *file,
 	struct pcc_dataset *dataset;
 	struct pcc_matcher item;
 	struct pcc_inode *pcci;
+	struct cl_layout clt = { 0 };
 	int rc = 0;
 
 	ENTRY;
@@ -2224,6 +2225,9 @@ static int pcc_try_readonly_open_attach(struct inode *inode, struct file *file,
 		RETURN(0);
 
 	if ((dataset->pccd_flags & PCC_DATASET_PCC_ALL) == PCC_DATASET_PCCRO) {
+		rc = pcc_get_layout_info(inode, &clt);
+		if (rc || clt.cl_is_released)
+			GOTO(out_put, rc = 0);
 		pcc_inode_unlock(inode);
 		rc = pcc_do_readonly_attach(file, inode, dataset->pccd_roid);
 		pcc_inode_lock(inode);
@@ -2245,6 +2249,7 @@ static int pcc_try_readonly_open_attach(struct inode *inode, struct file *file,
 		}
 	}
 
+out_put:
 	pcc_dataset_put(dataset);
 	RETURN(rc);
 }
