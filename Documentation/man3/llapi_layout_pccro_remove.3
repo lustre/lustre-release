@@ -1,0 +1,52 @@
+.TH LLAPI_LAYOUT_PCCRO_REMOVE 3 2026-12-16 "Lustre User API" "Lustre Library Functions"
+.SH NAME
+llapi_layout_pccro_remove \- remove PCC-RO mirrors from a Lustre file layout
+.SH SYNOPSIS
+.nf
+.B #include <lustre/lustreapi.h>
+.PP
+.BI "int llapi_layout_pccro_remove(struct llapi_layout *" layout );
+.fi
+.SH DESCRIPTION
+.B llapi_layout_pccro_remove()
+removes every foreign mirror that read-only Persistent Client Cache
+(PCC-RO) added to
+.IR layout ,
+including one whose PCC-RO flag was cleared by a write to the file.
+Other foreign components are kept.
+It also clears the PCC-RO flag of the layout, and the FLR state flags when
+one mirror is left.
+When a mirror is removed, the current component becomes the first one.
+.PP
+This should be called before reusing a
+.I layout
+copied from an existing file with one of
+.BR llapi_layout_get_by_fd (3),
+.BR llapi_layout_get_by_fid (3),
+.BR llapi_layout_get_by_path (3),
+or
+.BR llapi_layout_get_by_xattr (3)
+to create a new file, since the PCC-RO mirror has no data in Lustre and
+.BR llapi_layout_ost_index_reset (3)
+fails on a foreign component.
+.SH RETURN VALUES
+.B llapi_layout_pccro_remove()
+returns 0 on success, including when
+.I layout
+has no PCC-RO mirror, or -1 with errno set if an error occurred.
+.SH ERRORS
+.TP 15
+.B EINVAL
+.I layout
+is invalid, or no mirror would be left once the PCC-RO mirrors are removed.
+.SH AVAILABILITY
+.B llapi_layout_pccro_remove()
+is part of the
+.BR lustre (7)
+user application interface library since release 2.18.0.
+.\" Added in commit v2_17_90-1
+.SH SEE ALSO
+.BR llapi_layout_get_by_fd (3),
+.BR llapi_layout_ost_index_reset (3),
+.BR llapi_layout (7),
+.BR lustreapi (7)

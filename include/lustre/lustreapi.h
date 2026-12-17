@@ -1821,6 +1821,10 @@ int llapi_layout_add_first_comp(struct llapi_layout *layout);
  * Deletes the current layout component from the composite layout.
  */
 int llapi_layout_comp_del(struct llapi_layout *layout);
+/**
+ * Removes the PCC-RO mirrors from a layout copied from a file.
+ */
+int llapi_layout_pccro_remove(struct llapi_layout *layout);
 
 enum llapi_layout_comp_use {
 	LLAPI_LAYOUT_COMP_USE_FIRST = 1,

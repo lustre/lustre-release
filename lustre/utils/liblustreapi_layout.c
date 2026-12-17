@@ -3181,6 +3181,76 @@ int llapi_layout_comp_del(struct llapi_layout *layout)
 	return 0;
 }
 
+static bool llapi_comp_is_pccro(const struct llapi_layout_comp *comp)
+{
+	return comp->llc_pattern == LLAPI_LAYOUT_FOREIGN &&
+	       (comp->llc_type == LU_FOREIGN_TYPE_PCCRO ||
+		(lov_hsm_type_supported(comp->llc_type) &&
+		 comp->llc_hsm_flags & HS_PCCRO));
+}
+
+/**
+ * llapi_layout_pccro_remove() - Remove the PCC-RO mirrors from @layout
+ * @layout: layout copied from an existing file
+ *
+ * Removes every foreign mirror that PCC-RO added, including one whose
+ * HS_PCCRO flag a write has cleared, so the layout can be used for a new
+ * file. Clears LCM_FL_PCC_RDONLY, and all of LCM_FL_FLR_MASK when one
+ * mirror is left. Other foreign components are kept. Moves the current
+ * component to the first one when a mirror is removed.
+ *
+ * Return:
+ * * %0 on success, including when @layout has no PCC-RO mirror
+ * * %-1 with errno set to EINVAL if @layout is invalid or has no mirror
+ *   left once the PCC-RO mirrors are removed
+ */
+int llapi_layout_pccro_remove(struct llapi_layout *layout)
+{
+	struct llapi_layout_comp *comp, *next;
+	uint32_t mirror_id = 0;
+	bool seen = false;
+	int removed = 0;
+
+	if (!layout || layout->llot_magic != LLAPI_LAYOUT_MAGIC) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	list_for_each_entry(comp, &layout->llot_comp_list, llc_list) {
+		if (!llapi_comp_is_pccro(comp))
+			continue;
+		if (!seen || comp->llc_mirror_id != mirror_id) {
+			mirror_id = comp->llc_mirror_id;
+			seen = true;
+			removed++;
+		}
+	}
+	if (removed && layout->llot_mirror_count <= removed) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	list_for_each_entry_safe(comp, next, &layout->llot_comp_list,
+				 llc_list) {
+		if (!llapi_comp_is_pccro(comp))
+			continue;
+		list_del(&comp->llc_list);
+		__llapi_comp_free(comp);
+	}
+
+	if (removed) {
+		layout->llot_mirror_count -= removed;
+		layout->llot_flags &= ~LCM_FL_PCC_RDONLY;
+		if (layout->llot_mirror_count == 1)
+			layout->llot_flags &= ~LCM_FL_FLR_MASK;
+		layout->llot_cur_comp = list_first_entry(
+			&layout->llot_comp_list, struct llapi_layout_comp,
+			llc_list);
+	}
+
+	return 0;
+}
+
 /**
  * llapi_layout_comp_use_id() - Move the current component pointer to the
  * component with specified component ID.

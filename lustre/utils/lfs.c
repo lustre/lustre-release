@@ -7426,6 +7426,14 @@ create_mirror:
 			result = llapi_migrate_mdt(fname, migrate_mdt_param);
 		} else if (migrate_mode) {
 			if (from_copy) {
+				result = llapi_layout_pccro_remove(layout);
+				if (result) {
+					fprintf(stderr,
+						"%s: cannot remove PCC mirror from migration layout: %s\n",
+						progname, strerror(errno));
+					result = -errno;
+					goto error;
+				}
 				/*
 				 * Strip the source layout of specific
 				 * OST object/index values.

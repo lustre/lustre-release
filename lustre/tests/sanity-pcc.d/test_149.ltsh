@@ -1,0 +1,72 @@
+# ---
+# jira: LU-21617
+# keywords: [pcc, migrate, dom, layout]
+# modifies: [tunables]
+# subtests:
+#   149: migration keeps composite PCC data layouts
+# ...
+
+test_149() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local expected
+	local actual
+	local layout
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\\ roid=$HSM_ARCHIVE_NUMBER\\ pccro=1"
+	stack_trap "rm -f $file $file.dom"
+	do_facet $SINGLEAGT $LFS setstripe -E -1 -c 1 $file ||
+		error "(1) composite setstripe failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(2) project ID failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+		bs=1M count=2 status=none || error "(3) write failed"
+	expected=$(do_node $CLIENT1 sha256sum $file | cut -d' ' -f1)
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file || error "(4) attach failed"
+	layout=$(do_facet $SINGLEAGT $LFS getstripe -v $file) ||
+		error "(5) source layout is invalid"
+	do_facet $SINGLEAGT $LFS migrate $file ||
+		error "(6) composite migration failed"
+	layout=$(do_facet $SINGLEAGT $LFS getstripe -v $file) ||
+		error "(7) migrated layout is invalid"
+	[[ $layout == *lcm_layout_gen* ]] ||
+		error "(8) migration changed composite layout to plain"
+	[[ $layout != *foreign* ]] ||
+		error "(20) migrated composite retained PCC mirror"
+	actual=$(do_node $CLIENT1 sha256sum $file | cut -d' ' -f1)
+	[[ $actual == "$expected" ]] ||
+		error "(11) migrated composite data differs"
+
+	file=$file.dom
+	do_facet $SINGLEAGT $LFS setstripe -E 64K -L mdt $file ||
+		error "(12) DoM-only setstripe failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(13) DoM-only project ID failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+		bs=32K count=1 status=none ||
+		error "(14) DoM-only write failed"
+	expected=$(do_node $CLIENT1 sha256sum $file | cut -d' ' -f1)
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file ||
+		error "(15) DoM-only attach failed"
+	do_facet $SINGLEAGT $LFS migrate $file ||
+		error "(16) DoM-only migration failed"
+	layout=$(do_facet $SINGLEAGT $LFS getstripe -v $file) ||
+		error "(17) migrated DoM-only layout is invalid"
+	[[ $layout == *lcm_layout_gen* && $layout == *mdt* ]] ||
+		error "(18) migrated DoM-only layout is not composite DoM"
+	[[ $layout != *foreign* ]] ||
+		error "(21) migrated DoM-only layout retained PCC mirror"
+	actual=$(do_node $CLIENT1 sha256sum $file | cut -d' ' -f1)
+	[[ $actual == "$expected" ]] ||
+		error "(19) migrated DoM-only data differs"
+}
