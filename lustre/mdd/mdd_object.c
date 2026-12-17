@@ -4610,6 +4610,11 @@ retry:
 		GOTO(out, rc = -EINVAL);
 
 	flr_state = le16_to_cpu(lcm->lcm_flags) & LCM_FL_FLR_MASK;
+	/* LOD clears PCC-RO when a write or resync changes the layout */
+	if (mlc->mlc_opc == MD_LAYOUT_WRITE ||
+	    mlc->mlc_opc == MD_LAYOUT_RESYNC ||
+	    mlc->mlc_opc == MD_LAYOUT_RESYNC_DONE)
+		flr_state &= ~LCM_FL_PCC_RDONLY;
 
 	/* please refer to HLD of FLR for state transition */
 	switch (flr_state) {

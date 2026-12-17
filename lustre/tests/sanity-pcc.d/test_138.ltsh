@@ -1,0 +1,71 @@
+# ---
+# jira: LU-14177
+# keywords: [pcc, mdt, interop, flr]
+# modifies: [tunables]
+# subtests:
+#   138: resync a write-pending PCC-RO file
+# ...
+
+test_138() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local param="projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	local file=$DIR/$tfile
+	local expected
+	local actual
+	local state
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 for PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+	stack_trap "rm -f $file"
+
+	do_facet $SINGLEAGT $LFS mirror create -N2 -c1 $file ||
+		error "(3) mirror create $file failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(4) set project ID of $file failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+		bs=1M count=4 conv=notrunc status=none ||
+		error "(5) initial write $file failed"
+	do_facet $SINGLEAGT $LFS mirror resync $file ||
+		error "(6) initial resync $file failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+		bs=4k count=1 conv=notrunc status=none ||
+		error "(7) second write $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file ||
+		error "(8) PCC-RO attach $file failed"
+	state=$(do_facet $SINGLEAGT $LFS getstripe -v $file |
+		awk '/lcm_flags/ { print $2 }')
+	[[ "$state" == "wp,pccro" ]] ||
+		error "(9) $file state is '$state'"
+	expected=$(do_facet $SINGLEAGT sha256sum $file |
+		cut -d' ' -f1)
+
+	do_facet $SINGLEAGT $LFS mirror resync $file ||
+		error "(10) first resync $file failed"
+	state=$(do_facet $SINGLEAGT $LFS getstripe -v $file |
+		awk '/lcm_flags/ { print $2 }')
+	[[ "$state" == "ro" ]] ||
+		error "(11) $file state is '$state'"
+	check_lpcc_state $file "none"
+	do_facet $SINGLEAGT $LFS mirror verify $file ||
+		error "(12) mirror verify $file failed"
+	actual=$(do_node $CLIENT1 sha256sum $file |
+		cut -d' ' -f1)
+	[[ "$actual" == "$expected" ]] ||
+		error "(13) first client data differs"
+	actual=$(do_facet $SINGLEAGT sha256sum $file |
+		cut -d' ' -f1)
+	[[ "$actual" == "$expected" ]] ||
+		error "(14) $file data differs"
+	actual=$(do_node $CLIENT2 sha256sum $file | cut -d' ' -f1)
+	[[ "$actual" == "$expected" ]] ||
+		error "(15) second client data differs"
+}

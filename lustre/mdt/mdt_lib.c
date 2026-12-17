@@ -1033,7 +1033,26 @@ __u32 mdt_exp_layout_patterns(struct obd_export *exp)
 		return ~0U;
 
 	return READ_ONCE(exp->exp_mdt_data.med_layout_pattern_types) |
-	       LOV_LAYOUT_PATTERN_TYPES_217;
+	       LOV_LAYOUT_PATTERN_TYPES_217 |
+	       (exp_connect_flags2(exp) & OBD_CONNECT2_PCCRO ?
+		LOV_PATTERN_FOREIGN : 0);
+}
+
+static bool mdt_lcme_is_pccro(const struct lov_comp_md_v1 *lcm,
+			      const struct lov_comp_md_entry_v1 *ent)
+{
+	const struct lov_foreign_md *lfm;
+	__u32 type;
+
+	if (le32_to_cpu(ent->lcme_size) < sizeof(*lfm))
+		return false;
+	lfm = (const void *)lcm + le32_to_cpu(ent->lcme_offset);
+	if (le32_to_cpu(lfm->lfm_magic) != LOV_MAGIC_FOREIGN)
+		return false;
+	type = le32_to_cpu(lfm->lfm_type);
+	return type == LU_FOREIGN_TYPE_PCCRO ||
+	       (lov_hsm_type_supported(type) &&
+		le32_to_cpu(lfm->lfm_flags) & HS_PCCRO);
 }
 
 /* is the component @lcme of @lcm one that a client knowing only @mask
@@ -1051,7 +1070,8 @@ static bool mdt_lcme_is_hidden(const struct lov_comp_md_v1 *lcm,
 
 	lmm = (const void *)lcm + le32_to_cpu(lcme->lcme_offset);
 	if (le32_to_cpu(lmm->lmm_magic) == LOV_MAGIC_FOREIGN)
-		return false;
+		return !(mask & LOV_PATTERN_FOREIGN) &&
+		       mdt_lcme_is_pccro(lcm, lcme);
 
 	return le32_to_cpu(lmm->lmm_pattern) & ~mask;
 }
@@ -1079,19 +1099,28 @@ static bool mdt_lcme_is_hidden(const struct lov_comp_md_v1 *lcm,
  * Older clients refuse an FLR layout with a single mirror, and without the
  * FLR state they would write without the layout intent that marks the
  * hidden mirrors stale.  If a single mirror is left, add a data-less HSM
- * mirror (HS_SOM), with mirror ID 0, which LL_IOC_FLR_SET_MIRROR takes as
- * no mirror, so no designated I/O reaches it.  It is stale unless the file
- * is RDONLY with all hidden components in sync, so that no write needs an
- * intent for it.  The MDT refuses a resync from such a client
- * (mdt_reint_resync()), which would write to that mirror as to the file,
- * and LOD drops the mirror from a layout that a client sets.  The mirror
- * lists the k+p of the data components (LOV_HSM_EC_PREFIX), so that LOD can
- * add the parity to a copy of the layout (lod_qos_parse_config()).
+ * mirror (HS_SOM), unless all data left is released.  It has mirror ID 0,
+ * which LL_IOC_FLR_SET_MIRROR takes as no mirror, so no designated I/O
+ * reaches it; older clients assert on designated I/O to a foreign mirror.
+ * If a component uses ID 0, as a PFL file given a PCC-RO mirror does, the
+ * mirror gets an unused ID and is always stale, so that lfs mirror verify
+ * skips it.  Otherwise it is stale unless the file is RDONLY with all
+ * hidden components in sync, so that no write needs an intent for it.
+ * The MDT refuses a resync from such a client (mdt_reint_resync()), which
+ * would write to that mirror as to the file, and LOD drops the mirror from
+ * a layout that a client sets.  The mirror lists the k+p of the data
+ * components (LOV_HSM_EC_PREFIX), so that LOD can add the parity to a copy
+ * of the layout (lod_qos_parse_config()).
  *
  * Such a client sends no write intent for the parity of what it writes to
  * a WRITE_PENDING file, so a write intent from it stales all parity
  * (mdt_intent_layout()), and a WRITE_PENDING file with parity still in sync
  * is shown to it as RDONLY, for which it always sends one.
+ *
+ * A client without PCC-RO gets neither the PCC-RO mirror nor the PCC-RO
+ * state.  While PCC-RO is set the file is shown as SYNC_PENDING, as attach
+ * stores no strict size: the client glimpses the size, and its write intent
+ * clears PCC-RO.
  *
  * A directory default layout is only a template for new files, created by
  * the MDT with all of its components, so it gets neither the SOM mirror nor
@@ -1101,6 +1130,7 @@ static bool mdt_lcme_is_hidden(const struct lov_comp_md_v1 *lcm,
  * * %0 if @src is sent unchanged
  * * %positive size of the copy
  * * %-ERANGE if @dst_size is too small
+ * * %-EOVERFLOW if no mirror ID is free for the data-less mirror
  */
 static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 			  int src_size, struct lov_mds_md *dst, int dst_size,
@@ -1113,10 +1143,15 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 	struct lov_hsm_md *lhm;
 	__u16 count, kept = 0, mirrors = 0;
 	__u16 mirror_id = 0, state;
+	__u16 placeholder_id = 0;
 	__u32 magic, offset, size, flags;
 	bool hidden_stale = false;
 	bool hidden_sync = false;
+	bool hidden_pccro = false;
+	bool pcc_active;
 	bool som_mirror;
+	bool has_data = false;
+	bool data_released = true;
 	char geom[UUID_MAX];
 	int geom_len = 0;
 	int i, j;
@@ -1145,8 +1180,12 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 
 	size = sizeof(*lcm);
 	for (i = 0; i < count; i++) {
+		const struct lov_mds_md *lmm;
+
 		ent = &lcm->lcm_entries[i];
 		if (mdt_lcme_is_hidden(lcm, ent, mask)) {
+			if (mdt_lcme_is_pccro(lcm, ent))
+				hidden_pccro = true;
 			flags = le32_to_cpu(ent->lcme_flags);
 			if (flags & LCME_FL_STALE)
 				hidden_stale = true;
@@ -1154,6 +1193,13 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 				 !(mask & LOV_PATTERN_PARITY))
 				hidden_sync = true;
 			continue;
+		}
+		lmm = (const void *)lcm + le32_to_cpu(ent->lcme_offset);
+		if (le32_to_cpu(lmm->lmm_magic) != LOV_MAGIC_FOREIGN) {
+			has_data = true;
+			if (!(le32_to_cpu(lmm->lmm_pattern) &
+			      LOV_PATTERN_F_RELEASED))
+				data_released = false;
 		}
 
 		if (!kept || mirror_id_of(le32_to_cpu(ent->lcme_id)) !=
@@ -1165,13 +1211,41 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 		size += sizeof(*ent) + le32_to_cpu(ent->lcme_size);
 	}
 
-	if (kept == count || kept == 0)
+	if (kept == 0)
 		return 0;
+	if (kept == count) {
+		if (mask & LOV_PATTERN_FOREIGN ||
+		    !(le16_to_cpu(lcm->lcm_flags) & LCM_FL_PCC_RDONLY))
+			return 0;
+		if (!dst)
+			return src_size;
+		if (dst_size < src_size)
+			return -ERANGE;
+		memcpy(dst, src, src_size);
+		flags = (le16_to_cpu(lcm->lcm_flags) & ~LCM_FL_FLR_MASK) |
+			LCM_FL_SYNC_PENDING;
+		((struct lov_comp_md_v1 *)dst)->lcm_flags = cpu_to_le16(flags);
+		return src_size;
+	}
 
 	som_mirror = !dir && le16_to_cpu(lcm->lcm_mirror_count) > 0 &&
-		     mirrors == 1;
-	if (som_mirror)
+		     mirrors == 1 && !(has_data && data_released);
+	if (som_mirror) {
+		for (placeholder_id = 0; placeholder_id <= MIRROR_ID_MAX;
+		     placeholder_id++) {
+			for (i = 0; i < count; i++) {
+				if (mirror_id_of(le32_to_cpu(
+					lcm->lcm_entries[i].lcme_id)) ==
+				    placeholder_id)
+					break;
+			}
+			if (i == count)
+				break;
+		}
+		if (placeholder_id > MIRROR_ID_MAX)
+			return -EOVERFLOW;
 		size += MDT_LMM_FILTER_GROWTH;
+	}
 
 	if (!dst)
 		return size;
@@ -1179,12 +1253,23 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 		return -ERANGE;
 
 	memcpy(copy, lcm, sizeof(*lcm));
-	/* make the client send a write intent, which stales all parity */
+	if (hidden_pccro)
+		copy->lcm_flags = cpu_to_le16(le16_to_cpu(lcm->lcm_flags) &
+					      ~LCM_FL_PCC_RDONLY);
 	state = le16_to_cpu(lcm->lcm_flags) & LCM_FL_FLR_MASK &
 		~LCM_FL_PCC_RDONLY;
-	if (!dir && state == LCM_FL_WRITE_PENDING && hidden_sync)
-		copy->lcm_flags = cpu_to_le16((le16_to_cpu(lcm->lcm_flags) &
+	pcc_active = hidden_pccro &&
+		(le16_to_cpu(lcm->lcm_flags) & LCM_FL_PCC_RDONLY);
+	if (pcc_active) {
+		/* PCC-RO has no strict SOM, so the old client must glimpse. */
+		copy->lcm_flags = cpu_to_le16((le16_to_cpu(copy->lcm_flags) &
+					       ~LCM_FL_FLR_MASK) |
+					      LCM_FL_SYNC_PENDING);
+	} else if (!dir && state == LCM_FL_WRITE_PENDING && hidden_sync) {
+		/* make the client send a write intent for parity */
+		copy->lcm_flags = cpu_to_le16((le16_to_cpu(copy->lcm_flags) &
 					       ~state) | LCM_FL_RDONLY);
+	}
 	copy->lcm_entry_count = cpu_to_le16(kept + som_mirror);
 	copy->lcm_mirror_count = cpu_to_le16(mirrors - 1 + som_mirror);
 	copy->lcm_ec_count = 0;
@@ -1236,8 +1321,9 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
 	if (som_mirror) {
 		lcme = &copy->lcm_entries[j];
 		memset(lcme, 0, sizeof(*lcme));
-		lcme->lcme_id = cpu_to_le32(pflr_id(0, SEQ_ID_MAX));
-		if (hidden_stale || state != LCM_FL_RDONLY)
+		lcme->lcme_id = cpu_to_le32(pflr_id(placeholder_id,
+						       SEQ_ID_MAX));
+		if (hidden_stale || state != LCM_FL_RDONLY || placeholder_id)
 			lcme->lcme_flags = cpu_to_le32(LCME_FL_STALE);
 		lcme->lcme_extent.e_end = cpu_to_le64(LUSTRE_EOF);
 		lcme->lcme_offset = cpu_to_le32(offset);
@@ -1265,12 +1351,13 @@ static int mdt_lmm_filter(__u32 mask, const struct lov_mds_md *src,
  * @size: size of @lmm
  *
  * Return: true if mdt_lmm_filter() hides components of @lmm from the client
+ * or cannot filter it
  */
 bool mdt_lmm_is_filtered(struct obd_export *exp, const struct lov_mds_md *lmm,
 			 int size)
 {
 	return mdt_lmm_filter(mdt_exp_layout_patterns(exp), lmm, size,
-			      NULL, 0, false) > 0;
+			      NULL, 0, false) != 0;
 }
 
 /**

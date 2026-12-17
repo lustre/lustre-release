@@ -10159,6 +10159,8 @@ static int lod_declare_update_write_pending(const struct lu_env *env,
 		for (i = 0; i < lo->ldo_mirror_count; i++) {
 			if (lo->ldo_mirrors[i].lme_stale)
 				continue;
+			if (lo->ldo_mirrors[i].lme_hsm)
+				continue;
 			if (lod_mirror_is_parity(lo, i)) {
 				CERROR("%s: "DFID" found non-stale parity mirror %d\n",
 				       lod2obd(lod)->obd_name,
@@ -11517,6 +11519,7 @@ static int lod_declare_layout_change(const struct lu_env *env,
 {
 	struct lod_thread_info	*info = lod_env_info(env);
 	struct lod_object *lo = lod_dt_obj(dt);
+	bool pccro_cleared = false;
 	int rc;
 
 	ENTRY;
@@ -11569,6 +11572,20 @@ static int lod_declare_layout_change(const struct lu_env *env,
 	if (rc)
 		GOTO(out, rc);
 
+	/* A layout change invalidates PCC-RO copies. */
+	if (lo->ldo_flr_state & LCM_FL_PCC_RDONLY &&
+	    (mlc->mlc_opc == MD_LAYOUT_WRITE ||
+	     mlc->mlc_opc == MD_LAYOUT_RESYNC ||
+	     mlc->mlc_opc == MD_LAYOUT_RESYNC_DONE)) {
+		struct lod_layout_component *hsm_comp;
+
+		hsm_comp = lod_locate_comp_hsm(lo, NULL);
+		if (hsm_comp)
+			hsm_comp->llc_foreign_flags &= ~HS_PCCRO;
+		lo->ldo_flr_state &= ~LCM_FL_PCC_RDONLY;
+		pccro_cleared = true;
+	}
+
 	switch (lo->ldo_flr_state) {
 	case LCM_FL_NONE:
 		rc = lod_declare_update_plain(env, lo, mlc->mlc_intent,
@@ -11591,6 +11608,8 @@ static int lod_declare_layout_change(const struct lu_env *env,
 		rc = lod_save_layout_gen_intrans(info, lo);
 
 out:
+	if (rc && pccro_cleared)
+		lod_striping_free(env, lo);
 	RETURN(rc);
 }
 

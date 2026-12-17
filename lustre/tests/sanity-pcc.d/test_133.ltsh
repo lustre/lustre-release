@@ -1,0 +1,58 @@
+# ---
+# jira: LU-21625
+# keywords: [pcc, mdt, interop]
+# modifies: [fail_loc, mount]
+# subtests:
+#   133: a client without PCC-RO still sees other foreign mirrors
+# ...
+
+test_133() {
+	local dir=$DIR/$tdir
+	local dir3=$MOUNT3/$tdir
+	local agt=$(facet_active_host $SINGLEAGT)
+	local val
+	local rc
+
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 to hide PCC-RO from old clients"
+	do_node $agt "grep -q ' $MOUNT3 ' /proc/mounts" &&
+		skip "$MOUNT3 is already mounted"
+
+	# a default layout of a RAID0 mirror and an HSM mirror, which is not
+	# dropped from a directory as from a new file
+	# lov_comp_md_v1 (little endian), size 232, 2 entries, 2 mirrors
+	val="d00bd60b e8000000 00000000 0000 0200 0100 0000 00000000"
+	val+=" 0000000000000000"
+	# lov_comp_md_entry_v1, mirror 1, [0, EOF), offset 128, size 32
+	val+=" 01000100 00000000 0000000000000000 ffffffffffffffff"
+	val+=" 80000000 20000000 00000000 0000000000000000 00000000"
+	# lov_comp_md_entry_v1, mirror 2, [0, EOF), offset 160, size 72
+	val+=" 02000200 00000000 0000000000000000 ffffffffffffffff"
+	val+=" a0000000 48000000 00000000 0000000000000000 00000000"
+	# lov_user_md_v1, RAID0, 1 stripe of 1 MiB
+	val+=" d00bd10b 01000000 0000000000000000 0000000000000000"
+	val+=" 00001000 0100 ffff"
+	# lov_hsm_md, POSIX, HS_EXISTS | HS_ARCHIVED, archive id 1
+	val+=" d00bd70b 38000000 01000000 09000000 0100000000000000"
+	val+=" 0000000000000000 $(printf "%080d" 0)"
+
+	test_mkdir $dir
+	setfattr -n lustre.lov -v 0x${val// /} $dir ||
+		error "(0) set the default layout of $dir failed"
+	$LFS getstripe -d -v $dir
+	getfattr -n lustre.lov -e hex $dir | grep -q d00bd70b ||
+		error "(1) $dir has no HSM mirror"
+
+	# a mount that, like a client before 2.16, does not know PCC-RO
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=LLITE_NO_PCCRO ||
+		error "set fail_loc=LLITE_NO_PCCRO failed"
+	zconf_mount $agt $MOUNT3
+	rc=$?
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=0
+	(( rc == 0 )) || error "(2) mount $MOUNT3 failed"
+	stack_trap "zconf_umount $agt $MOUNT3"
+
+	do_facet $SINGLEAGT $LFS getstripe -d -v $dir3
+	do_facet $SINGLEAGT getfattr -n lustre.lov -e hex $dir3 |
+		grep -q d00bd70b || error "(3) $dir3 has no HSM mirror"
+}

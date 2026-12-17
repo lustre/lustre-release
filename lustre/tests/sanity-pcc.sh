@@ -188,7 +188,10 @@ LFS_NO_PCC_RW="env -u LFS_PCC_RW_OK $LFS"
 LFS="env LFS_PCC_RW_OK=yes $LFS"
 
 pcc_rw_client_set() {
-	do_nodes $1 $LCTL set_param llite.*.enable_pcc_rw=$2
+	local cmd="if $LCTL list_param llite.*.enable_pcc_rw >/dev/null 2>&1"
+
+	cmd+="; then $LCTL set_param llite.*.enable_pcc_rw=$2; fi"
+	do_nodes $1 "$cmd"
 }
 
 pcc_rw_set() {
@@ -200,8 +203,15 @@ pcc_rw_set() {
 	fi
 }
 
+pcc_ro_client_set() {
+	local cmd="if $LCTL list_param llite.*.enable_pcc_ro >/dev/null 2>&1"
+
+	cmd+="; then $LCTL set_param llite.*.enable_pcc_ro=$2; fi"
+	do_nodes $1 "$cmd"
+}
+
 pcc_ro_set() {
-	do_nodes $CLIENTS $LCTL set_param llite.*.enable_pcc_ro=$1
+	pcc_ro_client_set $CLIENTS $1
 	do_nodes $(mdts_nodes) $LCTL set_param mdt.*.enable_pcc_ro=$1
 }
 
@@ -688,7 +698,7 @@ test_1h() {
 		error "(11) PCC detach $file failed"
 
 	stack_trap "pcc_ro_set 1"
-	do_nodes $CLIENTS $LCTL set_param llite.*.enable_pcc_ro=0
+	pcc_ro_client_set $CLIENTS 0
 	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file &&
 		error "(12) PCC-RO attach with llite enable_pcc_ro=0"
 	check_lpcc_state $file "none"

@@ -1,0 +1,126 @@
+# ---
+# jira: LU-21625
+# keywords: [pcc, mdt, interop]
+# modifies: [fail_loc, mount, tunables]
+# subtests:
+#   120: a client without PCC-RO sees a PCC-RO file as a mirrored file
+# ...
+
+test_120() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local file3=$MOUNT3/$tfile
+	local stock_file=$DIR/$tfile.stock
+	local trunc_file=$DIR/$tfile.trunc
+	local param="projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	local agt=$(facet_active_host $SINGLEAGT)
+	local state
+	local sum
+	local expected
+	local rc
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 to hide PCC-RO from old clients"
+	do_node $agt "grep -q ' $MOUNT3 ' /proc/mounts" &&
+		skip "$MOUNT3 is already mounted"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file bs=1M count=4 ||
+		error "(1) write $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "(2) RO-PCC attach $file failed"
+	check_lpcc_state $file "readonly"
+	sum=$(do_facet $SINGLEAGT md5sum $file | cut -d' ' -f1)
+
+	# a mount that, like a client before 2.16, does not know PCC-RO
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=LLITE_NO_PCCRO ||
+		error "set fail_loc=LLITE_NO_PCCRO failed"
+	zconf_mount $agt $MOUNT3
+	rc=$?
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=0
+	(( rc == 0 )) || error "(3) mount $MOUNT3 failed"
+	stack_trap "zconf_umount $agt $MOUNT3"
+
+	# no PCC mirror, and not "ro", in which the client trusts the size
+	# from the MDT rather than glimpse, but the MDT has no strict size
+	do_facet $SINGLEAGT $LFS getstripe -v $file3
+	do_facet $SINGLEAGT $LFS getstripe -v $file3 | grep -q pccro &&
+		error "(4) $file3 shows PCC-RO"
+	state=$(do_facet $SINGLEAGT $LFS getstripe -v $file3 |
+		awk '/lcm_flags/ { print $2 }')
+	[[ "$state" == "sp" ]] || error "(5) $file3 state is '$state'"
+	rc=$(do_facet $SINGLEAGT stat -c %s $file3)
+	(( rc == 4194304 )) || error "(6) $file3 size is $rc"
+	rc=$(do_facet $SINGLEAGT md5sum $file3 | cut -d' ' -f1)
+	[[ "$rc" == "$sum" ]] || error "(7) $file3 data differs"
+	rc=$(do_facet $SINGLEAGT "$MMAP_CAT $file3 | md5sum" |
+		cut -d' ' -f1)
+	[[ "$rc" == "$sum" ]] || error "(10) mmap data differs"
+
+	# its write must clear PCC-RO, so that the cached copy is dropped
+	do_facet $SINGLEAGT "echo more >> $file3" ||
+		error "(8) append to $file3 failed"
+	sum=$(do_facet $SINGLEAGT md5sum $file3 | cut -d' ' -f1)
+	rc=$(do_facet $SINGLEAGT md5sum $file | cut -d' ' -f1)
+	[[ "$rc" == "$sum" ]] || error "(9) $file differs after the write"
+	check_lpcc_state $file "none"
+
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$trunc_file \
+		bs=1M count=1 status=none || error "(11) truncate file failed"
+	stack_trap "rm -f $trunc_file"
+	expected=$(do_facet $SINGLEAGT "head -c 65536 $trunc_file | sha256sum" |
+		cut -d' ' -f1)
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $trunc_file ||
+		error "(12) truncate file attach failed"
+	do_facet $SINGLEAGT /usr/bin/truncate -s 65536 $MOUNT3/$tfile.trunc ||
+		error "(13) old-style truncate failed"
+	[[ $(do_facet $SINGLEAGT stat -c %s $trunc_file) == 65536 ]] ||
+		error "(14) truncate size differs"
+	rc=$(do_facet $SINGLEAGT sha256sum $trunc_file | cut -d' ' -f1)
+	[[ $rc == "$expected" ]] || error "(15) truncate data differs"
+	check_lpcc_state $trunc_file "none"
+
+	[[ -n $LUSTRE_215_CLIENT ]] || return 0
+	if ! do_node $LUSTRE_215_CLIENT \
+		"grep -q ' $MOUNT ' /proc/mounts"; then
+		do_node $LUSTRE_215_CLIENT mount -t lustre \
+			-o user_xattr,flock $MGSNID:/$FSNAME $MOUNT ||
+			error "(16) stock client mount failed"
+	fi
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$stock_file \
+		bs=1M count=1 status=none || error "(17) stock file failed"
+	stack_trap "rm -f $stock_file"
+	expected=$(do_facet $SINGLEAGT sha256sum $stock_file |
+		cut -d' ' -f1)
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $stock_file ||
+		error "(18) stock file attach failed"
+	state=$(do_node $LUSTRE_215_CLIENT $LFS getstripe -v $stock_file |
+		awk '/lcm_flags/ { print $2 }')
+	[[ $state == sp ]] || error "(19) stock client state is '$state'"
+	[[ $(do_node $LUSTRE_215_CLIENT stat -c %s $stock_file) == 1048576 ]] ||
+		error "(20) stock client size differs"
+	sum=$(do_node $LUSTRE_215_CLIENT sha256sum $stock_file |
+		cut -d' ' -f1)
+	[[ $sum == "$expected" ]] || error "(21) stock client data differs"
+	sum=$(do_node $LUSTRE_215_CLIENT \
+		"$MMAP_CAT $stock_file | sha256sum" | cut -d' ' -f1)
+	[[ $sum == "$expected" ]] || error "(22) stock mmap data differs"
+	do_node $LUSTRE_215_CLIENT "printf 'stock append\n' >> $stock_file" ||
+		error "(23) stock append failed"
+	sum=$(do_node $LUSTRE_215_CLIENT sha256sum $stock_file |
+		cut -d' ' -f1)
+	rc=$(do_facet $SINGLEAGT sha256sum $stock_file | cut -d' ' -f1)
+	[[ $rc == "$sum" ]] ||
+		error "(24) current client kept an old copy"
+	check_lpcc_state $stock_file "none"
+}

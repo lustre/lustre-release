@@ -1,0 +1,93 @@
+# ---
+# jira: LU-21625
+# keywords: [pcc, flr, mirror, interop]
+# modifies: [fail_loc, mount, tunables]
+# subtests:
+#   140: a write never chooses a PCC mirror as the data source
+# ...
+
+test_140() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local file3=$MOUNT3/$tfile
+	local param="projid={100}\\ roid=$HSM_ARCHIVE_NUMBER\\ pccro=1"
+	local agt=$(facet_active_host $SINGLEAGT)
+	local state
+	local mirror_layout
+	local write_rc
+	local rc
+	local p="$TMP/$TESTSUITE-$TESTNAME.parameters"
+
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 for PCC-RO"
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	do_node $agt "grep -q ' $MOUNT3 ' /proc/mounts" &&
+		skip "$MOUNT3 is already mounted"
+	save_lustre_params $(get_facets OST) osd*.*OST*.nonrotational > $p
+	stack_trap "restore_lustre_params < $p; rm -f $p"
+	do_nodes $(osts_nodes) $LCTL set_param \
+		osd*.*OST*.nonrotational=0 ||
+		error "(0) could not set rotational OSTs"
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(1) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=LLITE_NO_PCCRO ||
+		error "(2) set fail_loc failed"
+	zconf_mount $agt $MOUNT3
+	rc=$?
+	do_facet $SINGLEAGT $LCTL set_param fail_loc=0
+	(( rc == 0 )) || error "(3) old-style mount failed"
+	stack_trap "zconf_umount $agt $MOUNT3"
+	stack_trap "do_facet $SINGLEAGT rm -f $file"
+
+	do_facet $SINGLEAGT $LFS mirror create -N2 -c1 $file ||
+		error "(4) mirror create failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(5) project ID failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+		bs=1M count=4 status=none ||
+		error "(6) initial write failed"
+	do_facet $SINGLEAGT $LFS mirror resync $file ||
+		error "(7) initial resync failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file ||
+		error "(8) first PCC-RO attach failed"
+	printf 'invalidate copy\n' >> $file ||
+		error "(9) second-client write failed"
+	do_facet $SINGLEAGT $LFS mirror resync $file ||
+		error "(10) first resync failed"
+	do_facet $SINGLEAGT $LFS mirror extend -N -c1 $file ||
+		error "(11) mirror extend failed"
+	do_facet $SINGLEAGT $LFS mirror resync $file ||
+		error "(12) second resync failed"
+	do_facet $SINGLEAGT $LFS mirror split -d --mirror-id 1 $file ||
+		error "(13) split data mirror 1 failed"
+	do_facet $SINGLEAGT $LFS mirror split -d --mirror-id 2 $file ||
+		error "(14) split data mirror 2 failed"
+	do_facet $SINGLEAGT $LFS getstripe -v $file
+	printf 'enter write pending\n' >> $file ||
+		error "(15) second-client write after split failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file ||
+		error "(16) second PCC-RO attach failed"
+	state=$(do_facet $SINGLEAGT $LFS getstripe -v $file |
+		awk '/lcm_flags/ { print $2 }')
+	[[ "$state" == "wp,pccro" ]] ||
+		error "(17) layout state is '$state'"
+	do_facet $SINGLEAGT "printf 'write through old client\\n' >> $file3"
+	write_rc=$?
+	mirror_layout=$(do_facet $SINGLEAGT $LFS getstripe \
+		--mirror-id 4 -v $file)
+	echo "$mirror_layout"
+	echo "$mirror_layout" | grep -q 'lcme_mirror_id:[[:space:]]*4' ||
+		error "(18) data mirror 4 not found"
+	echo "$mirror_layout" | grep -q 'lcme_flags:.*stale' &&
+		error "(19) write staled the only data mirror"
+	(( write_rc == 0 )) ||
+		error "(20) old-style write with PCC-RO failed"
+	do_facet $SINGLEAGT cmp -s $file $file3 ||
+		error "(21) clients read different data"
+}
