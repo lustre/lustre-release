@@ -5688,7 +5688,9 @@ again:
 		if (pcc_inode_detach_wait(inode, pcci))
 			goto again;
 		state->pccs_flags |= PCC_STATE_FL_UNLINKED;
-		pcc_inode_detach_put(inode);
+		/* after an uncache detach only the open files hold the pcci */
+		if (pcc_inode_has_layout(pcci))
+			pcc_inode_detach_put(inode);
 	}
 
 	if (strscpy(state->pccs_path, path, buf_len) < 0)

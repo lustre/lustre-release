@@ -1,0 +1,35 @@
+# ---
+# jira: LU-21613
+# keywords: [pcc, llite]
+# modifies: [tunables]
+# subtests:
+#   125: lfs pcc state after an uncache detach keeps the fd references
+# ...
+
+test_125() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+
+	do_facet $SINGLEAGT "echo -n AAAAAAAA > $file" ||
+		error "(1) write $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT "$LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file &&
+		exec 7< $file &&
+		$LFS pcc detach $file &&
+		$LFS pcc state $file && $LFS pcc state $file &&
+		$LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file &&
+		exec 8< $file && exec 7<&- &&
+		$LFS pcc state $file | grep 'open_count: 1' &&
+		exec 8<&-" || error "(2) open count wrong with one fd open"
+	check_lpcc_state $file "readonly"
+}
