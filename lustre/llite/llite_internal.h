@@ -882,6 +882,7 @@ enum ll_sbi_flags {
 	LL_SBI_LAYOUT_LOCK,		/* layout lock support */
 	LL_SBI_NOROOTSQUASH,		/* do not apply root squash */
 	LL_SBI_OST_NO_UNALIGNED_DIO,	/* an OST without unaligned DIO */
+	LL_SBI_P2PDMA,			/* PCI P2P DMA direct I/O */
 	LL_SBI_PARALLEL_DIO,		/* parallel (async) O_DIRECT RPCs */
 	LL_SBI_TINY_WRITE,		/* tiny write support */
 	LL_SBI_UNALIGNED_DIO,		/* unaligned DIO */
@@ -1712,6 +1713,8 @@ struct vvp_io_args {
 	unsigned int	via_hybrid_switched:1;
 	/* the caller holds the range lock over the whole write */
 	unsigned int	via_range_locked:1;
+	/* hybrid DIO refused P2P DMA memory, redo the IO as buffered */
+	unsigned int	via_hybrid_fallback:1;
 };
 
 enum lcc_type {

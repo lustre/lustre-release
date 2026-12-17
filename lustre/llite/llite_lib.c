@@ -203,6 +203,7 @@ static struct ll_sb_info *ll_init_sbi(struct lustre_sb_info *lsi)
 	set_bit(LL_SBI_TINY_WRITE, sbi->ll_flags);
 	set_bit(LL_SBI_PARALLEL_DIO, sbi->ll_flags);
 	set_bit(LL_SBI_UNALIGNED_DIO, sbi->ll_flags);
+	set_bit(LL_SBI_P2PDMA, sbi->ll_flags);
 	set_bit(LL_SBI_STATFS_PROJECT, sbi->ll_flags);
 	set_bit(LL_SBI_HYBRID_IO, sbi->ll_flags);
 	ll_sbi_set_encrypt(sbi, true);
@@ -1437,6 +1438,7 @@ static const match_table_t ll_sbi_flags_name = {
 	{LL_SBI_LAYOUT_LOCK,		"layout"},
 	{LL_SBI_NOROOTSQUASH,		"norootsquash"},
 	{LL_SBI_OST_NO_UNALIGNED_DIO,	"ost_no_unaligned_dio"},
+	{LL_SBI_P2PDMA,			"p2pdma"},
 	{LL_SBI_PARALLEL_DIO,		"parallel_dio"},
 	{LL_SBI_TINY_WRITE,		"tiny_write"},
 	{LL_SBI_UNALIGNED_DIO,		"unaligned_dio"},

@@ -2191,8 +2191,10 @@ struct cl_io {
 	 * their OSTs, as for a file without parity
 	 */
 			     ci_ec_wait:1,
-	/* LNet route supports PCI P2P DMA */
+	/* no P2P DMA: llite.*.p2pdma is 0, or a target cannot take it */
 			     ci_p2pdma_unsupported:1,
+	/* pinning refused the user pages as P2P DMA memory */
+			     ci_p2pdma_refused:1,
 	/* Switch to CIT_EC_RD */
 			     ci_switch_ec_io:1,
 	/* cannot restart as CIT_EC_RD, see ll_file_io_generic() */

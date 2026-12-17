@@ -156,6 +156,8 @@ static ssize_t ll_get_iov_memory(struct cl_io *io, int rw,
 
 	bytes = ll_iov_iter_extract_pages(iter, &pages, maxsize,
 					  maxpages, flags, &start);
+	if (bytes == -EREMOTEIO && io)
+		cl_io_top(io)->ci_p2pdma_refused = 1;
 	if (bytes > 0) {
 		int i;
 		struct folio **folios = (struct folio **)pages;

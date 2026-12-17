@@ -2526,6 +2526,8 @@ restart:
 	io->ci_dio_lock = dio_lock;
 	io->ci_ndelay_tried = retried;
 	io->ci_parallel_dio = is_parallel_dio;
+	io->ci_p2pdma_unsupported = !test_bit(LL_SBI_P2PDMA,
+					      ll_i2sbi(inode)->ll_flags);
 	/* O_CIPHERTEXT DIO cannot be rebuilt from parity: wait for the OST */
 	if (wait_ost)
 		io->ci_ndelay = 0;
@@ -2689,6 +2691,15 @@ restart:
 			rc = 0;
 		}
 	}
+
+	/* redo as buffered only if no earlier chunk was sent, which an
+	 * append would write twice
+	 */
+	if (rc == -EREMOTEIO && args->via_hybrid_switched &&
+	    io->ci_p2pdma_refused && !io->ci_bytes && !result &&
+	    !(iot == CIT_WRITE ? vio->u.readwrite.vui_written :
+				 vio->u.readwrite.vui_read))
+		args->via_hybrid_fallback = 1;
 
 	if (range_locked) {
 		CDEBUG(D_VFSTRACE, "Range unlock "RL_FMT"\n",
@@ -3026,6 +3037,7 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 	struct vvp_io_args *args;
 	struct file *file = iocb->ki_filp;
 	ssize_t result;
+	size_t count;
 	ssize_t rc2;
 	__u16 refcheck;
 	ktime_t kstart = ktime_get();
@@ -3095,6 +3107,7 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 
 	args = ll_env_args(env);
 	args->via_hybrid_switched = 0;
+	args->via_hybrid_fallback = 0;
 	args->u.normal.via_iter = to;
 	args->u.normal.via_iocb = iocb;
 	args->via_scope = ios;
@@ -3107,8 +3120,18 @@ static ssize_t do_file_read_iter(struct kiocb *iocb, struct iov_iter *to,
 		args->via_hybrid_switched = 1;
 	}
 
+	count = iov_iter_count(to);
 	rc2 = ll_file_io_generic(env, args, file, CIT_READ,
-				 &iocb->ki_pos, iov_iter_count(to));
+				 &iocb->ki_pos, count);
+	if (args->via_hybrid_fallback) {
+		/* the failed DIO truncated the iterator to one stripe chunk */
+		iov_iter_reexpand(to, count);
+		iocb->ki_flags &= ~IOCB_DIRECT;
+		args->via_hybrid_switched = 0;
+		args->via_hybrid_fallback = 0;
+		rc2 = ll_file_io_generic(env, args, file, CIT_READ,
+					 &iocb->ki_pos, count);
+	}
 	if (rc2 > 0)
 		result += rc2;
 	else if (result == 0)
@@ -3305,6 +3328,7 @@ static ssize_t do_file_write_iter(struct kiocb *iocb, struct iov_iter *from,
 	ssize_t rc_tiny = 0;
 	ssize_t rc_normal;
 	__u16 refcheck;
+	size_t count;
 	bool cached;
 	int result;
 
@@ -3374,13 +3398,23 @@ static ssize_t do_file_write_iter(struct kiocb *iocb, struct iov_iter *from,
 	args->u.normal.via_iocb = iocb;
 	args->via_scope = ios;
 	args->via_hybrid_switched = hybrid_switched;
+	args->via_hybrid_fallback = 0;
 
-	if (ll_dio_enc_split(file, iocb, iov_iter_count(from)))
+	count = iov_iter_count(from);
+	if (ll_dio_enc_split(file, iocb, count))
 		rc_normal = ll_dio_enc_split_write(env, args, file);
 	else
 		rc_normal = ll_file_io_generic(env, args, file, CIT_WRITE,
-					       &iocb->ki_pos,
-					       iov_iter_count(from));
+					       &iocb->ki_pos, count);
+	if (args->via_hybrid_fallback) {
+		/* the failed DIO truncated the iterator to one stripe chunk */
+		iov_iter_reexpand(from, count);
+		iocb->ki_flags &= ~IOCB_DIRECT;
+		args->via_hybrid_switched = 0;
+		args->via_hybrid_fallback = 0;
+		rc_normal = ll_file_io_generic(env, args, file, CIT_WRITE,
+					       &iocb->ki_pos, count);
+	}
 
 	/* On success, combine bytes written. */
 	if (rc_tiny >= 0 && rc_normal > 0)

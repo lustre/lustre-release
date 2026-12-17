@@ -1,0 +1,91 @@
+.TH LLITE.*.P2PDMA 4 2026-12-11 Lustre "Lustre Kernel Interfaces"
+.SH NAME
+llite.p2pdma \- allow direct I/O from PCI peer-to-peer DMA memory
+.SH SYNOPSIS
+.SY
+.BI "lctl get_param llite." INSTANCE .p2pdma
+.SY
+.BI "lctl set_param llite." INSTANCE .p2pdma= ENABLE
+.YS
+.SS PROPERTIES
+.TP
+.B Access Permissions
+.br
+.BR 644 " | " -rw-r--r--
+.TP
+.B Scope
+.br
+Per client mountpoint
+.TP
+.B Config
+.br
+Always present on client
+.TP
+.B Default
+.br
+.RB llite.*.p2pdma= 1
+.br
+.TP
+.B Valid Range
+.br
+.RB llite.*.p2pdma= 0
+.br
+.RB llite.*.p2pdma= 1
+.SH DESCRIPTION
+An application can do
+.B O_DIRECT
+I/O from PCI peer-to-peer DMA memory, such as GPU memory or an NVMe
+controller memory buffer exposed by the kernel's P2PDMA support.
+The client then sends the data by RDMA straight between that memory
+and the network interface, without a copy through host memory.
+This needs a client kernel with P2PDMA support, a network interface
+that can do P2P DMA (o2iblnd or efalnd), and a PCI path between the
+two that the kernel allows.
+.PP
+With the default
+.IB ENABLE =1
+setting, direct I/O from P2P DMA memory is sent this way to each
+target the client reaches through such an interface.
+Aligned direct I/O that cannot be sent this way fails with
+.BR EREMOTEIO .
+.PP
+With
+.IB ENABLE =0
+aligned direct I/O from P2P DMA memory on this mountpoint fails with
+.BR EREMOTEIO .
+Direct I/O from other memory is not affected.
+Use this to keep P2P DMA off a file system, or on a kernel that maps
+P2P DMA memory incorrectly.
+.PP
+Buffered I/O from P2P DMA memory is copied through the page cache.
+Hybrid I/O, set by
+.BR llite.*.hybrid_io ,
+sends large aligned buffered I/O as direct I/O.
+When that direct I/O cannot use P2P DMA, because of this setting or
+a target, the client does it as buffered I/O instead, unless part of
+the request from other memory was already sent: then it fails with
+.BR EREMOTEIO .
+.PP
+Unaligned direct I/O, whose buffer, offset or size is not page
+aligned, never uses P2P DMA, whatever the setting.
+The client copies it through a buffer in host memory, with the CPU
+reading or writing the P2P DMA memory, which is slow.
+.SH MODULES
+This parameter is in the following modules:
+.EX
+.B llite.*.p2pdma
+.EE
+.SH EXAMPLES
+Turn P2P DMA I/O off for all mountpoints on the local client:
+.EX
+.RB "client# " "lctl set_param llite.*.p2pdma=0"
+.EE
+.SH AVAILABILITY
+.B llite.*.p2pdma
+is part of the
+.BR lustre (7)
+filesystem package since release 2.18.0.
+.\" Added in commit 2.17.63
+.SH SEE ALSO
+.BR lctl-get_param (8),
+.BR lctl-set_param (8)

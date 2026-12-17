@@ -2085,6 +2085,37 @@ static ssize_t hybrid_io_store(struct kobject *kobj, struct attribute *attr,
 }
 LUSTRE_RW_ATTR(hybrid_io);
 
+static ssize_t p2pdma_show(struct kobject *kobj, struct attribute *attr,
+			   char *buf)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 test_bit(LL_SBI_P2PDMA, sbi->ll_flags));
+}
+
+static ssize_t p2pdma_store(struct kobject *kobj, struct attribute *attr,
+			    const char *buffer, size_t count)
+{
+	struct ll_sb_info *sbi = container_of(kobj, struct ll_sb_info,
+					      ll_kset.kobj);
+	bool val;
+	int rc;
+
+	rc = kstrtobool(buffer, &val);
+	if (rc)
+		return rc;
+
+	if (val)
+		set_bit(LL_SBI_P2PDMA, sbi->ll_flags);
+	else
+		clear_bit(LL_SBI_P2PDMA, sbi->ll_flags);
+
+	return count;
+}
+LUSTRE_RW_ATTR(p2pdma);
+
 static ssize_t enable_setstripe_gid_show(struct kobject *kobj,
 					 struct attribute *attr, char *buf)
 {
@@ -2962,6 +2993,7 @@ static struct attribute *llite_attrs[] = {
 	&lustre_attr_opencache_threshold_count.attr,
 	&lustre_attr_opencache_threshold_ms.attr,
 	&lustre_attr_opencache_max_ms.attr,
+	&lustre_attr_p2pdma.attr,
 	&lustre_attr_parallel_dio.attr,
 	&lustre_attr_pcc_async_threshold.attr,
 	&lustre_attr_pcc_attach_thread_max.attr,

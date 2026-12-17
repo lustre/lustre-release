@@ -5830,6 +5830,9 @@ static void lov_io_p2pdma_check(struct lov_io *lio, struct cl_io *io)
 	};
 	int index;
 
+	if (cl_io_top(io)->ci_p2pdma_unsupported)
+		return;
+
 	/* the append offset is only known under the lock, so the IO may
 	 * reach every instantiated component, see lov_io_rw_iter_init()
 	 */
