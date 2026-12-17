@@ -1,0 +1,83 @@
+# ---
+# summary: Test RO-PCC attach for the HSM released file
+# commit:
+#   - 'a9445bc5d84d ("LU-10499 pcc: test interoperability with PCC-RO")'
+#   - 'ce98bfe5f726 ("LU-10499 pcc: add readonly mode for PCC")'
+# keywords: [pcc, hsm]
+# modifies: [hsm, tunables]
+# requires:
+#   mds1_version: v2_17_90
+#   client_version: v2_17_90
+#   reason: PCC-RO attach after HSM restore
+# ...
+
+test_22() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local file2=$DIR2/$tfile
+	local fid
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ auto_attach=0\ pccrw=1\ pccro=1"
+
+	do_facet $SINGLEAGT "echo -n roattach_data > $file"
+
+	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
+		error "RW-PCC attach $file failed"
+	check_lpcc_state $file "readwrite"
+	# HSM released exists archived status
+	check_hsm_flags $file "0x0000000d"
+
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "RW-PCC detach $file failed"
+	check_lpcc_state $file "none"
+	# HSM released exists archived status
+	check_hsm_flags $file "0x0000000d"
+
+	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
+		error "RO-PCC attach $file failed"
+	echo "Layout after PCC-RO attach $file:"
+	$LFS getstripe -v $file
+	# HSM exists archived status
+	check_hsm_flags $file "0x00000009"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "roattach_data"
+
+	$LFS hsm_release $file || error "HSM released $file failed"
+	echo "Layout after HSM release $file:"
+	$LFS getstripe -v $file
+	# HSM released exists archived status
+	check_hsm_flags $file "0x0000000d"
+	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
+		error "RO-PCC attach $file failed"
+	echo "Layout after PCC-RO attach $file again:"
+	$LFS getstripe -v $file
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "roattach_data"
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "failed to detach $file"
+	echo "Layout after PCC-RO detach $file:"
+	$LFS getstripe -v $file
+	rm -f $file2 || error "rm -f $file failed"
+	do_facet $SINGLEAGT "echo -n roattach_data2 > $file"
+	fid=$(path2fid $file)
+	$LFS hsm_archive --archive $HSM_ARCHIVE_NUMBER $file ||
+		error "Archive $file failed"
+	wait_request_state $fid ARCHIVE SUCCEED
+	$LFS hsm_release $file || error "HSM released $file failed"
+	# HSM released exists archived status
+	check_hsm_flags $file "0x0000000d"
+	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
+		error "RO-PCC attach $file failed"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "roattach_data2"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "RO-PCC detach $file failed"
+}

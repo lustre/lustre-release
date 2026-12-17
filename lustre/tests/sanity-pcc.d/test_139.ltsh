@@ -69,6 +69,11 @@ test_139() {
 		error "(17) PCC-RO reattach failed"
 	check_lpcc_state $file "readonly"
 
+	# an older MDS fails the resync of a PCC-RO file (LU-14177)
+	if (( MDS1_VERSION < $(version_code 2.17.90) )); then
+		echo "skip resync, need MDS >= 2.17.90"
+		return 0
+	fi
 	do_facet $SINGLEAGT $LFS mirror resync \
 		--force-resync --only 2 $file ||
 		error "(18) forced resync failed"

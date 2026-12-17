@@ -1,0 +1,113 @@
+# ---
+# summary: Repeat the attach/detach when the file has multiple openers
+# commit:
+#   - 'a9445bc5d84d ("LU-10499 pcc: test interoperability with PCC-RO")'
+#   - 'ce98bfe5f726 ("LU-10499 pcc: add readonly mode for PCC")'
+# keywords: [pcc, hsm, locks]
+# modifies: [hsm, tunables]
+# requires:
+#   mds1_version: v2_17_90
+#   client_version: v2_17_90
+#   reason: PCC-RO attach after HSM restore
+# ...
+
+test_26() {
+	local agt_host=$(facet_active_host $SINGLEAGT)
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER" -h "$hsm_root"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ auto_attach=0\ pccrw=1\ pccro=1"
+	pcc_lru_pin
+
+	echo -n attach_keep_open > $file
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	# a multiop left open keeps the PCC mount busy after a failure
+	stack_trap "do_node $agt_host killall -q multiop || true"
+	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
+	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
+		error "detach $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "attach_keep_open"
+	check_lpcc_state $file "readonly"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	rmultiop_stop $agt_host || error "multiop $file close failed"
+
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "attach_keep_open"
+	check_lpcc_state $file "readonly"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	rmultiop_stop $agt_host || error "multiop $file close failed"
+
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "attach_keep_open"
+	check_lpcc_state $file "readonly"
+	rmultiop_stop $agt_host || error "multiop $file close failed"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+
+	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readwrite"
+	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	wait_request_state $(path2fid $file) REMOVE SUCCEED
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "attach_keep_open"
+	check_lpcc_state $file "readonly"
+	rmultiop_stop $agt_host || error "multiop $file close failed"
+	check_lpcc_state $file "readonly"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+
+	rm $file || error "rm $file failed"
+	echo -n attach_keep_open > $file
+	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readwrite"
+	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	wait_request_state $(path2fid $file) REMOVE SUCCEED
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "attach $file failed"
+	check_lpcc_state $file "readonly"
+	check_file_data $SINGLEAGT $file "attach_keep_open"
+	check_lpcc_state $file "readonly"
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "detach $file failed"
+	rmultiop_stop $agt_host || error "multiop $file close failed"
+	check_lpcc_state $file "none"
+}

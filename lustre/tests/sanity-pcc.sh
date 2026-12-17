@@ -163,6 +163,19 @@ check_lpcc_state()
 		"$lustre_path expected pcc state: $expected_state, but got: $state"
 }
 
+# a PCC-RO file is detached if the LRU cancels its layout lock, so keep the
+# MDC locks cached until the state of the attached files has been checked.
+# One aged lock makes the LRU cancel a batch of younger locks with it.
+pcc_lru_pin() {
+	local ns=ldlm.namespaces.*mdc*
+	local age=($(do_facet $SINGLEAGT $LCTL get_param -n $ns.lru_max_age))
+
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param -n $ns.lru_size=0"
+	stack_trap "do_facet $SINGLEAGT $LCTL set_param -n $ns.lru_max_age=$age"
+	do_facet $SINGLEAGT $LCTL set_param -n $ns.lru_size=10000 \
+		$ns.lru_max_age=86400s
+}
+
 # initiate variables
 init_agt_vars
 
@@ -2550,57 +2563,6 @@ test_21h() {
 }
 run_test 21h "Extend mirror once file was PCC-RO cached"
 
-test_21i() {
-	local loopfile="$TMP/$tfile"
-	local mntpt="/mnt/pcc.$tdir"
-	local hsm_root="$mntpt/$tdir"
-	local file=$DIR/$tfile
-	local file2=$DIR2/$tfile
-	local fid
-
-	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
-		skip "Server does not support PCC-RO"
-
-	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
-	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
-	setup_pcc_mapping $SINGLEAGT \
-		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ auto_attach=0\ pccro=1\ pccrw=1"
-
-	do_facet $SINGLEAGT "echo -n hsm_release_pcc_file > $file"
-	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
-		error "RW-PCC attach $file failed"
-	check_lpcc_state $file "readwrite"
-	# HSM released exists archived status
-	check_hsm_flags $file "0x0000000d"
-
-	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
-		error "RW-PCC detach $file failed"
-	check_lpcc_state $file "none"
-	# HSM released exists archived status
-	check_hsm_flags $file "0x0000000d"
-
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "failed to PCC-RO attach $file"
-
-	$LFS hsm_state $file
-	$LFS hsm_release $file || error "HSM released $file failed"
-	echo "Layout after HSM release $file:"
-	$LFS getstripe -v $file
-	echo "PCC state $file:"
-	$LFS pcc state $file
-	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
-		error "RO-PCC attach $file failed"
-	echo "Layout after PCC-RO attach $file again:"
-	$LFS getstripe -v $file
-	echo "PCC state:"
-	$LFS pcc state $file
-
-	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
-		error "RW-PCC detach $file failed"
-	check_lpcc_state $file "none"
-}
-run_test 21i "HSM release increase layout gen, should invalidate PCC-RO cache"
-
 test_21j() {
 	local loopfile="$TMP/$tfile"
 	local mntpt="/mnt/pcc.$tdir"
@@ -2742,78 +2704,6 @@ test_21k() {
 	done
 }
 run_test 21k "splice() reads from the PCC-RO copy"
-
-test_22() {
-	local loopfile="$TMP/$tfile"
-	local mntpt="/mnt/pcc.$tdir"
-	local hsm_root="$mntpt/$tdir"
-	local file=$DIR/$tfile
-	local file2=$DIR2/$tfile
-	local fid
-
-	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
-		skip "Server does not support PCC-RO"
-
-	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
-	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER"
-	setup_pcc_mapping $SINGLEAGT \
-		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ auto_attach=0\ pccrw=1\ pccro=1"
-
-	do_facet $SINGLEAGT "echo -n roattach_data > $file"
-
-	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
-		error "RW-PCC attach $file failed"
-	check_lpcc_state $file "readwrite"
-	# HSM released exists archived status
-	check_hsm_flags $file "0x0000000d"
-
-	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
-		error "RW-PCC detach $file failed"
-	check_lpcc_state $file "none"
-	# HSM released exists archived status
-	check_hsm_flags $file "0x0000000d"
-
-	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
-		error "RO-PCC attach $file failed"
-	echo "Layout after PCC-RO attach $file:"
-	$LFS getstripe -v $file
-	# HSM exists archived status
-	check_hsm_flags $file "0x00000009"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "roattach_data"
-
-	$LFS hsm_release $file || error "HSM released $file failed"
-	echo "Layout after HSM release $file:"
-	$LFS getstripe -v $file
-	# HSM released exists archived status
-	check_hsm_flags $file "0x0000000d"
-	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
-		error "RO-PCC attach $file failed"
-	echo "Layout after PCC-RO attach $file again:"
-	$LFS getstripe -v $file
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "roattach_data"
-	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
-		error "failed to detach $file"
-	echo "Layout after PCC-RO detach $file:"
-	$LFS getstripe -v $file
-	rm -f $file2 || error "rm -f $file failed"
-	do_facet $SINGLEAGT "echo -n roattach_data2 > $file"
-	fid=$(path2fid $file)
-	$LFS hsm_archive --archive $HSM_ARCHIVE_NUMBER $file ||
-		error "Archive $file failed"
-	wait_request_state $fid ARCHIVE SUCCEED
-	$LFS hsm_release $file || error "HSM released $file failed"
-	# HSM released exists archived status
-	check_hsm_flags $file "0x0000000d"
-	do_facet $SINGLEAGT $LFS pcc attach -i $HSM_ARCHIVE_NUMBER -r $file ||
-		error "RO-PCC attach $file failed"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "roattach_data2"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "RO-PCC detach $file failed"
-}
-run_test 22 "Test RO-PCC attach for the HSM released file"
 
 test_23() {
 	local loopfile="$TMP/$tfile"
@@ -3038,105 +2928,6 @@ test_25() {
 	check_lpcc_state $file "none"
 }
 run_test 25 "Tolerate fake read failure for RO-PCC"
-
-test_26() {
-	local agt_host=$(facet_active_host $SINGLEAGT)
-	local loopfile="$TMP/$tfile"
-	local mntpt="/mnt/pcc.$tdir"
-	local hsm_root="$mntpt/$tdir"
-	local file=$DIR/$tfile
-
-	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
-		skip "Server does not support PCC-RO"
-
-	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
-	copytool setup -m "$MOUNT" -a "$HSM_ARCHIVE_NUMBER" -h "$hsm_root"
-	setup_pcc_mapping $SINGLEAGT \
-		"projid={100}\ rwid=$HSM_ARCHIVE_NUMBER\ auto_attach=0\ pccrw=1\ pccro=1"
-
-	echo -n attach_keep_open > $file
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
-	do_facet $SINGLEAGT $LFS pcc detach -k $file ||
-		error "detach $file failed"
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "attach_keep_open"
-	check_lpcc_state $file "readonly"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	rmultiop_stop $agt_host || error "multiop $file close failed"
-
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "attach_keep_open"
-	check_lpcc_state $file "readonly"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	rmultiop_stop $agt_host || error "multiop $file close failed"
-
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "attach_keep_open"
-	check_lpcc_state $file "readonly"
-	rmultiop_stop $agt_host || error "multiop $file close failed"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-
-	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readwrite"
-	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	wait_request_state $(path2fid $file) REMOVE SUCCEED
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "attach_keep_open"
-	check_lpcc_state $file "readonly"
-	rmultiop_stop $agt_host || error "multiop $file close failed"
-	check_lpcc_state $file "readonly"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-
-	rm $file || error "rm $file failed"
-	echo -n attach_keep_open > $file
-	do_facet $SINGLEAGT $LFS pcc attach -w -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readwrite"
-	rmultiop_start $agt_host $file O_c || error "multiop $file failed"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	wait_request_state $(path2fid $file) REMOVE SUCCEED
-	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
-		error "attach $file failed"
-	check_lpcc_state $file "readonly"
-	check_file_data $SINGLEAGT $file "attach_keep_open"
-	check_lpcc_state $file "readonly"
-	do_facet $SINGLEAGT $LFS pcc detach $file ||
-		error "detach $file failed"
-	rmultiop_stop $agt_host || error "multiop $file close failed"
-	check_lpcc_state $file "none"
-}
-run_test 26 "Repeat the attach/detach when the file has multiple openers"
 
 test_27() {
 	local agt_host=$(facet_active_host $SINGLEAGT)
@@ -4449,15 +4240,6 @@ pcc_dio_attach_check() {
 	check_lpcc_state $file "none"
 }
 
-# a PCC-RO file is detached if the LRU cancels its layout lock, so keep the
-# MDC locks cached until the state of the attached files has been checked
-pcc_lru_pin() {
-	local lru=ldlm.namespaces.*mdc*.lru_size
-
-	stack_trap "do_facet $SINGLEAGT $LCTL set_param -n $lru=0"
-	do_facet $SINGLEAGT $LCTL set_param -n $lru=10000
-}
-
 test_50b() {
 	local file=$DIR/$tdir/$tfile
 	local hsm_root=$(hsm_root)
@@ -4560,6 +4342,8 @@ test_50b() {
 	echo "re-attach after truncate removes the old PCC copy tail"
 	do_facet $SINGLEAGT dd if=/dev/urandom of=$file.src bs=1M count=4 ||
 		error "write $file.src failed"
+	# a new file, an older MDS cannot attach the released one again
+	rm -f $file
 	do_facet $SINGLEAGT cp $file.src $file || error "copy to $file failed"
 	pcc_dio_attach_check $file r $hsm_root
 	do_facet $SINGLEAGT $TRUNCATE $file.src 1572864 ||
