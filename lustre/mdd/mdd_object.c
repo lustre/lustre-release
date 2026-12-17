@@ -2040,6 +2040,7 @@ static int mdd_split_ea(struct mdd_object *obj,
 	__u32 vic_flag_mask = LCME_INTERNAL_COMP_FLAGS;
 	bool target_found = false;
 	bool target_is_parity = false;
+	bool target_pccro = false;
 	bool target_stale = false;
 	bool parity_stale = false;
 	bool data_remains = false;
@@ -2064,6 +2065,20 @@ static int mdd_split_ea(struct mdd_object *obj,
 		target_found = true;
 		if (le32_to_cpu(entry->lcme_flags) & LCME_FL_PARITY)
 			target_is_parity = true;
+		if (le32_to_cpu(entry->lcme_size) >=
+		    sizeof(struct lov_foreign_md)) {
+			struct lov_foreign_md *lfm;
+			__u32 type;
+
+			lfm = (void *)comp_v1 +
+			      le32_to_cpu(entry->lcme_offset);
+			type = le32_to_cpu(lfm->lfm_type);
+			if (le32_to_cpu(lfm->lfm_magic) == LOV_MAGIC_FOREIGN &&
+			    (type == LU_FOREIGN_TYPE_PCCRO ||
+			     (lov_hsm_type_supported(type) &&
+			      le32_to_cpu(lfm->lfm_flags) & HS_PCCRO)))
+				target_pccro = true;
+		}
 		if (!link_id)
 			link_id = mdd_lcme_link_id(entry);
 	}
@@ -2164,6 +2179,9 @@ static int mdd_split_ea(struct mdd_object *obj,
 	comp_rem->lcm_mirror_count = cpu_to_le16(mirror_cnt - 1 - mirrors_split);
 	comp_rem->lcm_entry_count = cpu_to_le16(comp_cnt - vic_comp_cnt);
 	comp_rem->lcm_size = cpu_to_le32(lmm_size - lmm_size_vic);
+	if (target_pccro)
+		comp_rem->lcm_flags = cpu_to_le16(
+			le16_to_cpu(comp_rem->lcm_flags) & ~LCM_FL_PCC_RDONLY);
 	if (!comp_rem->lcm_mirror_count)
 		comp_rem->lcm_flags = cpu_to_le16(
 			le16_to_cpu(comp_rem->lcm_flags) & ~LCM_FL_FLR_MASK);

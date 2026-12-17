@@ -1,0 +1,86 @@
+# ---
+# jira: LU-14177
+# keywords: [pcc, flr, mirror, split, interop]
+# requires:
+#   mds1_version: 2.17.90
+#   client_version: 2.17.90
+#   reason: need MDS with PCC-RO split fix
+# modifies: [tunables]
+# subtests:
+#   142: splitting the PCC mirror clears the PCC-RO layout flag
+# ...
+
+test_142() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local file2=$DIR/$tfile.delete
+	local param="projid={100}\\ roid=$HSM_ARCHIVE_NUMBER\\ pccro=1"
+	local state
+	local write_rc
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+	[[ "$(facet_active_host $SINGLEAGT)" != "$HOSTNAME" ]] ||
+		skip "needs the PCC agent on a client other than $HOSTNAME"
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+	stack_trap "do_facet $SINGLEAGT rm -f $file $file2"
+
+	do_facet $SINGLEAGT $LFS mirror create -N2 -c1 $file ||
+		error "(1) mirror create failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(2) project ID failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+		bs=1M count=4 status=none ||
+		error "(3) initial write failed"
+	do_facet $SINGLEAGT $LFS mirror resync $file ||
+		error "(4) initial resync failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file ||
+		error "(5) PCC-RO attach failed"
+	do_facet $SINGLEAGT $LFS getstripe --mirror-id 3 -v $file |
+		grep -q foreign ||
+		error "(6) mirror 3 is not the PCC mirror"
+	do_facet $SINGLEAGT $LFS mirror split -d --mirror-id 3 $file ||
+		error "(7) PCC mirror split failed"
+	state=$(do_facet $SINGLEAGT $LFS getstripe -v $file |
+		awk '/lcm_flags/ { print $2 }')
+	do_facet $SINGLEAGT "printf 'after split\\n' >> $file"
+	write_rc=$?
+
+	echo "split state=$state write_rc=$write_rc"
+	[[ "$state" != *pccro* ]] ||
+		error "(10) split left PCC-RO set without a PCC mirror"
+	(( write_rc == 0 )) ||
+		error "(11) write after PCC mirror split failed"
+	[[ $(sha256sum $file | cut -d' ' -f1) == \
+	   $(do_facet $SINGLEAGT sha256sum $file | cut -d' ' -f1) ]] ||
+		error "(13) client data differs"
+
+	do_facet $SINGLEAGT $LFS mirror create -N2 -c1 $file2 ||
+		error "(14) second file mirror create failed"
+	do_facet $SINGLEAGT $LFS project -p 100 $file2 ||
+		error "(15) second file project ID failed"
+	do_facet $SINGLEAGT dd if=/dev/urandom of=$file2 \
+		bs=1M count=4 status=none ||
+		error "(16) second file write failed"
+	do_facet $SINGLEAGT $LFS mirror resync $file2 ||
+		error "(22) second file resync failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r \
+		-i $HSM_ARCHIVE_NUMBER $file2 ||
+		error "(17) second file attach failed"
+	do_facet $SINGLEAGT $LFS pcc delete $file2 ||
+		error "(18) PCC delete failed"
+	state=$(do_facet $SINGLEAGT $LFS getstripe -v $file2 |
+		awk '/lcm_flags/ { print $2 }')
+	[[ $state != *pccro* ]] ||
+		error "(19) PCC delete left PCC-RO set"
+	do_facet $SINGLEAGT "printf 'after delete\\n' >> $file2" ||
+		error "(20) write after PCC delete failed"
+	[[ $(sha256sum $file2 | cut -d' ' -f1) == \
+	   $(do_facet $SINGLEAGT sha256sum $file2 | cut -d' ' -f1) ]] ||
+		error "(21) second-client data differs after PCC delete"
+}
