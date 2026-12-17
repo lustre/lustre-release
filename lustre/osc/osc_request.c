@@ -856,11 +856,44 @@ out:
 	return rc;
 }
 
+/**
+ * osc_grant_shrink_floor() - Least grant that a shrink leaves the client
+ * @cli: client_obd of the OSC
+ *
+ * Keep enough grant to cache one full write RPC, in whole chunks, plus the
+ * extent tax of two extents, as an RPC-sized write that is not aligned to an
+ * extent spans two.  With less, a write cannot reserve the grant for its
+ * extent in osc_enter_cache() and is sent synchronously.  On ZFS a
+ * chunk is the record size and the extent tax is large, so the grant for one
+ * RPC alone is not enough to cache even a single page (LU-21648).
+ *
+ * Return: the grant in bytes
+ */
+static u64 osc_grant_shrink_floor(struct client_obd *cli)
+{
+	u64 rpc_bytes = (u64)cli->cl_max_pages_per_rpc_write << PAGE_SHIFT;
+
+	return round_up(rpc_bytes, 1ULL << cli->cl_chunkbits) +
+	       2 * (u64)cli->cl_grant_extent_tax;
+}
+
 static void osc_shrink_grant_local(struct client_obd *cli, struct obdo *oa)
 {
+	u64 floor = osc_grant_shrink_floor(cli);
+	u64 shrink;
+
 	spin_lock(&cli->cl_loi_list_lock);
-	oa->o_grant = cli->cl_avail_grant / 4;
-	cli->cl_avail_grant -= oa->o_grant;
+	shrink = cli->cl_avail_grant / 4;
+	if (cli->cl_avail_grant - shrink < floor)
+		shrink = cli->cl_avail_grant > floor ?
+			 cli->cl_avail_grant - floor : 0;
+	/* grant fell to the floor since osc_should_shrink_grant() */
+	if (!shrink) {
+		spin_unlock(&cli->cl_loi_list_lock);
+		return;
+	}
+	oa->o_grant = shrink;
+	cli->cl_avail_grant -= shrink;
 	spin_unlock(&cli->cl_loi_list_lock);
 	if (!(oa->o_valid & OBD_MD_FLFLAGS)) {
 		oa->o_valid |= OBD_MD_FLFLAGS;
@@ -872,8 +905,9 @@ static void osc_shrink_grant_local(struct client_obd *cli, struct obdo *oa)
 
 /* Shrink the current grant, either from some large amount to enough for a
  * full set of in-flight RPCs, or if we have already shrunk to that limit
- * then to enough for a single RPC.  This avoids keeping more grant than
- * needed, and avoids shrinking the grant piecemeal.
+ * then to osc_grant_shrink_floor(), enough to cache a single RPC.  This
+ * avoids keeping more grant than needed, and avoids shrinking the grant
+ * piecemeal.
  */
 static int osc_shrink_grant(struct client_obd *cli)
 {
@@ -895,12 +929,11 @@ int osc_shrink_grant_to_target(struct client_obd *cli, __u64 tgt_bytes)
 
 	ENTRY;
 	spin_lock(&cli->cl_loi_list_lock);
-	/* Don't shrink if we are already above or below the desired limit
-	 * We don't want to shrink below a single RPC, as that will negatively
-	 * impact block allocation and long-term performance.
+	/* Don't shrink if we are already above or below the desired limit.
+	 * Don't shrink below what caching a single RPC needs, as writes would
+	 * then be sent synchronously, and block allocation would suffer.
 	 */
-	if (tgt_bytes < cli->cl_max_pages_per_rpc_write << PAGE_SHIFT)
-		tgt_bytes = (u64)cli->cl_max_pages_per_rpc_write << PAGE_SHIFT;
+	tgt_bytes = max(tgt_bytes, osc_grant_shrink_floor(cli));
 
 	if (tgt_bytes >= cli->cl_avail_grant) {
 		spin_unlock(&cli->cl_loi_list_lock);
@@ -943,10 +976,6 @@ out_free:
 static int osc_should_shrink_grant(struct client_obd *client)
 {
 	time64_t next_shrink = client->cl_next_shrink_grant;
-	u32 max_ppr;
-
-	max_ppr = max(client->cl_max_pages_per_rpc_read,
-		      client->cl_max_pages_per_rpc_write);
 
 	if (client->cl_import == NULL)
 		return 0;
@@ -958,14 +987,8 @@ static int osc_should_shrink_grant(struct client_obd *client)
 	}
 
 	if (ktime_get_seconds() >= next_shrink - 5) {
-		/* Get the current RPC size directly, instead of going via:
-		 * cli_brw_size(obd->u.cli.cl_import->imp_obd->obd_self_export)
-		 * Keep comment here so that it can be found by searching.
-		 */
-		int brw_size = max_ppr << PAGE_SHIFT;
-
 		if (client->cl_import->imp_state == LUSTRE_IMP_FULL &&
-		    client->cl_avail_grant > brw_size)
+		    client->cl_avail_grant > osc_grant_shrink_floor(client))
 			return 1;
 		osc_update_next_shrink(client);
 	}
@@ -1205,6 +1228,12 @@ void osc_init_grant(struct client_obd *cli, struct obd_connect_data *ocd)
 	       cli_name(cli),
 	       cli->cl_avail_grant, cli->cl_lost_grant, cli->cl_chunkbits,
 	       cli->cl_max_extent_pages);
+
+	/* The grant just returned by the target is not idle, so do not let
+	 * a deadline that passed while the import was idle or disconnected
+	 * shrink it at once (LU-21648).
+	 */
+	osc_update_next_shrink(cli);
 
 	if (OCD_HAS_FLAG(ocd, GRANT_SHRINK) && !cli->cl_grant_work_started)
 		osc_start_grant_work(cli);

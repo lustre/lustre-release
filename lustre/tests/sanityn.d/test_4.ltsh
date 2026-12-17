@@ -1,0 +1,22 @@
+# ---
+# summary: fstat validation on multiple mount points
+# jira: LU-21648
+# description: >
+#   Write a few bytes to a file through one mount and fstat() it
+#   through both.  Size, mtime and st_blocks must match.  On ZFS the
+#   blocks differed when the write was sent synchronously, as the BRW
+#   reply has the block count from before the txg sync.  That happened
+#   when a grant shrink left too little grant to cache the write, such
+#   as a shrink right after an idle reconnect.
+# keywords: [llite, osc, grant, glimpse]
+# duration: 2
+# requires:
+#   client_version: 2.17.90.1
+#   reason: grant shrink keeps enough grant to cache a write
+# modifies: []
+# observes: []
+# ...
+
+test_4() {
+	multifstat "$DIR1/$tfile" "$DIR2/$tfile"
+}

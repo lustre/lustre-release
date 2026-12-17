@@ -1,0 +1,63 @@
+# ---
+# summary: grant shrink keeps enough grant to cache a write
+# jira: LU-21648
+# description: >
+#   A grant shrink kept only the grant for one RPC.  On ZFS a write must
+#   reserve a whole chunk (the record size) plus the extent tax, which is
+#   more than one RPC, so after a shrink even a one-page write could not
+#   be cached and was sent synchronously.  Shrink the grant and write one
+#   page at once, before the shrink reply can bring grant back, and check
+#   that the page is cached.
+# keywords: [osc, grant]
+# duration: 10
+# requires:
+#   client_version: 2.17.90.1
+# modifies: [tunables]
+# observes: [grant]
+# ...
+
+test_64q() {
+	local instance=$($LFS getname -i $DIR)
+	local osc=$FSNAME-OST0000-osc-$instance
+
+	[[ "$($LCTL get_param osc.$osc.import)" =~ "grant_param" ]] ||
+		skip "no grant_param connect flag"
+
+	# least grant a shrink keeps: one RPC in whole chunks, plus the
+	# extent tax of two extents
+	local pgsz=$(get_page_size client)
+	local chunk=$(import_param $osc grant_block_size)
+	local tax=$(import_param $osc grant_extent_tax)
+	local ppr=$($LCTL get_param -n osc.$osc.max_pages_per_rpc)
+	local rpc=$((ppr * pgsz))
+	local floor=$(((rpc + chunk - 1) / chunk * chunk + 2 * tax))
+
+	echo "chunk $chunk tax $tax rpc $rpc floor $floor"
+
+	# get grant from OST0000
+	stack_trap "rm -f $DIR/$tfile*"
+	$LFS setstripe -i 0 -c 1 $DIR/$tfile || error "setstripe $tfile"
+	dd if=/dev/zero of=$DIR/$tfile bs=1M count=4 conv=fsync status=none ||
+		error "dd $tfile"
+
+	# The shrink lowers the grant at once, and the reply can return some.
+	# A write in between is cached only if the grant left covers a chunk
+	# and the extent tax, otherwise it is sent synchronously.
+	for ((i = 0; i < 10; i++)); do
+		local grant
+		local dirty
+
+		$LFS setstripe -i 0 -c 1 $DIR/$tfile.$i ||
+			error "setstripe $tfile.$i"
+		$LCTL set_param -n osc.$osc.cur_grant_bytes=0 ||
+			error "shrink grant"
+		grant=$($LCTL get_param -n osc.$osc.cur_grant_bytes)
+		dd if=/dev/zero of=$DIR/$tfile.$i bs=$pgsz count=1 \
+			status=none || error "dd $tfile.$i"
+		dirty=$($LCTL get_param -n osc.$osc.cur_dirty_bytes)
+		echo "$i: grant $grant dirty $dirty"
+		((dirty > 0)) ||
+			error "write not cached, grant $grant floor $floor"
+		sync
+	done
+}

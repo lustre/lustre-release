@@ -1,4 +1,4 @@
-.TH GRANT_SHRINK_NEXT 4 2026-12-04 Lustre "Lustre Kernel Interfaces"
+.TH GRANT_SHRINK_NEXT 4 2026-12-17 Lustre "Lustre Kernel Interfaces"
 .SH NAME
 grant_shrink_next \- seconds until a client next returns unused grant
 .SH SYNOPSIS
@@ -43,6 +43,13 @@ Grant is returned only while the import is FULL.
 .IP \(bu 2
 Every write sets the next check back to a full interval, so a delay
 written here holds only while the client is not writing.
+.IP \(bu 2
+A connect or reconnect to the target also sets the next check back to a
+full interval, as the grant it returns is not idle.
+.IP \(bu 2
+Grant is never shrunk below one write RPC in whole chunks plus the
+per-extent overhead of two extents, so that the client can still cache
+a write.
 .IP \(bu 2
 The client checks at least once per
 .BR grant_shrink_interval (4),
