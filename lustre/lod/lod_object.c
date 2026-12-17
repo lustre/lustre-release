@@ -9844,9 +9844,13 @@ static int lod_declare_pccro_set(const struct lu_env *env,
 		 * Otherwise, keep existing mirror's component ID, used
 		 * for mirror extension.
 		 */
-		if (lo->ldo_mirror_count == 0 &&
-		    mirror_id_of(lod_comp->llc_id) == 0)
-			lod_comp->llc_id = pflr_id(1, i + 1);
+		if (lo->ldo_mirror_count <= 1 &&
+		    mirror_id_of(lod_comp->llc_id) == 0) {
+			__u16 seqid = lo->ldo_is_composite ?
+				lod_comp->llc_id : i + 1;
+
+			lod_comp->llc_id = pflr_id(1, seqid);
+		}
 
 		if (lod_comp->llc_id != LCME_ID_INVAL &&
 		    mirror_id_of(lod_comp->llc_id) > mirror_id)

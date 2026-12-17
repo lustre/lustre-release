@@ -1,0 +1,78 @@
+# ---
+# jira: LU-14177
+# keywords: [pcc, pfl, dom, mirror]
+# modifies: [tunables]
+# subtests:
+#   147: PCC-RO gives composite data components a usable mirror ID
+# ...
+
+test_147() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file
+	local layout
+	local ids
+	local phase
+	local expected
+	local actual
+	local copy="$TMP/$tfile.mirror"
+
+	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
+		skip "need MDS >= 2.17.63 for PCC-RO"
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 100
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT \
+		"projid={100}\\ roid=$HSM_ARCHIVE_NUMBER\\ pccro=1"
+	stack_trap "rm -f $DIR/$tfile.pfl $DIR/$tfile.dom $DIR/$tfile.sel"
+	stack_trap "do_facet $SINGLEAGT rm -f $copy"
+
+	for phase in pfl dom sel; do
+		file=$DIR/$tfile.$phase
+		if [[ $phase == pfl ]]; then
+			do_facet $SINGLEAGT $LFS setstripe \
+				-E 1M -c 1 -E -1 -c 1 $file ||
+				error "(1) PFL setstripe failed"
+		elif [[ $phase == dom ]]; then
+			do_facet $SINGLEAGT $LFS setstripe \
+				-E 64K -L mdt -E -1 -c 1 $file ||
+				error "(2) DoM setstripe failed"
+		else
+			do_facet $SINGLEAGT $LFS setstripe \
+				-E -1 -c 1 -z 128M $file ||
+				error "(9) SEL setstripe failed"
+		fi
+		do_facet $SINGLEAGT $LFS project -p 100 $file ||
+			error "(3) $phase project ID failed"
+		do_facet $SINGLEAGT dd if=/dev/urandom of=$file \
+			bs=1M count=2 status=none ||
+				error "(4) $phase write failed"
+		expected=$(do_node $CLIENT1 sha256sum $file | cut -d' ' -f1)
+		do_facet $SINGLEAGT $LFS pcc attach -r \
+			-i $HSM_ARCHIVE_NUMBER $file ||
+				error "(5) $phase attach failed"
+		layout=$(do_facet $SINGLEAGT $LFS getstripe -v $file) ||
+			error "(6) $phase layout invalid"
+		ids=$(echo "$layout" | awk '/lcme_mirror_id/ {
+			printf "%s%s", sep, $2; sep = ","
+		}')
+		if [[ $phase == sel ]]; then
+			[[ $ids =~ ^(1,)+2$ ]] ||
+				error "(10) SEL mirror IDs are $ids"
+		else
+			[[ $ids == 1,1,2 ]] ||
+				error "(7) $phase mirror IDs $ids, want 1,1,2"
+		fi
+		do_facet $SINGLEAGT rm -f $copy
+		do_facet $SINGLEAGT $LFS mirror read -N 1 \
+			-o $copy $file ||
+				error "(8) $phase mirror read by ID failed"
+		actual=$(do_facet $SINGLEAGT sha256sum $copy |
+			cut -d' ' -f1)
+		[[ $actual == "$expected" ]] ||
+			error "(11) $phase data mirror content differs"
+	done
+}
