@@ -1156,6 +1156,67 @@ static inline void kiblnd_dma_unmap_single(struct ib_device *dev,
 #define KIBLND_UNMAP_ADDR_SET(p, m, a)  do {} while (0)
 #define KIBLND_UNMAP_ADDR(p, m, a)	(a)
 
+#ifndef DMA_MAPPING_ERROR
+#define DMA_MAPPING_ERROR	(~(dma_addr_t)0)
+#endif
+
+/*
+ * Some kernels map a P2P DMA scatterlist without setting the DMA address or
+ * length of some entries (fixed upstream by 560000d619ef and d0d08f4bd7f6),
+ * so what a reused tx held before would be sent. Poison the entries first,
+ * fill in the length a bus address mapping leaves unset, and check every
+ * mapped entry.
+ */
+static inline
+int kiblnd_dma_map_p2p_sg(struct kib_hca_dev *hdev, struct scatterlist *sg,
+			  int nents, enum dma_data_direction direction)
+{
+	struct scatterlist *s;
+	u64 want = 0;
+	u64 got = 0;
+	int rc = -EREMOTEIO;
+	int count;
+	int i;
+
+	for_each_sg(sg, s, nents, i) {
+		want += s->length;
+		sg_dma_address(s) = DMA_MAPPING_ERROR;
+#ifdef CONFIG_NEED_SG_DMA_LENGTH
+		sg_dma_len(s) = 0;
+#endif
+	}
+
+	count = ib_dma_map_sg(hdev->ibh_ibdev, sg, nents, direction);
+	if (count <= 0)
+		return rc;
+#ifdef CONFIG_NEED_SG_DMA_FLAGS
+	if (count == nents) {
+		for_each_sg(sg, s, count, i)
+			if (sg_dma_is_bus_address(s) && sg_dma_len(s) == 0)
+				sg_dma_len(s) = s->length;
+	}
+#endif
+	for_each_sg(sg, s, count, i) {
+		if (sg_dma_address(s) == DMA_MAPPING_ERROR ||
+		    sg_dma_len(s) == 0)
+			break;
+		got += sg_dma_len(s);
+	}
+
+	if (CFS_FAIL_CHECK(CFS_FAIL_NAMED(O2IBLND_FAIL_P2P_MAP)))
+		got = 0;
+
+	if (i < count || got != want) {
+		CDEBUG_LIMIT(D_ERROR,
+			     "%s: bad P2P DMA mapping: entry %d of %d, %llu of %llu bytes, rc = %d\n",
+			     hdev->ibh_ibdev->name, i, count, got, want, rc);
+		ib_dma_unmap_sg(hdev->ibh_ibdev, sg, nents, direction);
+		return rc;
+	}
+
+	return count;
+}
+
 static inline
 int kiblnd_dma_map_sg(struct kib_hca_dev *hdev, struct kib_tx *tx)
 {
@@ -1184,9 +1245,9 @@ int kiblnd_dma_map_sg(struct kib_hca_dev *hdev, struct kib_tx *tx)
 			if (has_p2p) {
 				if (hdev->ibh_dev->ibd_dev_caps &
 				    IBLND_DEV_CAPS_P2PDMA_ENABLED)
-					return ib_dma_map_sg(hdev->ibh_ibdev,
-							     sg, nents,
-							     direction);
+					return kiblnd_dma_map_p2p_sg(hdev, sg,
+								     nents,
+								     direction);
 
 				CDEBUG_LIMIT(D_ERROR,
 					     "%s: HCA lacks P2PDMA for P2P mapping\n",
