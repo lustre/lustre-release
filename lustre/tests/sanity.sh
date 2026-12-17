@@ -35043,7 +35043,7 @@ test_300t() {
 	stripe_count=$($LFS getdirstripe -c $dir2)
 
 	if (( $MDSCOUNT == 2 &&
-	      $MDS1_VERSION >= $(version_code 2.16.0) )); then
+	      $MDS1_VERSION >= $(version_code v2_16_50-164-g11dab05d8b) )); then
 		(( $stripe_count == 0 )) || error "(0) wrong stripe count"
 	else
 		(( $stripe_count == $max_count )) ||
