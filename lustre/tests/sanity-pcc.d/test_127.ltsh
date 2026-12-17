@@ -1,0 +1,38 @@
+# ---
+# jira: LU-21614
+# keywords: [pcc, llite]
+# modifies: [tunables]
+# subtests:
+#   127: fd opened while attached reads the new copy after a reattach
+# ...
+
+test_127() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local id=$HSM_ARCHIVE_NUMBER
+	local old
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "projid={100}\ roid=$id\ pccro=1"
+
+	do_facet $SINGLEAGT "echo -n AAAAAAAA > $file" ||
+		error "(1) write $file failed"
+	stack_trap "rm -f $file"
+	old=$(do_facet $SINGLEAGT "$LFS pcc attach -r -i $id $file &&
+		exec 7< $file &&
+		$LFS pcc detach $file &&
+		echo -n BBBBBBBB | dd of=$file conv=notrunc status=none &&
+		$LFS pcc attach -r -i $id $file &&
+		dd bs=4 count=1 status=none <&7 &&
+		$LFS pcc detach -k $file &&
+		dd bs=4 count=1 status=none <&7") ||
+		error "(2) attach, detach, write or reattach failed"
+	[[ "$old" == "BBBBBBBB" ]] ||
+		error "(3) fd opened while attached read '$old' after reattach"
+}

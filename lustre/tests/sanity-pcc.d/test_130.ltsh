@@ -1,0 +1,66 @@
+# ---
+# jira: LU-21614
+# keywords: [pcc, llite, mmap]
+# modifies: [tunables]
+# subtests:
+#   130: mmap of a replaced PCC-RO copy faults while another fd maps the new one
+# ...
+
+test_130() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local id=$HSM_ARCHIVE_NUMBER
+	local out=$TMP/$tfile.out
+	local mpat="^[^ ]*multiop $file "
+	local pid1 pid2
+	local mp1 mp2
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "projid={100}\ roid=$id\ pccro=1"
+
+	do_facet $SINGLEAGT "yes A | head -c 16384 > $file" ||
+		error "(1) write $file failed"
+	stack_trap "rm -f $file"
+	stack_trap "do_facet $SINGLEAGT rm -f $out.1 $out.2"
+
+	# The first mmap() maps the old copy, the second one moves the
+	# Lustre mapping onto the new copy before the first one faults.
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $id $file ||
+		error "(2) attach $file failed"
+	do_facet $SINGLEAGT "$MULTIOP $file vOSM_Rc > $out.1" &
+	pid1=$!
+	stack_trap "do_facet $SINGLEAGT pkill -USR1 -f '$mpat' || true"
+	wait_update_facet $SINGLEAGT "cat $out.1" "PAUSING" 20 &&
+		mp1=$(do_facet $SINGLEAGT pgrep -f "'$mpat'") &&
+		[[ -n "$mp1" ]] || error "(3) mmap $file failed"
+
+	do_facet $SINGLEAGT $LFS pcc detach $file ||
+		error "(4) detach $file failed"
+	do_facet $SINGLEAGT "yes B | head -c 16384 |
+		dd of=$file conv=notrunc status=none" ||
+		error "(5) write $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $id $file ||
+		error "(6) reattach $file failed"
+	do_facet $SINGLEAGT "$MULTIOP $file vOSM_Rc > $out.2" &
+	pid2=$!
+	wait_update_facet $SINGLEAGT "cat $out.2" "PAUSING" 20 &&
+		mp2=$(do_facet $SINGLEAGT pgrep -f "'$mpat'" |
+			grep -vx $mp1) &&
+		[[ -n "$mp2" ]] || error "(7) second mmap of $file failed"
+
+	do_facet $SINGLEAGT kill -USR1 $mp1
+	wait $pid1 || error "(8) fault on the old copy mapping failed"
+	# the Lustre fault needs the mapping of the new copy undone first
+	check_lpcc_state $file "none"
+	do_facet $SINGLEAGT kill -USR1 $mp2
+	wait $pid2 || error "(9) fault on the new copy mapping failed"
+
+	[[ $(do_facet $SINGLEAGT "tr -d 'B\\n' < $file | wc -c") == 0 ]] ||
+		error "(10) $file does not hold only the new data"
+}

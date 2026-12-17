@@ -1,0 +1,62 @@
+# ---
+# jira: LU-21623
+# keywords: [pcc, llite, mmap]
+# modifies: [tunables]
+# subtests:
+#   157: a program run from a PCC-RO copy survives a detach
+# ...
+
+test_157() {
+	local loopfile="$TMP/$tfile"
+	local mntpt="/mnt/pcc.$tdir"
+	local hsm_root="$mntpt/$tdir"
+	local file=$DIR/$tfile
+	local param="projid={100}\ roid=$HSM_ARCHIVE_NUMBER\ pccro=1"
+	local flag=$TMP/$tfile.flag
+	local bash
+	local prog
+	local pid
+	local i
+
+	$LCTL get_param -n mdc.*.connect_flags | grep -q pcc_ro ||
+		skip "Server does not support PCC-RO"
+
+	setup_loopdev $SINGLEAGT $loopfile $mntpt 50
+	do_facet $SINGLEAGT mkdir $hsm_root || error "(0) mkdir failed"
+	setup_pcc_mapping $SINGLEAGT "$param"
+
+	bash=$(do_facet $SINGLEAGT command -v bash)
+	do_facet $SINGLEAGT cp $bash $file || error "(1) cp $file failed"
+	stack_trap "rm -f $file"
+	do_facet $SINGLEAGT $LFS project -p 100 $file ||
+		error "(2) set project ID on $file failed"
+	do_facet $SINGLEAGT $LFS pcc attach -r -i $HSM_ARCHIVE_NUMBER $file ||
+		error "(3) RO-PCC attach $file failed"
+	check_lpcc_state $file "readonly"
+
+	# The ELF loader maps the program in several VMAs from one open
+	# file, and each fork copies them.
+	prog=": > $flag.run; while [[ ! -e $flag ]]; do (:); done"
+	do_facet $SINGLEAGT rm -f $flag $flag.run
+	stack_trap "do_facet $SINGLEAGT rm -f $flag $flag.run"
+	do_facet $SINGLEAGT "timeout 120 $file -c '$prog'" &
+	pid=$!
+	stack_trap "do_facet $SINGLEAGT touch $flag"
+	wait_update_facet $SINGLEAGT "[[ -e $flag.run ]] && echo y" "y" 20 ||
+		error "(4) $file did not start"
+
+	for ((i = 0; i < 3; i++)); do
+		do_facet $SINGLEAGT $LCTL set_param -n \
+			ldlm.namespaces.*mdc*.lru_size=clear
+		check_lpcc_state $file "none"
+		sleep 1
+		do_facet $SINGLEAGT "cat $file > /dev/null" ||
+			error "(5) read $file failed"
+		sleep 1
+	done
+
+	do_facet $SINGLEAGT touch $flag
+	wait $pid || error "(6) $file failed after detach"
+	do_facet $SINGLEAGT cmp $bash $file ||
+		error "(7) $file differs from $bash"
+}

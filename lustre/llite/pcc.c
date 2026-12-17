@@ -2667,6 +2667,36 @@ pcc_file_mapping_reset(struct inode *inode, struct file *file, bool cached)
 	}
 }
 
+/* a file opened before a detach keeps the copy that a new attach replaced */
+static inline bool pcc_file_copy_current(struct file *file,
+					 struct pcc_inode *pcci)
+{
+	struct file *pcc_file;
+
+	if (!file)
+		return true;
+
+	/* Matches smp_store_release() in pcc_file_open_copy() */
+	pcc_file = smp_load_acquire(&ll_file2pccf(file)->pccf_file);
+
+	return !pcc_file ||
+	       file_inode(pcc_file) == d_inode(pcci->pcci_path.dentry);
+}
+
+/* VMAs still map the PCC file of @file with a mapping its copy left */
+static inline bool pcc_file_mapping_pinned(struct file *file)
+{
+	struct file *pcc_file;
+
+	if (!file)
+		return false;
+
+	pcc_file = ll_file2pccf(file)->pccf_file;
+
+	return pcc_file && file_count(pcc_file) > 1 &&
+	       pcc_file->f_mapping != file_inode(pcc_file)->i_mapping;
+}
+
 static void pcc_io_init(struct inode *inode, enum pcc_io_type iot,
 			struct file *file, bool *cached)
 {
@@ -2686,6 +2716,18 @@ again:
 			/* Detach from PCC. Fall back to normal I/O path */
 			*cached = false;
 			pcc_inode_detach_put(inode);
+		} else if (!pcc_file_copy_current(file, pcci) ||
+			   pcc_file_mapping_pinned(file)) {
+			struct inode *pcc_inode;
+
+			/* Lustre I/O needs the mapping switched back first */
+			pcc_inode = d_inode(pcci->pcci_path.dentry);
+			if (pcc_inode->i_mapping != &pcc_inode->i_data) {
+				if (pcc_inode_detach_wait(inode, pcci))
+					goto again;
+				pcc_inode_detach_put(inode);
+			}
+			*cached = false;
 		} else if (pcci->pcci_detach_pending || pcci->pcci_detaching ||
 			   atomic_read(&pcci->pcci_mmap_waiters) > 0) {
 			/*
@@ -2715,11 +2757,8 @@ again:
 		 */
 		if (pcc_may_auto_attach(inode, iot)) {
 			(void) pcc_try_auto_attach(inode, cached, iot);
-			if (*cached) {
-				pcci = ll_i2pcci(inode);
-				LASSERT(atomic_read(&pcci->pcci_refcount) > 0);
-				atomic_inc(&pcci->pcci_active_ios);
-			}
+			if (*cached)
+				goto again;
 		}
 	}
 	pcc_file_mapping_reset(inode, file, *cached);
@@ -3504,15 +3543,10 @@ static inline void pcc_vma_file_reset(struct inode *inode,
 	if (vma->vm_file != pccv->pccv_file) {
 		struct pcc_file *pccf = ll_file2pccf(pccv->pccv_file);
 		struct file *pcc_file = pccf->pccf_file;
-		struct inode *pcc_inode = file_inode(pcc_file);
 
 		LASSERT(vma->vm_file == pcc_file);
-		LASSERT(vma->vm_file->f_mapping == inode->i_mapping);
-		vma->vm_file = pccv->pccv_file;
-
-		get_file(vma->vm_file);
-		if (pcc_file->f_mapping != pcc_inode->i_mapping)
-			pcc_file->f_mapping = pcc_inode->i_mapping;
+		/* other VMAs may still map @pcc_file, keep its f_mapping */
+		vma->vm_file = get_file(pccv->pccv_file);
 		fput(pcc_file);
 
 		CDEBUG(D_CACHE,
@@ -3611,9 +3645,11 @@ static int pcc_mmap_ios_backoff(struct inode *inode, struct pcc_inode *pcci,
 	 */
 	if (ll_i2pcci(inode) == pcci && pcc_inode_has_layout(pcci)) {
 		struct inode *pcc_inode = pcci->pcci_path.dentry->d_inode;
+		bool switched = pcc_inode->i_mapping != &pcc_inode->i_data;
+		bool stale = !pcc_file_copy_current(file, pcci);
 
-		if (pcci->pcci_detach_pending ||
-		    (pcc_inode->i_mapping == &pcc_inode->i_data &&
+		if (pcci->pcci_detach_pending || (stale && switched) ||
+		    (!stale && !switched &&
 		     (atomic_read(&ll_i2info(inode)->lli_pcc_mapneg) > 0 ||
 		      pcc_mmap_mapping_set(inode, pcc_inode) != 0)))
 			pcc_inode_detach_put(inode);
@@ -3648,6 +3684,7 @@ static int pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 	pccf = ll_file2pccf(pccv->pccv_file);
 	if (pcci && pcc_inode_has_layout(pcci)) {
 		struct inode *pcc_inode = pcci->pcci_path.dentry->d_inode;
+		bool stale = !pcc_file_copy_current(pccv->pccv_file, pcci);
 
 		LASSERT(atomic_read(&pcci->pcci_refcount) > 0);
 
@@ -3658,7 +3695,7 @@ static int pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 		if ((pcci->pcci_type == LU_PCC_READONLY &&
 		     iot == PIT_PAGE_MKWRITE) ||
 		    pcc_inode->i_mapping == &pcc_inode->i_data ||
-		    pcci->pcci_detaching) {
+		    pcci->pcci_detaching || stale) {
 			int rc = pcc_mmap_ios_backoff(inode, pcci, vmf, iot);
 
 			if (rc) {
@@ -3670,6 +3707,12 @@ static int pcc_mmap_io_init(struct inode *inode, enum pcc_io_type iot,
 		if (pcci->pcci_type == LU_PCC_READONLY &&
 		    iot == PIT_PAGE_MKWRITE) {
 			pcc_inode_detach_put(inode);
+			pcc_vma_file_reset(inode, vma);
+			*cached = false;
+		} else if (stale) {
+			/* a Lustre fault needs the mapping switched back */
+			if (pcc_inode->i_mapping != &pcc_inode->i_data)
+				pcc_inode_detach_put(inode);
 			pcc_vma_file_reset(inode, vma);
 			*cached = false;
 		} else if (pcc_inode->i_mapping == &pcc_inode->i_data) {
@@ -3876,11 +3919,18 @@ int pcc_file_mmap(struct file *file, struct vm_area_struct *vma,
 	pcci = ll_i2pcci(inode);
 	if (pcci && pcc_inode_has_layout(pcci)) {
 		struct ll_inode_info *lli = ll_i2info(inode);
-		struct inode *pcc_inode = file_inode(pcc_file);
+		struct inode *pcc_inode = d_inode(pcci->pcci_path.dentry);
 		struct pcc_vma *pccv;
 
 		if (pccf->pccf_fallback) {
 			LASSERT(atomic_read(&lli->lli_pcc_mapneg) > 0);
+			GOTO(out, rc);
+		}
+
+		/* a fault detaches a stale copy from a switched mapping */
+		if (!pcc_file_copy_current(file, pcci) &&
+		    pcc_inode->i_mapping == &pcc_inode->i_data) {
+			pcc_file_fallback_set(lli, pccf);
 			GOTO(out, rc);
 		}
 
