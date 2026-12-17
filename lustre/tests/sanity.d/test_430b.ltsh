@@ -1,0 +1,77 @@
+# ---
+# summary: 'lseek: SEEK_DATA/SEEK_HOLE special cases'
+# commit:
+#   - 'cda353e6efae ("LU-10810 clio: SEEK_HOLE/SEEK_DATA on client side")'
+#   - 'dbb6b493ad9f ("LU-14143 lov: fix SEEK_HOLE calcs at component end")'
+# description: >
+#   Check SEEK_DATA and SEEK_HOLE on a file with no layout, on a file
+#   truncated to 1MiB, around the end of a full PFL component followed
+#   by an uninitialized one, and on single bytes written at 10GiB and
+#   100GiB.  Those bytes are not zero, since ZFS with compression stores
+#   a block of zeroes as a hole (LU-21647).
+# keywords: [llite, lov, osc, ofd, lseek, pfl]
+# duration: 1
+# modifies: []
+# observes: []
+# ...
+
+test_430b() {
+	$LCTL get_param osc.*.import | grep -q 'connect_flags:.*seek' ||
+		skip "OST does not support SEEK_HOLE"
+
+	local offset
+	local file=$DIR/$tdir/$tfile
+
+	stack_trap "rm -f $file $file.10g $file.100g"
+	mkdir -p $DIR/$tdir
+	# Empty layout lseek should fail
+	$MCREATE $file
+	# seek from 0
+	printf "Seeking hole from 0 ... "
+	lseek_test -l 0 $file && error "lseek should fail"
+	printf "Seeking data from 0 ... "
+	lseek_test -d 0 $file && error "lseek should fail"
+	rm $file
+
+	# 1M-hole file
+	$LFS setstripe -E 1M -c2 -E eof $file
+	$TRUNCATE $file 1048576
+	printf "Seeking hole from 1000000 ... "
+	offset=$(lseek_test -l 1000000 $file)
+	echo $offset
+	[[ $offset == 1000000 ]] || error "offset $offset != 1000000"
+	printf "Seeking data from 1000000 ... "
+	lseek_test -d 1000000 $file && error "lseek should fail"
+	rm $file
+
+	# full component followed by non-inited one
+	$LFS setstripe -E 1M -c2 -E eof $file
+	dd if=/dev/urandom of=$file bs=1M count=1
+	printf "Seeking hole from 1000000 ... "
+	offset=$(lseek_test -l 1000000 $file)
+	echo $offset
+	[[ $offset == 1048576 ]] || error "offset $offset != 1048576"
+	printf "Seeking hole from 1048576 ... "
+	lseek_test -l 1048576 $file && error "lseek should fail"
+	# init second component and truncate back
+	echo "123" >> $file
+	$TRUNCATE $file 1048576
+	printf "Seeking hole from 1000000 ... "
+	offset=$(lseek_test -l 1000000 $file)
+	echo $offset
+	[[ $offset == 1048576 ]] || error "offset $offset != 1048576"
+	printf "Seeking hole from 1048576 ... "
+	lseek_test -l 1048576 $file && error "lseek should fail"
+	# boundary checks for big values
+	# write a non-zero byte: ZFS with compression stores a block of zeroes
+	# as a hole, which SEEK_DATA correctly skips (LU-21647)
+	echo -n x | dd of=$file.10g bs=1 count=1 seek=10G ||
+		error "write at 10G failed"
+	offset=$(lseek_test -d 0 $file.10g)
+	[[ $offset == 10737418240 ]] || error "offset $offset != 10737418240"
+	echo -n x | dd of=$file.100g bs=1 count=1 seek=100G ||
+		error "write at 100G failed"
+	offset=$(lseek_test -d 0 $file.100g)
+	[[ $offset == 107374182400 ]] || error "offset $offset != 107374182400"
+	return 0
+}

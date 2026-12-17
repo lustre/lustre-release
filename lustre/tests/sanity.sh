@@ -40286,64 +40286,6 @@ test_430a() {
 }
 run_test 430a "lseek: SEEK_DATA/SEEK_HOLE basic functionality"
 
-test_430b() {
-	$LCTL get_param osc.*.import | grep -q 'connect_flags:.*seek' ||
-		skip "OST does not support SEEK_HOLE"
-
-	local offset
-	local file=$DIR/$tdir/$tfile
-
-	stack_trap "rm -f $file"
-	mkdir -p $DIR/$tdir
-	# Empty layout lseek should fail
-	$MCREATE $file
-	# seek from 0
-	printf "Seeking hole from 0 ... "
-	lseek_test -l 0 $file && error "lseek should fail"
-	printf "Seeking data from 0 ... "
-	lseek_test -d 0 $file && error "lseek should fail"
-	rm $file
-
-	# 1M-hole file
-	$LFS setstripe -E 1M -c2 -E eof $file
-	$TRUNCATE $file 1048576
-	printf "Seeking hole from 1000000 ... "
-	offset=$(lseek_test -l 1000000 $file)
-	echo $offset
-	[[ $offset == 1000000 ]] || error "offset $offset != 1000000"
-	printf "Seeking data from 1000000 ... "
-	lseek_test -d 1000000 $file && error "lseek should fail"
-	rm $file
-
-	# full component followed by non-inited one
-	$LFS setstripe -E 1M -c2 -E eof $file
-	dd if=/dev/urandom of=$file bs=1M count=1
-	printf "Seeking hole from 1000000 ... "
-	offset=$(lseek_test -l 1000000 $file)
-	echo $offset
-	[[ $offset == 1048576 ]] || error "offset $offset != 1048576"
-	printf "Seeking hole from 1048576 ... "
-	lseek_test -l 1048576 $file && error "lseek should fail"
-	# init second component and truncate back
-	echo "123" >> $file
-	$TRUNCATE $file 1048576
-	printf "Seeking hole from 1000000 ... "
-	offset=$(lseek_test -l 1000000 $file)
-	echo $offset
-	[[ $offset == 1048576 ]] || error "offset $offset != 1048576"
-	printf "Seeking hole from 1048576 ... "
-	lseek_test -l 1048576 $file && error "lseek should fail"
-	# boundary checks for big values
-	dd if=/dev/urandom of=$file.10g bs=1 count=1 seek=10G
-	offset=$(lseek_test -d 0 $file.10g)
-	[[ $offset == 10737418240 ]] || error "offset $offset != 10737418240"
-	dd if=/dev/urandom of=$file.100g bs=1 count=1 seek=100G
-	offset=$(lseek_test -d 0 $file.100g)
-	[[ $offset == 107374182400 ]] || error "offset $offset != 107374182400"
-	return 0
-}
-run_test 430b "lseek: SEEK_DATA/SEEK_HOLE special cases"
-
 test_430c() {
 	$LCTL get_param osc.*.import | grep -q 'connect_flags:.*seek' ||
 		skip "OST does not support SEEK_HOLE"
