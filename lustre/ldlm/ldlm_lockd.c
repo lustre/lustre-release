@@ -1427,6 +1427,7 @@ int ldlm_handle_enqueue(struct ldlm_namespace *ns,
 	struct ldlm_resource *res = NULL;
 	struct ptlrpc_request *req = pill->rc_req;
 	const struct lu_env *env = req->rq_svc_thread->t_env;
+	bool cancelled = false;
 
 	ENTRY;
 
@@ -1685,6 +1686,7 @@ existing_lock:
 				unlock_res_and_lock(lock);
 				ldlm_lock_cancel(lock);
 				lock_res_and_lock(lock);
+				cancelled = true;
 			} else {
 				ldlm_add_waiting_lock(lock,
 						      ldlm_bl_timeout(lock));
@@ -1782,7 +1784,12 @@ retry:
 					   lock->l_policy_data.l_inodebits.bits);
 		}
 
-		if (!err && !ldlm_is_cbpending(lock) &&
+		/* A CBPENDING lock is reprocessed when the client cancels it,
+		 * but nothing will cancel a lock that was cancelled above, so
+		 * reprocess now for the locks it blocked.
+		 */
+		if (!err &&
+		    (cancelled || !(lock->l_flags & LDLM_FL_CBPENDING)) &&
 		    dlm_req->lock_desc.l_resource.lr_type != LDLM_FLOCK)
 			ldlm_reprocess_all(lock->l_resource,
 					   lock->l_policy_data.l_inodebits.bits);
