@@ -14,14 +14,14 @@
 # subtests:
 #   398za:
 #     summary: P2P DMA direct I/O to and from device memory
-#     modifies: []
+#     modifies: [tunables]
 #     observes: [stats]
 #   398zb:
 #     summary: a bad P2P DMA mapping fails the I/O
 #     description: >
 #       The OST holds the failed transfers' extent locks until its bulk
 #       timeout, so the I/O after them uses another file.
-#     modifies: [fail_loc]
+#     modifies: [fail_loc, tunables]
 #     observes: []
 #   398zc:
 #     summary: llite.*.p2pdma=0 refuses P2P DMA I/O
@@ -30,8 +30,10 @@
 # ...
 
 # Set P2P_DEV to the PCI address of P2P memory on this client with
-# 4 MiB free, the most a subtest maps, or skip
+# 4 MiB free, the most a subtest maps, or skip.  Turn P2P DMA I/O on
+# until the subtest ends, since it may be off by default.
 p2pdma_398z_setup() {
+	local saved
 	local nets
 	local net
 
@@ -52,6 +54,10 @@ p2pdma_398z_setup() {
 		[[ " $nets " == *" $net "* ]] ||
 			skip "an OSS has a $net network the client does not"
 	done
+
+	saved=$($LCTL get_param -n llite.*.p2pdma | head -n 1)
+	stack_trap "$LCTL set_param llite.*.p2pdma=$saved"
+	$LCTL set_param llite.*.p2pdma=1 || error "(0) cannot enable p2pdma"
 }
 
 # This client's LNet P2P DMA bulk counts, as "send recv"
@@ -109,14 +115,10 @@ test_398zb() {
 }
 
 test_398zc() {
-	local saved
-
 	p2pdma_398z_setup
 
 	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "(0) setstripe failed"
 	stack_trap "rm -f $DIR/$tfile"
-	saved=$($LCTL get_param -n llite.*.p2pdma | head -n 1)
-	stack_trap "$LCTL set_param llite.*.p2pdma=$saved"
 	$LCTL set_param llite.*.p2pdma=0 || error "(1) cannot set p2pdma=0"
 
 	$P2PDMA_IO -M -w -s 1M -c 2 $DIR/$tfile ||

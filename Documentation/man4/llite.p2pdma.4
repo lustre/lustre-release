@@ -1,4 +1,4 @@
-.TH LLITE.*.P2PDMA 4 2026-12-11 Lustre "Lustre Kernel Interfaces"
+.TH LLITE.*.P2PDMA 4 2026-12-22 Lustre "Lustre Kernel Interfaces"
 .SH NAME
 llite.p2pdma \- allow direct I/O from PCI peer-to-peer DMA memory
 .SH SYNOPSIS
@@ -23,7 +23,7 @@ Always present on client
 .TP
 .B Default
 .br
-.RB llite.*.p2pdma= 1
+.RB llite.*.p2pdma= 0
 .br
 .TP
 .B Valid Range
@@ -42,20 +42,21 @@ This needs a client kernel with P2PDMA support, a network interface
 that can do P2P DMA (o2iblnd or efalnd), and a PCI path between the
 two that the kernel allows.
 .PP
-With the default
-.IB ENABLE =1
-setting, direct I/O from P2P DMA memory is sent this way to each
+With
+.IB ENABLE =1 ,
+direct I/O from P2P DMA memory is sent this way to each
 target the client reaches through such an interface.
 Aligned direct I/O that cannot be sent this way fails with
 .BR EREMOTEIO .
 .PP
-With
+With the default
 .IB ENABLE =0
-aligned direct I/O from P2P DMA memory on this mountpoint fails with
+setting, aligned direct I/O from P2P DMA memory on this mountpoint fails with
 .BR EREMOTEIO .
 Direct I/O from other memory is not affected.
-Use this to keep P2P DMA off a file system, or on a kernel that maps
-P2P DMA memory incorrectly.
+P2P DMA is off by default because it needs hardware and a kernel
+that map P2P DMA memory correctly.
+Turn it on only where that is known to work.
 .PP
 Buffered I/O from P2P DMA memory is copied through the page cache.
 Hybrid I/O, set by
@@ -76,9 +77,9 @@ This parameter is in the following modules:
 .B llite.*.p2pdma
 .EE
 .SH EXAMPLES
-Turn P2P DMA I/O off for all mountpoints on the local client:
+Turn P2P DMA I/O on for all mountpoints on the local client:
 .EX
-.RB "client# " "lctl set_param llite.*.p2pdma=0"
+.RB "client# " "lctl set_param llite.*.p2pdma=1"
 .EE
 .SH AVAILABILITY
 .B llite.*.p2pdma
