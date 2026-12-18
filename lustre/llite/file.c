@@ -2223,12 +2223,8 @@ void ll_io_init(struct cl_io *io, struct file *file, enum cl_io_type iot,
 
 	io->ci_obj = ll_i2info(inode)->lli_clob;
 	io->ci_lockreq = CILR_MAYBE;
-	if (ll_file_nolock(file)) {
-		io->ci_lockreq = CILR_NEVER;
-		io->ci_no_srvlock = 1;
-	} else if (flags & IOCB_APPEND) {
+	if (flags & IOCB_APPEND)
 		io->ci_lockreq = CILR_MANDATORY;
-	}
 	io->ci_noatime = file_is_noatime(file);
 	io->ci_async_readahead = false;
 
@@ -3737,8 +3733,6 @@ ll_get_grouplock(struct inode *inode, struct file *file, unsigned long arg)
 		RETURN(rc);
 	}
 
-	if (ll_file_nolock(file))
-		RETURN(-EOPNOTSUPP);
 retry:
 	if (file->f_flags & O_NONBLOCK) {
 		if (!mutex_trylock(&lli->lli_group_mutex))
@@ -5406,6 +5400,11 @@ ll_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (lfd_file_flags & LL_FILE_GROUP_LOCKED)
 			RETURN(-EINVAL);
 
+		/* LL_FILE_IGNORE_LOCK has no effect any more: buffered I/O
+		 * without a DLM lock cannot write back its pages, and
+		 * O_DIRECT is already client-lockless.  It is still checked
+		 * as before, so callers see no change.
+		 */
 		if (cmd == LL_IOC_SETFLAGS) {
 			if ((lfd_file_flags & LL_FILE_IGNORE_LOCK) &&
 			    !(file->f_flags & O_DIRECT)) {

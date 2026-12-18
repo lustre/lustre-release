@@ -1,0 +1,53 @@
+# ---
+# summary: nolock mount option is ignored, not honoured
+# jira: LU-20783
+# description: >
+#   Mounting with -o nolock used to make buffered I/O both client- and
+#   server-lockless, so writeback LBUGed in osc_req_attr_set() with
+#   "uncovered page!".  Check that nolock is now ignored with a console
+#   warning, is not shown in the mount options, and that a buffered write
+#   takes a DLM lock and completes.
+# keywords: [llite, osc, ldlm, mount]
+# start: stopped
+# end: stopped
+# requires:
+#   client_version: 2.17.90
+#   reason: nolock mount option ignored
+# duration: 30
+# modifies: [mount]
+# observes: [console, locks]
+# ...
+
+test_201() {
+	local locks_before
+	local locks_after
+
+	# earlier tests can leave other clients mounted with servers down
+	stopall -f
+	setup
+	stack_trap "stopall; unload_modules_conf"
+
+	umount_client $MOUNT
+	mount_client $MOUNT "${MOUNT_OPTS:+$MOUNT_OPTS,}nolock" ||
+		error "mount with nolock failed"
+
+	# a full dmesg buffer wraps, so search back to the start of this test
+	dmesg | tac | sed "/${TESTNAME/_/ }/,$ d" |
+		grep -q "nolock mount option ignored" ||
+		error "no console warning for ignored nolock option"
+
+	grep " $MOUNT " /proc/mounts | grep -qw nolock &&
+		error "nolock shown in mount options"
+
+	locks_before=$(total_used_locks osc)
+	dd if=/dev/urandom of=$DIR/$tfile bs=1M count=8 ||
+		error "buffered write under nolock failed"
+	sync
+	locks_after=$(total_used_locks osc)
+	(( locks_after > locks_before )) ||
+		error "buffered write under nolock took no DLM lock"
+	rm -f $DIR/$tfile
+
+	umount_client $MOUNT
+	mount_client $MOUNT || error "remount without nolock failed"
+}

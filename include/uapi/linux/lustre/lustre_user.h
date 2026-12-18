@@ -936,7 +936,7 @@ enum obd_statfs_req_flags {
 #define O_CIPHERTEXT		(O_NOCTTY | O_NDELAY | O_DSYNC)
 
 enum ll_file_flags {
-	LL_FILE_IGNORE_LOCK     = 0x00000001,
+	LL_FILE_IGNORE_LOCK     = 0x00000001, /* accepted, ignored */
 	LL_FILE_GROUP_LOCKED    = 0x00000002,
 	LL_FILE_READAHEA        = 0x00000004,
 	LL_FILE_LOCKED_DIRECTIO = 0x00000008, /* client-side locks with dio */
