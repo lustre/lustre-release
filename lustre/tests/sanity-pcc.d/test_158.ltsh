@@ -13,7 +13,7 @@ test_158() {
 	local file=$DIR/$tfile
 	local file3=$MOUNT3/$tfile
 	local agt=$(facet_active_host $SINGLEAGT)
-	local layout ids expected actual rc
+	local layout ids expected actual rc data_id
 
 	(( MDS1_VERSION >= $(version_code 2.17.63) )) ||
 		skip "need MDS >= 2.17.63 for PCC-RO"
@@ -43,7 +43,10 @@ test_158() {
 	ids=$(echo "$layout" | awk '/lcme_mirror_id:/ { print $2 }' |
 		sort -u | wc -l)
 	(( ids == 2 )) || error "(7) old-style mirror IDs collide"
-	echo "$layout" | grep -q "lcme_flags:.*stale" ||
+	# a placeholder that took a nonzero ID because the data mirror kept
+	# ID 0 is stale, so that lfs mirror verify skips it
+	data_id=$(awk '/lcme_mirror_id:/ { print $2; exit }' <<< "$layout")
+	(( data_id != 0 )) || grep -q "lcme_flags:.*stale" <<< "$layout" ||
 		error "(13) old-style placeholder is not stale"
 	actual=$(do_node $agt sha256sum $file3 | cut -d' ' -f1)
 	[[ $actual == "$expected" ]] || error "(8) old-style PFL data differs"
@@ -60,7 +63,10 @@ test_158() {
 	ids=$(echo "$layout" | awk '/lcme_mirror_id:/ { print $2 }' |
 		sort -u | wc -l)
 	(( ids == 2 )) || error "(11) stock mirror IDs collide"
-	echo "$layout" | grep -q "lcme_flags:.*stale" ||
+	# a placeholder that took a nonzero ID because the data mirror kept
+	# ID 0 is stale, so that lfs mirror verify skips it
+	data_id=$(awk '/lcme_mirror_id:/ { print $2; exit }' <<< "$layout")
+	(( data_id != 0 )) || grep -q "lcme_flags:.*stale" <<< "$layout" ||
 		error "(14) stock placeholder is not stale"
 	actual=$(do_node $LUSTRE_215_CLIENT sha256sum $file |
 		cut -d' ' -f1)
