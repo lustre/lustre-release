@@ -204,6 +204,10 @@ void lu_object_put(const struct lu_env *env, struct lu_object *o)
 	}
 
 	bkt = &site->ls_bkts[lu_bkt_hash(site, &top->loh_fid)];
+	/* lu_site_fini() waits for a grace period before it frees the bucket
+	 * woken below, as nothing else keeps the site once the ref is dropped
+	 */
+	rcu_read_lock();
 	if (atomic_add_unless(&top->loh_ref, -1, 1)) {
 still_active:
 		/*
@@ -215,6 +219,7 @@ still_active:
 		 * cl_object, see cl_object_put_last().
 		 */
 		wake_up(&bkt->lsb_waitq);
+		rcu_read_unlock();
 
 		return;
 	}
@@ -224,6 +229,7 @@ still_active:
 		spin_unlock(&bkt->lsb_waitq.lock);
 		goto still_active;
 	}
+	rcu_read_unlock();
 
 	/*
 	 * Refcount is zero, and cannot be incremented without taking the bkt
@@ -285,15 +291,18 @@ still_active:
 		else
 			limit = READ_ONCE(lu_delayed_free_max);
 		defer = lu_site_free_reserve(site, limit, &first);
-		if (defer)
+		if (defer) {
 			list_add_tail(&top->loh_lru, &bkt->lsb_free);
-		else
+			/* once unlocked, the worker may free the last object */
+			lprocfs_counter_incr(site->ls_stats,
+					     LU_SS_FREE_DEFERRED);
+		} else {
 			over = true;
+		}
 	}
 	spin_unlock(&bkt->lsb_waitq.lock);
 
 	if (defer) {
-		lprocfs_counter_incr(site->ls_stats, LU_SS_FREE_DEFERRED);
 		if (first)
 			queue_delayed_work(lu_site_flush_wq, &lu_site_flush,
 					   LU_SITE_FLUSH_DELAY);
@@ -1307,9 +1316,10 @@ EXPORT_SYMBOL(lu_site_init);
  * site to say it has no objects left before pulling it out from under one.
  *
  * The purge is what lets this converge: an object whose last reference goes
- * away is usually parked on a bucket list rather than freed, and the site is
- * already off lu_sites by now, so no shrinker or flush worker will ever come
- * for it.  The purge drains both lists it can land on, lsb_lru and lsb_free.
+ * away is usually parked on a bucket list rather than freed.  The purge frees
+ * what is on lsb_lru, and waits for lu_objects_flush() to empty lsb_free.  That
+ * worker finds sites by walking lu_sites, so an OSD site must still be on that
+ * list here, or the purge never returns.
  *
  * Giving up is not much worse than not waiting at all, which is what this
  * did before, so a reference that is never coming back gets a warning rather
@@ -1339,7 +1349,7 @@ static void lu_site_wait_idle(struct lu_site *s)
 				     top->ld_type->ldt_name;
 
 	/* not lu_free_env: that one belongs to lu_objects_flush(), which runs
-	 * under lu_sites_guard, and this is past the point where we hold it
+	 * under lu_sites_guard, and this does not hold it
 	 */
 	rc = lu_env_init(&env, LCT_SHRINKER);
 	if (rc)
@@ -1381,11 +1391,15 @@ static void lu_site_wait_idle(struct lu_site *s)
 /* Finalize \a s and release its resources. */
 void lu_site_fini(struct lu_site *s)
 {
+	lu_site_wait_idle(s);
+
+	/* also waits for a flush or shrink pass still using the site */
 	down_write(&lu_sites_guard);
 	list_del_init(&s->ls_linkage);
 	up_write(&lu_sites_guard);
 
-	lu_site_wait_idle(s);
+	/* wait for lu_object_put() callers that are still waking a bucket */
+	synchronize_rcu();
 
 	percpu_counter_destroy(&s->ls_lru_len_counter);
 
