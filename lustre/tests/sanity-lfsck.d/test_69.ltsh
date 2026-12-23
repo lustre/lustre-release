@@ -1,0 +1,121 @@
+# ---
+# summary: LFSCK does not take an internal object for an orphan
+# jira: LU-21728
+# description: >
+#   osd-ldiskfs stored UTIME_OMIT as the nanoseconds of the ctime of internal
+#   objects.  Linux 6.13 and RHEL 10.2 normalize that to just over 1s, which
+#   LFSCK took for its mark on objects removed from the backend /lost+found.
+#   It linked the MDT update llog and the filesystem root into
+#   .lustre/lost+found, and the MDT could not mount again after lost+found
+#   was emptied.  Check that new objects have a valid ctime, and that LFSCK
+#   ignores both forms of the bad one but still finds a marked orphan.  Also
+#   check that the bad ctime is not written back, since the LFSCK of an older
+#   Lustre would find it after a downgrade.
+# keywords: [lfsck, osd-ldiskfs, update_log]
+# requires:
+#   mds1_fstype: [ldiskfs]
+#   mds1_version: 2.17.90
+#   client_version: 2.17.90
+#   reason: valid ctime of internal objects
+# modifies: [mount]
+# observes: []
+# ...
+
+# run debugfs commands from stdin on the MDT0000 device
+debugfs_69() {
+	do_facet mds1 "$DEBUGFS $1 -f /dev/stdin $(facet_device mds1) <<- EOF
+	$(cat)
+	EOF" 2>/dev/null
+}
+
+test_69() {
+	local lpf=$MOUNT/.lustre/lost+found/MDT0000
+	local file=$DIR/$tdir/$tfile
+	local ulog ulogfid
+	local fid rootfid
+	local ctime sec extra
+
+	check_mount_and_prep
+	stack_trap "is_mounted $MOUNT || setupall"
+
+	touch $file || error "(1) touch $file failed"
+	fid=$($LFS path2fid $file)
+	rootfid=$($LFS path2fid $MOUNT)
+	umount_client $MOUNT || error "(2) umount client failed"
+	stop mds1 || error "(3) stop mds1 failed"
+
+	# '/<ino>/<mode>/<uid>/<gid>/<name>/<size>/'
+	read ulog ulogfid < <(debugfs_69 -c <<< "ls -p update_log_dir" |
+		awk -F/ '$6 ~ /^\[0x/ { print $2, $6; exit }')
+	local inos=$(debugfs_69 -c <<< "ls -p /" |
+		     awk -F/ '$2 > 0 && NF > 6 { print $2 }' | sort -un)
+
+	[[ -n "$ulog" ]] || error "(4) no update llog on MDT0000"
+	[[ -n "$inos" ]] || error "(5) no files in the MDT0000 root"
+
+	# "ctime: 0x<seconds>:<nanoseconds << 2 | epoch> -- <date>"
+	local stats=$(printf 'stat <%s>\n' $ulog $inos | debugfs_69 -c |
+		      awk '/^Inode:/ { ino = $2 }
+			   /^ *ctime:/ { print ino, $2 }')
+
+	[[ -n "$stats" ]] || error "(6) no ctime from debugfs"
+	awk '/:(fffffff8|1194d7f8)$/ { print; bad = 1 } END { exit bad }' \
+		<<< "$stats" || error "(7) internal inodes with invalid ctime"
+
+	# as stored by older kernels, and after the kernel normalized it
+	for ctime in "0 fffffff8" "1 1194d7f8"; do
+		read sec extra <<< "$ctime"
+		# mark $file as LFSCK does for an object from /lost+found
+		debugfs_69 -w <<- EOF
+		sif <$ulog> ctime @$sec
+		sif <$ulog> ctime_extra 0x$extra
+		sif PENDING ctime @$sec
+		sif PENDING ctime_extra 0x$extra
+		sif ROOT ctime @$sec
+		sif ROOT ctime_extra 0x$extra
+		sif ROOT/$tdir/$tfile ctime @1
+		sif ROOT/$tdir/$tfile ctime_extra 0
+		unlink ROOT/$tdir/$tfile
+		EOF
+
+		# debugfs does not return errors, so check what it wrote
+		stats=$(printf 'stat %s\n' "<$ulog>" PENDING ROOT \
+				ROOT/$tdir/$tfile | debugfs_69 -c |
+			awk '/^ *ctime:/ { printf $2 " " }')
+		ctime=0x0000000$sec:$extra
+		[[ "$stats" == "$ctime $ctime $ctime " ]] ||
+			error "(8) ctimes are '$stats', not all '$ctime'"
+
+		start_facet mds1 "$MOUNT_OPTS_NOSCRUB" 9
+		$START_NAMESPACE -r -A || error "(10) start LFSCK failed"
+		wait_all_targets_blocked namespace completed 11
+
+		mount_client $MOUNT || error "(12) mount client failed"
+		ls -A $lpf | grep -F -e "$ulogfid" -e "$rootfid" &&
+			error "(13) ctime $ctime: internal object in lost+found"
+		[[ "$($LFS path2fid $file)" == "$fid" ]] ||
+			error "(14) marked orphan $fid not recovered"
+
+		# an open unlinked file adds an entry to PENDING, and writes
+		# its inode without changing the ctime
+		$MULTIOP $file.open Ouc || error "(15) multiop failed"
+
+		umount_client $MOUNT || error "(16) umount client failed"
+		stop mds1 || error "(17) stop mds1 failed"
+
+		stats=$(debugfs_69 -c <<< "stat PENDING" |
+			awk '/^ *ctime:/ { print $2 }')
+		[[ "$stats" == "0x00000000:00000000" ]] ||
+			error "(18) PENDING ctime $ctime was written as $stats"
+	done
+
+	debugfs_69 -w <<- EOF
+	sif <$ulog> ctime now
+	sif <$ulog> ctime_extra 0
+	sif PENDING ctime now
+	sif PENDING ctime_extra 0
+	sif ROOT ctime now
+	sif ROOT ctime_extra 0
+	EOF
+	start_facet mds1 "$MOUNT_OPTS_NOSCRUB" 19
+}

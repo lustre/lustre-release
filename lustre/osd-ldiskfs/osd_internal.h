@@ -669,6 +669,26 @@ static inline struct timespec64 osd_inode_time(struct inode *inode,
 	return ts;
 }
 
+/**
+ * osd_inode_fix_ctime() - clear an invalid ctime of a newly loaded inode
+ * @inode: inode to fix
+ *
+ * Internal objects created by Lustre 2.15 to 2.17 without a ctime have
+ * UTIME_OMIT on disk as the nanoseconds of ctime 0.  Since Linux 6.13
+ * inode_set_ctime_to_ts() normalizes that to just over 1s, which LFSCK would
+ * take for its mark on objects removed from /lost+found (ctime 1s and 0ns).
+ * Fix it in memory, so that the next write of the inode does not store 1s,
+ * which an older Lustre would find after a downgrade.
+ */
+static inline void osd_inode_fix_ctime(struct inode *inode)
+{
+	struct timespec64 ts = inode_get_ctime(inode);
+
+	set_normalized_timespec64(&ts, ts.tv_sec, ts.tv_nsec);
+	if (unlikely(ts.tv_sec == 1 && ts.tv_nsec == UTIME_OMIT - NSEC_PER_SEC))
+		inode_set_ctime_to_ts(inode, (struct timespec64){ 0 });
+}
+
 /*
  * any object can be identified unique way:
  *  - OSD (filesystem)

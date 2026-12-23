@@ -342,15 +342,13 @@ static int osd_mkfile(const struct lu_env *env, struct osd_object *obj,
 	struct dt_object *parent = NULL;
 	struct inode *inode;
 	struct iattr iattr = {
-		.ia_valid = ATTR_UID | ATTR_GID |
-			    ATTR_CTIME | ATTR_MTIME | ATTR_ATIME,
+		.ia_valid = ATTR_UID | ATTR_GID,
 		.ia_ctime.tv_sec = attr->la_ctime,
 		.ia_mtime.tv_sec = attr->la_mtime,
 		.ia_atime.tv_sec = attr->la_atime,
 		.ia_uid = GLOBAL_ROOT_UID,
 		.ia_gid = GLOBAL_ROOT_GID,
 	};
-	const struct timespec64 omit = { .tv_nsec = UTIME_OMIT };
 	const struct lu_fid *fid = lu_object_fid(&obj->oo_dt.do_lu);
 
 	if (attr->la_valid & LA_UID)
@@ -364,13 +362,13 @@ static int osd_mkfile(const struct lu_env *env, struct osd_object *obj,
 	    !dt_object_remote(hint->dah_parent))
 		parent = hint->dah_parent;
 
-	/* if a time component is not valid set it to UTIME_OMIT */
-	if (!(attr->la_valid & LA_CTIME))
-		iattr.ia_ctime = omit;
-	if (!(attr->la_valid & LA_MTIME))
-		iattr.ia_mtime = omit;
-	if (!(attr->la_valid & LA_ATIME))
-		iattr.ia_atime = omit;
+	/* MemFS uses the current time for any timestamp not given here */
+	if (attr->la_valid & LA_CTIME)
+		iattr.ia_valid |= ATTR_CTIME;
+	if (attr->la_valid & LA_MTIME)
+		iattr.ia_valid |= ATTR_MTIME;
+	if (attr->la_valid & LA_ATIME)
+		iattr.ia_valid |= ATTR_ATIME;
 
 	inode = memfs_create_inode(osd_sb(osd),
 				   parent ? osd_dt_obj(parent)->oo_inode :

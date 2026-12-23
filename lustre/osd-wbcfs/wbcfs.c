@@ -244,6 +244,8 @@ struct inode *memfs_create_inode(struct super_block *sb, struct inode *dir,
 		inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
 	}
 
+	inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+	inode_set_atime_to_ts(inode, inode_get_mtime(inode));
 	if (iattr) {
 		if (iattr->ia_valid & ATTR_CTIME)
 			inode_set_ctime_to_ts(inode, iattr->ia_ctime);

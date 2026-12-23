@@ -4270,6 +4270,10 @@ static int lfsck_namespace_check_for_double_scan(const struct lu_env *env,
 	struct lu_attr *la = &lfsck_env_info(env)->lti_la;
 	int rc;
 
+	/* the filesystem root has no parent, but is never an orphan */
+	if (lu_fid_eq(lfsck_dto2fid(obj), &com->lc_lfsck->li_global_root_fid))
+		return 0;
+
 	rc = dt_attr_get(env, obj, la);
 	if (rc != 0)
 		return rc;

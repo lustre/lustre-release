@@ -554,8 +554,10 @@ static struct inode *osd_iget2(struct osd_thread_info *info,
 		 * another lookup + attr_set can't happen in the tiny window
 		 * between if (...) and set S_NOCMTIME.
 		 */
-		if (!(inode->i_flags & S_NOCMTIME))
+		if (!(inode->i_flags & S_NOCMTIME)) {
+			osd_inode_fix_ctime(inode);
 			inode->i_flags |= S_NOCMTIME;
+		}
 	}
 
 	*err = rc;
@@ -3615,15 +3617,13 @@ static int osd_mkfile(struct osd_thread_info *info, struct osd_object *obj,
 	struct dt_object *parent = NULL;
 	struct inode *inode;
 	struct iattr iattr = {
-		.ia_valid = ATTR_UID | ATTR_GID |
-			    ATTR_CTIME | ATTR_MTIME | ATTR_ATIME,
+		.ia_valid = ATTR_UID | ATTR_GID,
 		.ia_ctime.tv_sec = attr->la_ctime,
 		.ia_mtime.tv_sec = attr->la_mtime,
 		.ia_atime.tv_sec = attr->la_atime,
 		.ia_uid = GLOBAL_ROOT_UID,
 		.ia_gid = GLOBAL_ROOT_GID,
 	};
-	const struct timespec64 omit = { .tv_nsec = UTIME_OMIT };
 
 	if (attr->la_valid & LA_UID)
 		iattr.ia_uid = make_kuid(&init_user_ns, attr->la_uid);
@@ -3648,13 +3648,13 @@ static int osd_mkfile(struct osd_thread_info *info, struct osd_object *obj,
 	    !dt_object_remote(hint->dah_parent))
 		parent = hint->dah_parent;
 
-	/* if a time component is not valid set it to UTIME_OMIT */
-	if (!(attr->la_valid & LA_CTIME))
-		iattr.ia_ctime = omit;
-	if (!(attr->la_valid & LA_MTIME))
-		iattr.ia_mtime = omit;
-	if (!(attr->la_valid & LA_ATIME))
-		iattr.ia_atime = omit;
+	/* ldiskfs uses the current time for any timestamp not given here */
+	if (attr->la_valid & LA_CTIME)
+		iattr.ia_valid |= ATTR_CTIME;
+	if (attr->la_valid & LA_MTIME)
+		iattr.ia_valid |= ATTR_MTIME;
+	if (attr->la_valid & LA_ATIME)
+		iattr.ia_valid |= ATTR_ATIME;
 
 	inode = ldiskfs_create_inode(oth->ot_handle,
 				     parent ? osd_dt_obj(parent)->oo_inode :
@@ -4459,11 +4459,7 @@ static struct inode *osd_create_local_agent_inode(const struct lu_env *env,
 	struct inode *local;
 	struct osd_thandle *oh;
 	struct iattr iattr = {
-		.ia_valid = ATTR_UID | ATTR_GID |
-			    ATTR_CTIME | ATTR_MTIME | ATTR_ATIME,
-		.ia_ctime.tv_nsec = UTIME_OMIT,
-		.ia_mtime.tv_nsec = UTIME_OMIT,
-		.ia_atime.tv_nsec = UTIME_OMIT,
+		.ia_valid = ATTR_UID | ATTR_GID,
 		.ia_uid = GLOBAL_ROOT_UID,
 		.ia_gid = GLOBAL_ROOT_GID,
 	};
