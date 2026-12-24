@@ -1650,8 +1650,11 @@ void lprocfs_stats_free(struct lprocfs_stats **statsh)
 	if (!stats)
 		return;
 
-	if (kref_put(&stats->ls_refcount, stats_free))
-		*statsh = NULL;
+	/* the caller's reference is gone even if another holder (a Netlink
+	 * stats dump) keeps the stats until it is done with them
+	 */
+	*statsh = NULL;
+	kref_put(&stats->ls_refcount, stats_free);
 }
 EXPORT_SYMBOL(lprocfs_stats_free);
 

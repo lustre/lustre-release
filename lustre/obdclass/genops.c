@@ -69,6 +69,8 @@ static void obd_device_free(struct obd_device *obd)
 		 "%s: namespace %px not properly cleaned up (force=%u)\n",
 		 obd->obd_name, obd->obd_namespace,
 		 test_bit(OBDF_FORCE, obd->obd_flags));
+	/* not freed at device cleanup, as RPCs on the import may update it */
+	lprocfs_stats_free(&obd->obd_svc_stats);
 	OBD_SLAB_FREE_PTR(obd, obd_device_cachep);
 }
 

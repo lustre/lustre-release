@@ -1317,8 +1317,14 @@ void ptlrpc_lprocfs_unregister_obd(struct obd_device *obd)
 
 	debugfs_remove_recursive(obd->obd_svc_debugfs_entry);
 
+	/* obd_svc_stats is freed with the obd in obd_device_free(). An RPC
+	 * can still be sent on the import after this, e.g. a security
+	 * context fini RPC from sec_gc_main(), and it updates the stats
+	 * without any lock. The import holds the obd.
+	 * Hide the stats from Netlink stats dumps until then.
+	 */
 	if (obd->obd_svc_stats)
-		lprocfs_stats_free(&obd->obd_svc_stats);
+		obd->obd_svc_stats->ls_source[0] = '\0';
 }
 EXPORT_SYMBOL(ptlrpc_lprocfs_unregister_obd);
 
