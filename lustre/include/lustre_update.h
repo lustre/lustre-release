@@ -346,7 +346,9 @@ struct sub_thandle {
 	/* If this sub thandle is committed */
 	bool			st_committed:1,
 				st_stopped:1,
-				st_started:1;
+				st_started:1,
+				/* st_commit_dcb holds a ref on the tmt */
+				st_commit_cb_added:1;
 };
 
 struct tx_arg;

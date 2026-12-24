@@ -497,6 +497,7 @@ static void sub_thandle_register_commit_cb(struct sub_thandle *st,
 {
 	LASSERT(st->st_sub_th != NULL);
 	top_multiple_thandle_get(tmt);
+	st->st_commit_cb_added = 1;
 	st->st_commit_dcb.dcb_func = sub_trans_commit_cb;
 	st->st_commit_dcb.dcb_data = tmt;
 	INIT_LIST_HEAD(&st->st_commit_dcb.dcb_linkage);
@@ -668,6 +669,13 @@ static void distribute_txn_assign_batchid(struct top_multiple_thandle *new)
 
 	LASSERT(dt != NULL);
 	tdtd = dt2lu_dev(dt)->ld_site->ls_tgt->lut_tdtd;
+
+	/*
+	 * The ref of the commit list. Take it before the tmt is on the
+	 * list: distribute_txn_abort_replay() can take it off the list and
+	 * put the ref at once.
+	 */
+	top_multiple_thandle_get(new);
 	spin_lock(&tdtd->tdtd_batchid_lock);
 	new->tmt_batchid = tdtd->tdtd_batchid++;
 	list_add_tail(&new->tmt_commit_list, &tdtd->tdtd_list);
@@ -676,7 +684,6 @@ static void distribute_txn_assign_batchid(struct top_multiple_thandle *new)
 		if (st->st_sub_th != NULL)
 			sub_thandle_register_commit_cb(st, new);
 	}
-	top_multiple_thandle_get(new);
 	top_multiple_thandle_dump(new, D_INFO);
 }
 
@@ -1020,8 +1027,7 @@ stop_master_trans:
 		/* If it does not write_updates, then we call submit callback
 		 * here, otherwise callback is done through
 		 * osd(osp)_trans_commit_cb() */
-		if (!master_st->st_started &&
-		    !list_empty(&tmt->tmt_commit_list))
+		if (!master_st->st_started && master_st->st_commit_cb_added)
 			sub_trans_commit_cb_internal(tmt,
 						master_st->st_sub_th, rc);
 		if (rc < 0) {
@@ -1549,8 +1555,9 @@ distribute_txn_commit_batchid_update(const struct lu_env *env,
  * commit thread cancels it.
  *
  * Then remove each distribute transaction with a lower batchid from the
- * commit list. The records of such a transaction are in the update llogs
- * that the abort retires, thus the commit thread must not cancel them.
+ * commit list and from the cancel list of the commit thread. The records
+ * of such a transaction are in the update llogs that the abort retires,
+ * thus the commit thread must not cancel them.
  * Last, set the committed batchid in memory. The function holds
  * tdtd_batchid_mutex until then, thus each later write of the commit
  * thread is above the batchid of the abort.
@@ -1605,8 +1612,19 @@ int distribute_txn_abort_replay(const struct lu_env *env,
 	if (rc < 0)
 		goto unlock;
 
+	/*
+	 * The commit thread cancels no record while the abort holds
+	 * tdtd_batchid_mutex. The records of a committed transaction on
+	 * tdtd_cancel_list are in the update llogs that the abort retires,
+	 * too.
+	 */
 	spin_lock(&tdtd->tdtd_batchid_lock);
 	list_for_each_entry_safe(tmt, tmp, &tdtd->tdtd_list, tmt_commit_list) {
+		if (tmt->tmt_batchid < batchid)
+			list_move_tail(&tmt->tmt_commit_list, &list);
+	}
+	list_for_each_entry_safe(tmt, tmp, &tdtd->tdtd_cancel_list,
+				 tmt_commit_list) {
 		if (tmt->tmt_batchid < batchid)
 			list_move_tail(&tmt->tmt_commit_list, &list);
 	}
@@ -1704,6 +1722,32 @@ out_put:
 #endif
 
 /**
+ * distribute_txn_cancel_first() - First tmt whose records can be cancelled
+ * @tdtd: distribute transaction data of the target
+ * @pop: take the tmt off tdtd_cancel_list
+ *
+ * Return: the first tmt on tdtd_cancel_list if it is committed, or NULL.
+ * Without @pop, the caller must not use the tmt but as a boolean.
+ */
+static struct top_multiple_thandle *
+distribute_txn_cancel_first(struct target_distribute_txn_data *tdtd, bool pop)
+{
+	struct top_multiple_thandle *tmt;
+
+	spin_lock(&tdtd->tdtd_batchid_lock);
+	tmt = list_first_entry_or_null(&tdtd->tdtd_cancel_list,
+				       struct top_multiple_thandle,
+				       tmt_commit_list);
+	if (tmt && tmt->tmt_batchid > tdtd->tdtd_committed_batchid)
+		tmt = NULL;
+	if (tmt && pop)
+		list_del_init(&tmt->tmt_commit_list);
+	spin_unlock(&tdtd->tdtd_batchid_lock);
+
+	return tmt;
+}
+
+/**
  * distribute_txn_commit_thread() - manage the distribute transaction thread
  * @_arg: argument for commit thread
  *
@@ -1723,7 +1767,7 @@ static int distribute_txn_commit_thread(void *_arg)
 	int rc;
 	struct top_multiple_thandle *tmt;
 	struct top_multiple_thandle *tmp;
-	u64 batchid = 0, committed;
+	u64 batchid = 0;
 	long timeout = MAX_SCHEDULE_TIMEOUT;
 
 	ENTRY;
@@ -1746,7 +1790,8 @@ static int distribute_txn_commit_thread(void *_arg)
 			 * batchid < committed_batchid. */
 			if (tmt->tmt_batchid <= tdtd->tdtd_committed_batchid) {
 				__set_current_state(TASK_RUNNING);
-				list_move_tail(&tmt->tmt_commit_list, &list);
+				list_move_tail(&tmt->tmt_commit_list,
+					       &tdtd->tdtd_cancel_list);
 			} else if (!test_bit(OBDF_RECOVERING, tdtd->tdtd_lut->lut_obd->obd_flags)) {
 				__set_current_state(TASK_RUNNING);
 				LASSERTF(tmt->tmt_batchid >= batchid,
@@ -1773,7 +1818,8 @@ static int distribute_txn_commit_thread(void *_arg)
 				 */
 				if (tmt->tmt_result <= 0)
 					batchid = tmt->tmt_batchid;
-				list_move_tail(&tmt->tmt_commit_list, &list);
+				list_move_tail(&tmt->tmt_commit_list,
+					       &tdtd->tdtd_cancel_list);
 			}
 		}
 		spin_unlock(&tdtd->tdtd_batchid_lock);
@@ -1804,17 +1850,24 @@ static int distribute_txn_commit_thread(void *_arg)
 			if (restore)
 				__set_current_state(TASK_IDLE);
 		}
-		/* cancel the records for committed batchid's */
+		/*
+		 * Cancel the records for committed batchid's. An abort of
+		 * the update replay takes tdtd_batchid_mutex, and it takes
+		 * the tmts with records in the update llogs that it retires
+		 * off tdtd_cancel_list. Cancel one tmt at a time under the
+		 * mutex, thus the abort waits for one cancel at most.
+		 */
 		/* XXX: should we postpone cancel's till the end of recovery? */
-		committed = tdtd->tdtd_committed_batchid;
-		list_for_each_entry_safe(tmt, tmp, &list, tmt_commit_list) {
-			if (tmt->tmt_batchid > committed)
-				break;
+		while (distribute_txn_cancel_first(tdtd, false)) {
 			__set_current_state(TASK_RUNNING);
-			list_del_init(&tmt->tmt_commit_list);
-			if (tmt->tmt_result <= 0)
-				distribute_txn_cancel_records(env, tmt);
-			top_multiple_thandle_put(tmt);
+			mutex_lock(&tdtd->tdtd_batchid_mutex);
+			tmt = distribute_txn_cancel_first(tdtd, true);
+			if (tmt) {
+				if (tmt->tmt_result <= 0)
+					distribute_txn_cancel_records(env, tmt);
+				top_multiple_thandle_put(tmt);
+			}
+			mutex_unlock(&tdtd->tdtd_batchid_mutex);
 		}
 
 		if (!task_is_running(current))
@@ -1832,6 +1885,7 @@ static int distribute_txn_commit_thread(void *_arg)
 	__set_current_state(TASK_RUNNING);
 
 	spin_lock(&tdtd->tdtd_batchid_lock);
+	list_splice_init(&tdtd->tdtd_cancel_list, &list);
 	list_for_each_entry_safe(tmt, tmp, &tdtd->tdtd_list,
 				 tmt_commit_list)
 		list_move_tail(&tmt->tmt_commit_list, &list);
@@ -1871,6 +1925,7 @@ int distribute_txn_init(const struct lu_env *env,
 	ENTRY;
 
 	INIT_LIST_HEAD(&tdtd->tdtd_list);
+	INIT_LIST_HEAD(&tdtd->tdtd_cancel_list);
 	INIT_LIST_HEAD(&tdtd->tdtd_replay_finish_list);
 	INIT_LIST_HEAD(&tdtd->tdtd_replay_list);
 	spin_lock_init(&tdtd->tdtd_batchid_lock);

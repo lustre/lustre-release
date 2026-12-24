@@ -76,11 +76,19 @@ struct target_distribute_txn_data {
 
 	/* Committed batchid for distribute transaction */
 	__u64                   tdtd_committed_batchid;
-	/* Puts the writes of the committed batchid in sequence */
+	/*
+	 * Puts the writes of the committed batchid, the record cancels of
+	 * the commit thread and an abort of the update replay in sequence
+	 */
 	struct mutex		tdtd_batchid_mutex;
 
 	/* List for distribute transaction */
 	struct list_head	tdtd_list;
+	/*
+	 * Committed transactions whose update records the commit thread
+	 * will cancel, protected by tdtd_batchid_lock
+	 */
+	struct list_head	tdtd_cancel_list;
 
 	/* Threads to manage distribute transaction */
 	struct task_struct	*tdtd_commit_task;
