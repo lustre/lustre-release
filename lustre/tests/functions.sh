@@ -420,19 +420,13 @@ run_compilebench() {
 # try to understand why a test is running out of space/quota
 find_space_usage() {
 	local dir=$1
-	local tmpfile=$(mktemp)
 
 	$LFS df $dir || df $dir
 	$LFS df -i $dir || df -i $dir
 	$LFS quota -u mpiuser $dir
 	$LFS quota -u root $dir
 
-	du -skx $dir/../* | sort -nr | tee $tmpfile
-	local topdir=$(awk '{ print $2; exit; }' $tmpfile)
-	du -skx $topdir/* | sort -nr | tee $tmpfile
-	topdir=$(awk '{ print $2; exit; }' $tmpfile)
-	du -skx $topdir/* | sort -nr
-	rm -f $tmpfile
+	du -akx --max-depth=3 $dir | sort -nr | head -n 40
 }
 
 run_metabench() {
@@ -457,7 +451,7 @@ run_metabench() {
 	chmod 0777 $testdir
 
 	# try to understand why this test is running out of space/quota
-	find_space_usage $dir
+	find_space_usage $mntpt
 
 	# -C             Run the file creation tests. Creates zero byte files.
 	# -S             Run the file stat tests.
@@ -478,7 +472,7 @@ run_metabench() {
 
 	local rc=$?
 	if [ $rc != 0 ] ; then
-		find_space_usage $dir
+		find_space_usage $mntpt
 		error "metabench failed! $rc"
 	fi
 
