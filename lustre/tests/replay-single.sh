@@ -5280,9 +5280,13 @@ test_135() {
 	do_facet ost1 "$LCTL set_param debug_mb=100 debug='+info +ha +dlmtrace'"
 	mount_facet ost1
 
-	# Now make sure we notice
+	# Now make sure we notice.  Only ost1 was restarted, so wait for its
+	# import alone: with FAILURE_MODE=HARD wait_clients_import_state also
+	# waits for every other OST active on that host, which never enter
+	# recovery here (LU-21682)
 	(sync;sync;sync;echo "End of sync") & PID=$!
-	wait_clients_import_state ${HOSTNAME} ost1 REPLAY_LOCKS
+	wait_import_state_mount REPLAY_LOCKS \
+		osc.$(get_clientosc_proc_path $ost1_svc).ost_server_uuid
 	kill -0 $PID || error "Unexpected sync success"
 
 	shutdown_facet ost1
