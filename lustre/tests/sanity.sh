@@ -19145,9 +19145,16 @@ test_119z()
 }
 run_test 119z "DIO readv fallback to buffered read"
 
+# Count the LDLM_CANCEL RPCs this client sent to the MDTs.  The MDS
+# ldlm_canceld stats also count cancels from other nodes, e.g. per-ID
+# quota locks aged out of the LWP lock LRU on the targets (LU-19357).
+elc_cancel_count() {
+	$LCTL get_param -n mdc.*.stats |
+		awk '/^ldlm_cancel / { sum += $2 } END { print sum + 0 }'
+}
+
 test_120a() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
-	remote_mds_nodsh && skip "remote MDS with nodsh"
 	test_mkdir -i0 -c1 $DIR/$tdir
 	$LCTL get_param -n mdc.*.connect_flags | grep -q early_lock_cancel ||
 		skip_env "no early lock cancel on server"
@@ -19165,15 +19172,11 @@ test_120a() {
 	stack_trap "$LCTL set_param -n llite.*.dir_read_on_open=$old" EXIT
 
 	stat $DIR/$tdir > /dev/null
-	can1=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can1=$(elc_cancel_count)
 	blk1=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	test_mkdir -i0 -c1 $DIR/$tdir/d1
-	can2=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can2=$(elc_cancel_count)
 	blk2=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	(( ${can1:-0} == ${can2:-0} )) ||
@@ -19185,7 +19188,6 @@ run_test 120a "Early Lock Cancel: mkdir test"
 
 test_120b() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
-	remote_mds_nodsh && skip "remote MDS with nodsh"
 	test_mkdir $DIR/$tdir
 	$LCTL get_param -n mdc.*.connect_flags | grep -q early_lock_cancel ||
 		skip_env "no early lock cancel on server"
@@ -19194,15 +19196,11 @@ test_120b() {
 	lru_resize_disable osc
 	cancel_lru_locks mdc
 	stat $DIR/$tdir > /dev/null
-	can1=$(do_facet $SINGLEMDS \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can1=$(elc_cancel_count)
 	blk1=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	touch $DIR/$tdir/f1
-	can2=$(do_facet $SINGLEMDS \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can2=$(elc_cancel_count)
 	blk2=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	(( ${can1:-0} == ${can2:-0} )) ||
@@ -19214,7 +19212,6 @@ run_test 120b "Early Lock Cancel: create test"
 
 test_120c() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
-	remote_mds_nodsh && skip "remote MDS with nodsh"
 	test_mkdir -i0 -c1 $DIR/$tdir
 	$LCTL get_param -n mdc.*.connect_flags | grep -q early_lock_cancel ||
 		skip "no early lock cancel on server"
@@ -19226,15 +19223,11 @@ test_120c() {
 	touch $DIR/$tdir/d1/f1
 	cancel_lru_locks mdc
 	stat $DIR/$tdir/d1 $DIR/$tdir/d2 $DIR/$tdir/d1/f1 > /dev/null
-	can1=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can1=$(elc_cancel_count)
 	blk1=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	ln $DIR/$tdir/d1/f1 $DIR/$tdir/d2/f2
-	can2=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can2=$(elc_cancel_count)
 	blk2=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	(( ${can1:-0} == ${can2:-0} )) ||
@@ -19246,7 +19239,6 @@ run_test 120c "Early Lock Cancel: link test"
 
 test_120d() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
-	remote_mds_nodsh && skip "remote MDS with nodsh"
 	test_mkdir -i0 -c1 $DIR/$tdir
 	$LCTL get_param -n mdc.*.connect_flags | grep -q early_lock_cancel ||
 		skip_env "no early lock cancel on server"
@@ -19256,15 +19248,11 @@ test_120d() {
 	touch $DIR/$tdir
 	cancel_lru_locks mdc
 	stat $DIR/$tdir > /dev/null
-	can1=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can1=$(elc_cancel_count)
 	blk1=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	chmod a+x $DIR/$tdir
-	can2=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can2=$(elc_cancel_count)
 	blk2=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	(( ${can1:-0} == ${can2:-0} )) ||
@@ -19278,7 +19266,6 @@ test_120e() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 	$LCTL get_param -n mdc.*.connect_flags | grep -q early_lock_cancel ||
 		skip_env "no early lock cancel on server"
-	remote_mds_nodsh && skip "remote MDS with nodsh"
 
 	local dlmtrace_set=false
 
@@ -19297,16 +19284,12 @@ test_120e() {
 	# during unlink (LU-4206), so cancel osc lock now.
 	sleep 2
 	cancel_lru_locks osc
-	can1=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can1=$(elc_cancel_count)
 	blk1=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	unlink $DIR/$tdir/f1
 	sleep 5
-	can2=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can2=$(elc_cancel_count)
 	blk2=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	(( ${can1:-0} == ${can2:-0} )) ||
@@ -19320,7 +19303,6 @@ test_120f() {
 	[ $PARALLEL == "yes" ] && skip "skip parallel run"
 	$LCTL get_param -n mdc.*.connect_flags | grep -q early_lock_cancel ||
 		skip_env "no early lock cancel on server"
-	remote_mds_nodsh && skip "remote MDS with nodsh"
 
 	test_mkdir -i0 -c1 $DIR/$tdir
 	lru_resize_disable mdc
@@ -19338,16 +19320,12 @@ test_120f() {
 	# during rename (LU-4206), so cancel osc lock now.
 	sleep 2
 	cancel_lru_locks osc
-	can1=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can1=$(elc_cancel_count)
 	blk1=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	mrename $DIR/$tdir/d1/f1 $DIR/$tdir/d2/f2
 	sleep 5
-	can2=$(do_facet mds1 \
-	       "$LCTL get_param -n ldlm.services.ldlm_canceld.stats" |
-	       awk '/ldlm_cancel/ {print $2}')
+	can2=$(elc_cancel_count)
 	blk2=$($LCTL get_param -n ldlm.services.ldlm_cbd.stats |
 	       awk '/ldlm_bl_callback/ {print $2}')
 	(( ${can1:-0} == ${can2:-0} )) ||
